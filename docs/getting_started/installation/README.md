@@ -15,7 +15,7 @@ and vendor runtime you will use.
 Both guides assume a checkout of this repository:
 
 ```bash
-git clone https://github.com/JiusiServe/vllm-gr.git
+git clone https://github.com/vllm-project/vllm-gr.git
 cd vllm-gr
 ```
 

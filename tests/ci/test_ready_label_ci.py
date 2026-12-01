@@ -91,7 +91,7 @@ def context(
     return namespace(
         {
             "workflow": "test",
-            "repository": "JiusiServe/vllm-gr",
+            "repository": "vllm-project/vllm-gr",
             "event_name": event,
             "run_id": 123,
             "ref": "refs/pull/481/merge",
