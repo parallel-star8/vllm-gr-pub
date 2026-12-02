@@ -7,6 +7,7 @@ from functools import partialmethod
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
 from vllm_gr.v1.beam.batch_contracts import SUPPORTED_BEAM_BATCH_SIZES
+from vllm_gr.v1.worker.cuda import constraint_resources
 from vllm_gr.v1.worker.cuda.gpu_beam_stage_runner import (
     _stage_graph_status,
     cancel_finished_stage,
@@ -27,6 +28,10 @@ from vllm_gr.v1.worker.runner import load_gr_model, sample_gr_tokens
 
 
 class CudaGRModelRunnerV2(GPUModelRunner):
+    load_gr_constraint_backend = constraint_resources.load_constraint_backend
+    prepare_gr_constraint_backend = constraint_resources.prepare_constraint_backend
+    close_gr_constraint_resources = constraint_resources.close_constraint_resources
+
     execute_model = gr.make_patched_execute_model_v2(GPUModelRunner.execute_model)
     prepare_inputs = gr.make_patched_prepare_inputs_v2(GPUModelRunner.prepare_inputs)
     add_requests = gr.make_patched_add_requests_v2(GPUModelRunner.add_requests)

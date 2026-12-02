@@ -227,7 +227,9 @@ def test_canonical_worker_enables_vocab_slice_before_first_forward(
             ),
         ),
     )
-    runner = SimpleNamespace(
+    from tests.helpers.constraint_runner import CUDAConstraintRunner
+
+    runner = CUDAConstraintRunner(
         vllm_config=SimpleNamespace(additional_config={"vllm_gr": gr_config_to_mapping(config)}),
         model_config=SimpleNamespace(dtype=torch.float16, get_vocab_size=lambda: 256),
         device=torch.device("cuda"),

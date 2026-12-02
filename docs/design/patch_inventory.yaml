@@ -216,10 +216,12 @@ patches:
   backend_id: ascend
   owner: vllm_gr/v1/worker/npu/stage_projection.py
   installer: vllm_gr.v1.worker.npu.stage_projection.install_npu_stage_weight_update_hooks
-  activation: AscendGRWorker installs weight-update wrappers on its own subclass; model load attaches the instance
-    stage projection; native NPUModelRunner and NPUWorker classes are unchanged
+  activation: AscendGRWorker installs weight-update wrappers on its own subclass; AscendGRModelRunner delegates
+    constraint construction, instance projection preparation and cleanup to npu/constraint_resources.py;
+    native NPUModelRunner and NPUWorker classes are unchanged
   validator_or_test:
   - tests/v1/worker/test_npu_stage_projection_lifecycle.py
+  - tests/v1/worker/test_constraint_runner_resources.py
   - tests/ops/test_stage_logits_npu.py
   process_roles:
   - npu_worker
@@ -233,10 +235,13 @@ patches:
   owner: vllm_gr/v1/worker/sliced_logits_patch.py
   shared_helpers: vllm_gr/ops/sliced_logits.py, vllm_gr/v1/worker/lm_head_cache.py
   installer: vllm_gr.v1.worker.sliced_logits_patch.apply_sliced_logits_patch
-  activation: projection uses the token window on the model's LogitsProcessor; cache reload hooks install after
-    model load by ParallelLMHead type, independent of module names
+  activation: CUDA V1/V2 Runner methods in cuda/constraint_resources.py own the model LogitsProcessor token
+    window and TP policy for initial and replacement tables; cache reload hooks install after model load
+    by ParallelLMHead type, independent of module names
   validator_or_test:
   - tests/ops/test_sliced_logits_gpu.py
+  - tests/v1/worker/test_constraint_runner_resources.py
+  - tests/constraints/test_constraint_selection_gpu.py::test_canonical_worker_enables_vocab_slice_before_first_forward
   - tests/platforms/test_import_isolation.py::test_cuda_plugin_initialization_does_not_import_ascend
   - tests/sidecar/test_worker_update.py::test_sliced_cache_survives_native_layerwise_reload
   - tests/patch/test_patch_initialization.py::test_optional_patch_count_tracks_actual_installation

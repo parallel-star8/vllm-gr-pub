@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 import torch
 
+from tests.helpers.constraint_runner import CUDAConstraintRunner
 from vllm_gr.config import (
     ConstraintBackendKind,
     ConstraintConfig,
@@ -70,12 +71,13 @@ def _vllm_config(
 
 
 def _runner(
+    runner_cls: type[SimpleNamespace] = SimpleNamespace,
     *,
     enabled: bool = True,
     beam_max_width: int | None = 4,
     max_top_k: int = 4,
 ) -> SimpleNamespace:
-    return SimpleNamespace(
+    return runner_cls(
         model=torch.nn.Module(),
         constraint_backend=None,
         vllm_config=_vllm_config(
@@ -378,7 +380,7 @@ def test_canonical_cuda_tp_falls_back_to_full_projection(monkeypatch: pytest.Mon
     from vllm_gr.v1.worker.sliced_logits_patch import apply_sliced_logits_patch
 
     apply_sliced_logits_patch()
-    runner = _runner()
+    runner = _runner(CUDAConstraintRunner)
     runner.vllm_config.additional_config["vllm_gr"]["gr"]["constraint_table"]["backend"] = "cuda"
     runner.vllm_config.parallel_config = SimpleNamespace(tensor_parallel_size=2)
     backend = _Backend()
@@ -451,7 +453,7 @@ def test_two_runners_keep_independent_projection_windows(monkeypatch: pytest.Mon
 
     load = make_load_model_with_constraint_backend(weights)
     close = make_shutdown_with_constraint_backend()
-    a, b, full = _runner(), _runner(), _runner()
+    a, b, full = (_runner(CUDAConstraintRunner) for _ in range(3))
     try:
         load(a)
         load(b)

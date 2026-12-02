@@ -379,6 +379,14 @@ def test_external_canonical_table_load_and_reload(
         platform_wheel,
         """
         import os
+        import importlib.abc
+        import sys
+        class BlockBuiltinConstraints(importlib.abc.MetaPathFinder):
+            def find_spec(self, fullname, path=None, target=None):
+                if fullname in ("vllm_gr.constraints.cuda_backend", "vllm_gr.constraints.npu_backend",
+                                "vllm_gr.constraints.npu_tables") or fullname.startswith(("vllm_gr.ops.cuda", "vllm_gr.ops.npu")):
+                    raise ImportError("unselected backend: " + fullname)
+        sys.meta_path.insert(0, BlockBuiltinConstraints())
         from pathlib import Path
         from types import SimpleNamespace
         import torch

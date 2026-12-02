@@ -27,7 +27,7 @@ def _sync(runner: Any) -> None:
 
 def _load_trie(runner: Any, path: str) -> Any:
     from vllm_gr.config import GRConfig
-    from vllm_gr.constraints.loader import load_constraint_backend
+    from vllm_gr.v1.worker.model_runner_patch import load_runner_constraint_backend
 
     config = runtime_constraint_table(GRConfig.from_vllm_config(runner.vllm_config))
     digest = hashlib.sha256()
@@ -36,12 +36,8 @@ def _load_trie(runner: Any, path: str) -> Any:
             digest.update(chunk)
     assert config is not None
     config = replace(config, path=path, artifact_digest="sha256:" + digest.hexdigest())
-    backend = load_constraint_backend(
-        config,
-        device=torch.device(runner.device),
-        vocab_size=runner.model_config.get_vocab_size(),
-        dtype=runner.model_config.dtype,
-        max_rows=current_backend(runner.constraint_backend).info.max_rows,
+    backend = load_runner_constraint_backend(
+        runner, config, max_rows=current_backend(runner.constraint_backend).info.max_rows
     )
     return backend
 

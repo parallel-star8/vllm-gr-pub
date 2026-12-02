@@ -18,6 +18,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     UnquantizedEmbeddingMethod,
 )
 
+from tests.helpers.constraint_runner import NPUConstraintRunner
 from tests.helpers.gr_config import set_deployment
 from vllm_gr.config import (
     ConstraintBackendKind,
@@ -105,7 +106,7 @@ def lifecycle(monkeypatch: pytest.MonkeyPatch) -> Iterator[Any]:
         ),
     )
     plan = SimpleNamespace(execution=SimpleNamespace(stage_index=0, num_execution_rows=2))
-    runner = SimpleNamespace(
+    runner = NPUConstraintRunner(
         constraint_backend=None,
         vllm_config=SimpleNamespace(
             additional_config={"vllm_gr": gr_config_to_mapping(config)},

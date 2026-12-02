@@ -106,6 +106,40 @@ resources. Reload waits for the previous execute/sample dispatch to finish and
 releases old resources before replacement. Separate runners own separate
 state; the cached platform does not own an engine's models, tables or graphs.
 
+### Constraint resources on the concrete runner
+
+The shared model lifecycle validates configuration, loads native weights, asks
+the runner to construct and prepare constraints, and publishes the ready table.
+It does not select projection behavior by hardware or constraint backend name.
+Concrete runners can implement these methods:
+
+| Method | Responsibility |
+| --- | --- |
+| `load_gr_constraint_backend(config, *, max_rows)` | Return a ready backend for initial loading or a replacement Trie. Without this method, the shared artifact loader is used. |
+| `prepare_gr_constraint_backend(backend)` | Attach model resources before initial publication. Register partially prepared resources for cleanup. This method does not run for online Trie replacement. |
+| `close_gr_constraint_resources()` | Detach and close model resources idempotently, including partial preparation. The shared lifecycle separately closes the table. |
+
+`CudaGRModelRunnerV1` and `CudaGRModelRunnerV2` use
+`cuda/constraint_resources.py` to enforce the TP projection policy for both
+initial and replacement tables and bind each model's vocabulary window.
+`AscendGRModelRunner` uses `npu/constraint_resources.py` to check stage projection
+eligibility before allocating compact tables, install projection hooks, and
+release projection/SID state. Native weight-update wrappers stay on Ascend's
+concrete Worker and Runner.
+
+The existing `prepare_backend` callback remains the per-table readiness/warmup
+step, including CUDA V2 kernel warmup before either initial or replacement
+publication. It must not rebind the live model while a replacement is pending.
+A plugin can reuse `load_default_constraint_backend` for artifact validation
+and its platform factory while implementing its own model-resource methods.
+
+Failed initial preparation closes the unpublished backend and model resources and
+restores the pre-constraint memory count. Cleanup errors do not mask the load
+error. Runtime cleanup must first confirm all borrowers have drained; a refusal
+leaves model resources intact. After that precondition succeeds, shutdown
+attempts compiler, model-resource, table and native cleanup even if one owner
+reports an error.
+
 Before serving, EngineCore gathers actual Worker reports. It checks the selected
 platform, configured Worker class, runtime/plugin versions, GR settings,
 constraint artifact, requested attention/decode selection, graph outcomes and

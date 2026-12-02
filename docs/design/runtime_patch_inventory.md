@@ -222,8 +222,10 @@ Owner: `vllm_gr/v1/worker/npu/stage_projection.py`
 
 Installer: `vllm_gr.v1.worker.npu.stage_projection.install_npu_stage_weight_update_hooks`
 
-Weight-update wrappers are installed on `AscendGRWorker`. Model loading attaches
-the fixed-address projection to each logits processor instance. Invalidation
+Weight-update wrappers are installed on `AscendGRWorker`.
+`AscendGRModelRunner` delegates constraint construction, projection preparation
+and cleanup to `npu/constraint_resources.py`. Preparation attaches the
+fixed-address projection to each logits processor instance. Invalidation
 precedes native weight writes; refresh follows finalization and synchronization.
 Native NPU Worker and Runner execution classes are unchanged.
 
@@ -239,10 +241,13 @@ Installer: `vllm_gr.v1.worker.sliced_logits_patch.apply_sliced_logits_patch`
 
 Risk: `medium`; process roles: `worker`
 
-The worker binds the loaded table's token window to each model's logits
-processor. Processors without a window use native full-vocabulary projection.
-Sliced projection also adapts log-probability collection. Head-derived caches
-must stay valid across native weight reload.
+CUDA V1/V2 Runner methods in `cuda/constraint_resources.py` bind and clear the
+loaded table's token window on each model logits processor. The runner applies
+the tensor-parallel projection policy to both initial and replacement tables.
+Processors without a window use native full-vocabulary projection. Sliced
+projection also adapts log-probability collection. After native model loading,
+reload hooks installed by `ParallelLMHead` type keep head-derived caches valid
+across weight updates.
 
 ### GR-PATCH-016 — NPU-aware Spawn Start Method
 

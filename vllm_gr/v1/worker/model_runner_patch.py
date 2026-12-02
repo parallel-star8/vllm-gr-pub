@@ -6,19 +6,16 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from functools import wraps
-from typing import TYPE_CHECKING, Any, cast
+from typing import Any, cast
 
 from vllm.logger import init_logger
 
-from vllm_gr.config import ConstraintBackendKind
+from vllm_gr.config import ConstraintTableSpec
 from vllm_gr.config.models import runtime_constraint_table
 from vllm_gr.v1.worker.model_runner_contracts import (
     _CONSTRAINT_LOAD_PATCH_MARKER,
     _CONSTRAINT_SHUTDOWN_PATCH_MARKER,
 )
-
-if TYPE_CHECKING:
-    from vllm_gr.constraints.cuda_backend import CUDAConstraintBackend
 
 logger = init_logger(__name__)
 
@@ -35,19 +32,19 @@ def close_constraint_backend(runner: object) -> None:
         errors.append(exc)
     backend = getattr(runner, "constraint_backend", None)
     setattr(runner, "constraint_backend", None)
-    projection = getattr(runner, "_gr_npu_stage_projection", None)
-    if projection is not None:
-        cast(Any, runner)._gr_npu_stage_projection = None
-    for processor in getattr(runner, "_gr_vocab_slice_processors", ()):
-        processor._gr_vocab_slice = None
-    setattr(runner, "_gr_vocab_slice_processors", ())
-    # One failing vendor close must not keep the other resources reachable.
-    for resource in (projection, backend):
-        if resource is not None:
-            try:
-                resource.close()
-            except Exception as exc:
-                errors.append(exc)
+    close_resources = getattr(runner, "close_gr_constraint_resources", None)
+    # Each concrete runner detaches its model resources before releasing them.
+    # A failing close must not prevent the remaining independent owners closing.
+    if callable(close_resources):
+        try:
+            close_resources()
+        except Exception as exc:
+            errors.append(exc)
+    if backend is not None:
+        try:
+            backend.close()
+        except Exception as exc:
+            errors.append(exc)
     if errors:
         raise errors[0]
 
@@ -84,6 +81,35 @@ def _runner_vocab_size(runner: object) -> int:
     return cast(int, vocab_size)
 
 
+def load_runner_constraint_backend(
+    runner: Any, config: ConstraintTableSpec, *, max_rows: int
+) -> Any:
+    """Use the concrete runner's loader for initial load and replacement tables."""
+    load_backend = getattr(runner, "load_gr_constraint_backend", None)
+    if callable(load_backend):
+        return load_backend(config, max_rows=max_rows)
+    return load_default_constraint_backend(runner, config, max_rows=max_rows)
+
+
+def load_default_constraint_backend(
+    runner: Any, config: ConstraintTableSpec, *, max_rows: int, **options: Any
+) -> Any:
+    """Validate/upload the artifact through the selected constraint factory."""
+    import torch
+
+    from vllm_gr.constraints.loader import load_constraint_backend
+
+    device = getattr(runner, "device", None)
+    return load_constraint_backend(
+        config=config,
+        device=torch.device(device) if device is not None else None,
+        vocab_size=_runner_vocab_size(runner),
+        dtype=getattr(getattr(runner, "model_config", None), "dtype", None),
+        max_rows=max_rows,
+        **options,
+    )
+
+
 def make_load_model_with_constraint_backend(
     original: Any,
     *,
@@ -108,14 +134,14 @@ def make_load_model_with_constraint_backend(
         close_constraint_backend(self)
         # Validate the deployment before the native loader allocates model weights.
         GRConfig.from_vllm_config(getattr(self, "vllm_config", None))
-        parallel = getattr(getattr(self, "vllm_config", None), "parallel_config", None)
         result = original(self, *args, **kwargs)
 
         from vllm_gr.v1.worker.lm_head_cache import install_lm_head_cache_reload_hooks
 
-        install_lm_head_cache_reload_hooks(self.model)
         backend = None
+        model_memory_usage = int(getattr(self, "model_memory_usage", 0))
         try:
+            install_lm_head_cache_reload_hooks(self.model)
             gr_config = GRConfig.from_vllm_config(getattr(self, "vllm_config", None))
             table_config = runtime_constraint_table(gr_config)
             if table_config is None or not table_config.enabled:
@@ -142,73 +168,17 @@ def make_load_model_with_constraint_backend(
                     f"{table_config.max_top_k}"
                 )
 
-            from vllm_gr.constraints.loader import load_constraint_backend
-
-            stage_options = {}
-            if (
-                table_config.backend is ConstraintBackendKind.NPU
-                and gr_config.beam_max_width is not None
-                and gr_config.beam_max_decode_steps <= 3
-            ):
-                from vllm_gr.v1.worker.npu.stage_projection import (
-                    can_install_npu_stage_projection,
-                )
-
-                # Check the loaded model before allocating compact tables.
-                if can_install_npu_stage_projection(self):
-                    stage_options["enable_npu_stage_vocab"] = True
-                    stage_options["stage_lm_head"] = gr_config.deployment.npu_stage_lm_head
-            backend = load_constraint_backend(
-                config=table_config,
-                device=getattr(self, "device", None),
-                vocab_size=_runner_vocab_size(self),
-                dtype=getattr(getattr(self, "model_config", None), "dtype", None),
-                # NPU V1 and CUDA V2 opt into batched sampling.
-                max_rows=max_batch * max_rows,
-                **stage_options,
+            backend = load_runner_constraint_backend(
+                self, table_config, max_rows=max_batch * max_rows
             )
             if backend is None:
                 raise RuntimeError("enabled canonical constraint table loader returned no Backend")
 
-            model_memory_usage = int(getattr(self, "model_memory_usage", 0))
             self.model_memory_usage = model_memory_usage + backend.info.device_memory_bytes
 
-            if getattr(backend.info, "backend", None) is ConstraintBackendKind.CUDA:
-                # Import GPU layers only after selecting the CUDA backend.
-                from vllm.model_executor.layers.logits_processor import LogitsProcessor
-
-                cuda_backend = cast("CUDAConstraintBackend", backend)
-                window = cuda_backend.vocab_slice
-                if getattr(parallel, "tensor_parallel_size", 1) != 1:
-                    # All ranks must retain the original full-logits collective path.
-                    window = None
-                    cuda_backend.vocab_slice = None
-                    logger.info(
-                        "vllm-gr: canonical CUDA vocabulary slicing disabled for TP>1; "
-                        "using full-vocabulary projection"
-                    )
-                if window == (0, _runner_vocab_size(self)):
-                    window = None  # No benefit from cloning the entire LM head.
-                processors = tuple(
-                    module for module in self.model.modules() if isinstance(module, LogitsProcessor)
-                )
-                for processor in processors:
-                    # Explicit None also overrides unrelated legacy global settings.
-                    processor._gr_vocab_slice = window
-                self._gr_vocab_slice_processors = processors
-            elif (
-                getattr(backend.info, "backend", None) is ConstraintBackendKind.NPU
-                and getattr(backend, "stage_vocab", None) is not None
-            ):
-                # Keep NPU projection imports isolated from CPU/CUDA startup.
-                from vllm_gr.v1.worker.npu.stage_projection import (
-                    install_npu_stage_projection,
-                )
-
-                projection = install_npu_stage_projection(self, backend)
-                if projection is not None:
-                    self._gr_npu_stage_projection = projection
-                    self.model_memory_usage += projection.device_memory_bytes
+            prepare_resources = getattr(self, "prepare_gr_constraint_backend", None)
+            if callable(prepare_resources):
+                prepare_resources(backend)
             from vllm_gr.v1.worker.hot_update import versioned_constraint_table
 
             # Publish only after readiness and runner-specific kernel warmup.
@@ -217,13 +187,18 @@ def make_load_model_with_constraint_backend(
             )
             return result
         except BaseException:
-            projection = getattr(self, "_gr_npu_stage_projection", None)
-            if projection is not None:
-                self._gr_npu_stage_projection = None
-                projection.close()
+            # The candidate is not published until all preparation succeeds.
+            # Preserve the load error even if model-resource or backend close fails.
+            try:
+                close_constraint_backend(self)
+            except Exception:
+                logger.exception("Failed to release model resources after constraint load failure")
             if backend is not None:
-                backend.close()
-            self.constraint_backend = None
+                try:
+                    backend.close()
+                except Exception:
+                    logger.exception("Failed to release unpublished constraint backend")
+            self.model_memory_usage = model_memory_usage
             raise
 
     setattr(load_model_with_constraint_backend, _CONSTRAINT_LOAD_PATCH_MARKER, True)
@@ -238,24 +213,29 @@ def make_shutdown_with_constraint_backend(
     if original is not None and getattr(original, _CONSTRAINT_SHUTDOWN_PATCH_MARKER, False):
         return original
 
-    if original is None:
+    def shutdown_with_constraint_backend(self: Any, *args: Any, **kwargs: Any) -> Any:
+        errors = []
+        result = None
+        # Runtime cleanup enforces borrower drain before model resources can close.
+        if close_runtime is not None:
+            close_runtime(self)
+        for cleanup in (_remove_model_bytecode_hooks, close_constraint_backend):
+            if cleanup is not None:
+                try:
+                    cleanup(self)
+                except Exception as exc:
+                    errors.append(exc)
+        if original is not None:
+            try:
+                result = original(self, *args, **kwargs)
+            except Exception as exc:
+                errors.append(exc)
+        if errors:
+            raise errors[0]
+        return result
 
-        def shutdown_with_constraint_backend(self: Any, *args: Any, **kwargs: Any) -> Any:
-            del args, kwargs
-            if close_runtime is not None:
-                close_runtime(self)
-            _remove_model_bytecode_hooks(self)
-            close_constraint_backend(self)
-
-    else:
-
-        @wraps(original)
-        def shutdown_with_constraint_backend(self: Any, *args: Any, **kwargs: Any) -> Any:
-            if close_runtime is not None:
-                close_runtime(self)
-            _remove_model_bytecode_hooks(self)
-            close_constraint_backend(self)
-            return original(self, *args, **kwargs)
+    if original is not None:
+        shutdown_with_constraint_backend = wraps(original)(shutdown_with_constraint_backend)
 
     setattr(
         shutdown_with_constraint_backend,

@@ -42,6 +42,20 @@ catalog constraints to its rows. The selector identifies a Trie within the
 table. [Online catalog reload](../feature/weight_update.md#update-lifecycle)
 can change which table version serves a later lookup.
 
+## Backend construction
+
+The artifact loader validates the common table contract and imports only the
+selected backend implementation. CPU and external platform factories do not
+import CUDA/Triton or Ascend constraint operators. Built-in upload helpers keep
+their numerical readiness checks; external platforms keep their
+`create_constraint_backend` factory and metadata compatibility checks.
+
+The concrete Runner owns model-dependent construction options and projection
+resources. Initial loading and online Trie replacement call the same Runner
+loader. Only initial loading attaches model projection resources; replacement
+tables must retain the existing projection contract. See
+[Runner resource methods](platform_backend.md#constraint-resources-on-the-concrete-runner).
+
 ## Device execution
 
 ### CUDA
@@ -134,3 +148,6 @@ The worker implementation is [VersionedConstraintTable](../../../vllm_gr/constra
 | [NPU tables](../../../vllm_gr/constraints/npu_tables.py) | Six-table views, rebasing and stage vocabulary. |
 | [NPU backend](../../../vllm_gr/constraints/npu_backend.py) | Per-row routing and `rec_constrained_topk`. |
 | [CPU backend](../../../vllm_gr/constraints/cpu_backend.py) | Host-table selection and the shared scoring contract. |
+| [Shared lifecycle](../../../vllm_gr/v1/worker/model_runner_patch.py) | Construction delegation, publication, rollback and cleanup. |
+| [CUDA resources](../../../vllm_gr/v1/worker/cuda/constraint_resources.py) | TP projection policy and model vocabulary windows. |
+| [Ascend resources](../../../vllm_gr/v1/worker/npu/constraint_resources.py) | Compact table eligibility and projection/SID lifetime. |

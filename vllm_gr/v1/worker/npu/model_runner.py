@@ -11,6 +11,7 @@ from vllm_gr.v1.worker.model_runner_patch import (
     make_load_model_with_constraint_backend,
     make_shutdown_with_constraint_backend,
 )
+from vllm_gr.v1.worker.npu import constraint_resources
 from vllm_gr.v1.worker.runner import load_gr_model, sample_gr_tokens
 
 from . import npu_model_runner_patch as gr
@@ -23,6 +24,10 @@ from .npu_beam_stage_runner import (
 
 
 class AscendGRModelRunner(NPUModelRunner):
+    prepare_gr_constraint_backend = constraint_resources.prepare_constraint_backend
+    close_gr_constraint_resources = constraint_resources.close_constraint_resources
+    load_gr_constraint_backend = constraint_resources.load_constraint_backend
+
     execute_model = make_patched_execute_model(NPUModelRunner.execute_model)
     _update_states = gr.make_patched_update_states(NPUModelRunner._update_states)
     _prepare_inputs = gr.make_patched_prepare_inputs(NPUModelRunner._prepare_inputs)

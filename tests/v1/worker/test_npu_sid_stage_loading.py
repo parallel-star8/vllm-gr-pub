@@ -9,6 +9,7 @@ from typing import Any, NoReturn, Protocol, TypeVar, cast
 import pytest
 import torch
 
+from tests.helpers.constraint_runner import NPUConstraintRunner
 from vllm_gr.config import GRConfig
 from vllm_gr.v1.worker.model_runner_patch import (
     make_load_model_with_constraint_backend,
@@ -29,7 +30,7 @@ class _Parametrize(Protocol):
 _parametrize = cast(_Parametrize, pytest.mark.parametrize)
 
 
-def _runner() -> SimpleNamespace:
+def _runner(runner_cls: type[SimpleNamespace] = NPUConstraintRunner) -> SimpleNamespace:
     config = {
         "gr": {
             "worker_decision": True,
@@ -42,7 +43,7 @@ def _runner() -> SimpleNamespace:
         },
         "attention-config": {"backend": "CUSTOM"},
     }
-    return SimpleNamespace(
+    return runner_cls(
         model=torch.nn.Module(),
         vllm_config=SimpleNamespace(additional_config={"vllm_gr": config}),
         model_config=SimpleNamespace(get_vocab_size=lambda: 40),
@@ -162,7 +163,7 @@ def test_shared_cuda_loader_does_not_create_npu_sid_state(
 ) -> None:
     import vllm.tokenizers
 
-    runner = _runner()
+    runner = _runner(SimpleNamespace)
     runner.device = "cuda:0"
     runner.vllm_config.additional_config["vllm_gr"]["gr"]["sid_stage_vocab"] = False
 
