@@ -61,11 +61,40 @@ def _beam_worker_decision_default(
     return worker_decision
 
 
+def _backend_name(value: object) -> str:
+    return str(getattr(value, "name", value))
+
+
+def _is_explicit_native(value: object) -> bool:
+    """Whether a backend value selects a native backend other than CUSTOM.
+
+    vLLM accepts ``"auto"`` for automatic selection and normalizes it to
+    ``None`` while creating the configuration, so it is not an explicit
+    native backend here either.
+    """
+    return value is not None and _backend_name(value).upper() not in ("AUTO", "CUSTOM")
+
+
+def _explicit_native_backends(args: object) -> list[str]:
+    """Native attention backends selected other than the CUSTOM slot."""
+    names: list[str] = []
+    selected = getattr(args, "attention_backend", None)
+    if selected is None:
+        selected = getattr(getattr(args, "attention_config", None), "backend", None)
+    if _is_explicit_native(selected):
+        names.append(_backend_name(selected))
+    per_kind = getattr(getattr(args, "attention_config", None), "backend_per_kind", None) or {}
+    for kind, backend in per_kind.items():
+        if _is_explicit_native(backend):
+            names.append(f"{kind}={_backend_name(backend)}")
+    return names
+
+
 def create_engine_config(self, usage_context=None, headless=False):
     requested_backend = getattr(self, "attention_backend", None)
     if requested_backend is None:
         requested_backend = getattr(getattr(self, "attention_config", None), "backend", None)
-    requested_backend_name = getattr(requested_backend, "name", requested_backend)
+    requested_custom = _backend_name(requested_backend).upper() == "CUSTOM"
     additional = getattr(self, "additional_config", None)
     if not isinstance(additional, Mapping) or not any(
         key == GR_CONFIG_KEY or isinstance(key, str) and key.startswith("vllm_gr_")
@@ -83,31 +112,33 @@ def create_engine_config(self, usage_context=None, headless=False):
         )
     else:
         effective_gr_config = load_gr_config()
+    # An explicit CUSTOM on the native side selects GR attention as well;
+    # vllm-ascend resets that field during config creation, so the intent
+    # travels in the GR settings from here on.
+    gr_custom = (
+        effective_gr_config.attention_backend is GRAttentionBackend.CUSTOM or requested_custom
+    )
+    explicit_native = _explicit_native_backends(self)
+    if explicit_native and gr_custom:
+        # Fail before native construction: an ordinary attention backend cannot
+        # serve a GR engine that selects Beam attention, not even for one kind,
+        # and silently dropping either choice is worse.
+        raise ValueError(
+            "vLLM-GR attention backend CUSTOM conflicts with the explicitly selected "
+            f"native attention backend {', '.join(explicit_native)}; remove one of them"
+        )
+    if requested_custom and effective_gr_config.attention_backend is not GRAttentionBackend.CUSTOM:
+        effective_gr_config = replace(
+            effective_gr_config, attention_backend=GRAttentionBackend.CUSTOM
+        )
     service = get_current_gr_platform()
     needs_worker = (
         effective_gr_config.beam_max_width is not None
         or effective_gr_config.attention_backend is GRAttentionBackend.CUSTOM
-        or requested_backend_name == "CUSTOM"
     )
     if needs_worker and getattr(native_args, "worker_cls", None) in (None, "auto"):
         native_args.worker_cls = service.get_gr_worker_cls()
     config = origin_create_engine_config(native_args, usage_context, headless)
-    attention = getattr(config, "attention_config", None)
-    backend = getattr(attention, "backend", None)
-    # Ascend resets the native selector to auto during VllmConfig creation.
-    # Preserve explicit CUSTOM intent so our worker selector can honor it.
-    if (
-        backend is None
-        and isinstance(requested_backend_name, str)
-        and requested_backend_name.upper() == "CUSTOM"
-    ):
-        backend = GRAttentionBackend.CUSTOM
-    if backend is not None:
-        resolved_backend = (
-            GRAttentionBackend.CUSTOM if getattr(backend, "name", backend) == "CUSTOM" else None
-        )
-        if effective_gr_config.attention_backend != resolved_backend:
-            effective_gr_config = replace(effective_gr_config, attention_backend=resolved_backend)
     worker_decision = _beam_worker_decision_default(
         service,
         beam_width_configured=effective_gr_config.beam_max_width is not None,
@@ -119,11 +150,11 @@ def create_engine_config(self, usage_context=None, headless=False):
 
     write_canonical_gr_config(config, effective_gr_config)
 
-    # Beam attention is selected by the platform seam from the GR marker in
-    # effective_gr_config: nothing is registered, installed, or restored at
-    # engine construction, and attention_config keeps the value the vendor
-    # runtime left it (vllm-ascend clears an explicit backend during
-    # VllmConfig creation; CUDA configs keep theirs untouched).
+    # Beam attention travels in effective_gr_config: nothing is registered or
+    # restored at engine construction. The GR Worker writes the CUSTOM choice
+    # into ``attention_config.backend`` (part of vLLM's selector cache key)
+    # right before building its runner; vllm-ascend clears that field during
+    # VllmConfig creation, CUDA configs keep theirs untouched.
     config.additional_config.pop("vllm_gr_limits", None)
     service.check_and_update_gr_config(config)
     if effective_gr_config.beam_max_width is not None:

@@ -118,7 +118,12 @@ class TestCustomAttentionBackendMarker(unittest.TestCase):
 
     @mock.patch("vllm_gr.engine.arg_utils_gr.origin_create_engine_config")
     def test_non_custom_backend_does_not_set_marker(self, mock_origin_create):
-        """Non-CUSTOM backend leaves the GR attention marker unset."""
+        """A native backend leaves the GR attention choice unset.
+
+        The engine carries GR settings, so engine creation takes the GR path;
+        without a CUSTOM request the Beam intent stays unset and the native
+        field keeps the user's backend.
+        """
         from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
         from vllm_gr.config import GRConfig
@@ -128,13 +133,91 @@ class TestCustomAttentionBackendMarker(unittest.TestCase):
         mock_origin_create.return_value = fake_config
 
         class FakeSelf:
+            additional_config = {"vllm_gr": {"gr": {}}}
             attention_backend = "FLASH_ATTN"
             attention_config = None
 
         result = create_engine_config(FakeSelf())
 
+        mock_origin_create.assert_called_once()
         assert GRConfig.from_vllm_config(result).attention_backend is None
         assert result.attention_config.backend is AttentionBackendEnum.FLASH_ATTN
+
+    @mock.patch("vllm_gr.engine.arg_utils_gr.origin_create_engine_config")
+    def test_explicit_native_backend_conflicts_with_gr_custom(self, mock_origin_create):
+        """GR CUSTOM plus an explicit native backend is rejected up front.
+
+        Replacing either choice silently used to leave a beam engine on
+        ordinary attention (CUDA) or override the user's backend (Ascend).
+        """
+        from vllm_gr.engine.arg_utils_gr import create_engine_config
+
+        mock_origin_create.return_value = self._make_fake_config()
+
+        class FakeSelf:
+            additional_config = {"vllm_gr": {"gr": {}, "attention-config": {"backend": "CUSTOM"}}}
+            attention_backend = "FLASH_ATTN"
+            attention_config = None
+
+        with self.assertRaises(ValueError) as caught:
+            create_engine_config(FakeSelf())
+        self.assertIn("CUSTOM", str(caught.exception))
+        self.assertIn("FLASH_ATTN", str(caught.exception))
+        mock_origin_create.assert_not_called()
+
+    @mock.patch("vllm_gr.engine.arg_utils_gr.origin_create_engine_config")
+    def test_per_kind_native_backend_conflicts_with_requested_custom(self, mock_origin_create):
+        """One kind on a native backend would route part of the model away
+        from Beam attention, so it is rejected like the global field."""
+        from vllm.config import AttentionConfig
+        from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+        from vllm_gr.engine.arg_utils_gr import create_engine_config
+
+        mock_origin_create.return_value = self._make_fake_config()
+
+        class FakeSelf:
+            additional_config = {"vllm_gr": {"gr": {}}}
+            attention_backend = "CUSTOM"
+            attention_config = AttentionConfig(
+                backend_per_kind={"full_attention": AttentionBackendEnum.FLASH_ATTN}
+            )
+
+        with self.assertRaises(ValueError) as caught:
+            create_engine_config(FakeSelf())
+        self.assertIn("full_attention=FLASH_ATTN", str(caught.exception))
+        mock_origin_create.assert_not_called()
+
+    @mock.patch("vllm_gr.engine.arg_utils_gr.origin_create_engine_config")
+    def test_auto_native_backend_does_not_conflict_with_gr_custom(self, mock_origin_create):
+        """``auto`` asks for automatic selection, not for a native backend.
+
+        vLLM accepts it for ``attention_backend`` in any letter case and
+        normalizes it to ``None`` while creating the configuration. The GR
+        conflict check runs before that, so it must read the value with the
+        same meaning.
+        """
+        from vllm_gr.config import GRAttentionBackend, GRConfig
+        from vllm_gr.engine.arg_utils_gr import create_engine_config
+
+        mock_origin_create.return_value = self._make_fake_config()
+
+        for requested in ("auto", "AUTO"):
+            with self.subTest(attention_backend=requested):
+
+                class FakeSelf:
+                    additional_config = {
+                        "vllm_gr": {"gr": {}, "attention-config": {"backend": "CUSTOM"}}
+                    }
+                    attention_backend = requested
+                    attention_config = None
+
+                result = create_engine_config(FakeSelf())
+                assert (
+                    GRConfig.from_vllm_config(result).attention_backend is GRAttentionBackend.CUSTOM
+                )
+
+        self.assertEqual(mock_origin_create.call_count, 2)
 
 
 class TestCustomBackendMarkerSerialization(unittest.TestCase):
@@ -239,18 +322,50 @@ class TestBeamAttentionVllmApiContract(unittest.TestCase):
     @pytest.mark.l1
     @pytest.mark.gpu_test
     def test_cuda_platform_routes_gr_engines_to_beam_class(self):
-        """The GR platform seam resolves the Beam class without the registry.
+        """The native platform seam answers CUSTOM with the Beam class for the
+        GR engine being built and defers to CUDA for every other engine.
 
-        The slot-era path (register CUSTOM, resolve through CudaPlatform's
-        native validation) is gone: for a GR engine the seam returns the
-        Beam backend path that vLLM's selector imports, and the native
-        field never has to survive.
+        vLLM's selector consults ``GRPlatform.get_attn_backend_cls`` once the
+        GR Worker has installed the platform for its process and written the
+        engine's Beam intent into the native backend field. CUSTOM is also
+        vLLM's slot for separately registered native backends, so the backend
+        argument alone cannot tell a GR engine from an ordinary one. The
+        slot-era path (register CUSTOM, resolve through CudaPlatform's native
+        validation) is gone.
         """
+        from vllm.config import VllmConfig, set_current_vllm_config
+        from vllm.platforms import cuda as vllm_cuda
+        from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+        from vllm_gr.config import GRAttentionBackend, GRConfig
         from vllm_gr.platforms.cuda.platform import CudaGRPlatform
 
-        assert CudaGRPlatform.get_gr_attention_backend_cls(None, object()) == (
-            "vllm_gr.v1.attention.backends.beam_attn.BeamAttentionBackend"
-        )
+        beam_config = VllmConfig()
+        GRConfig(attention_backend=GRAttentionBackend.CUSTOM).write_to_vllm_config(beam_config)
+        # An ordinary engine that uses the native CUSTOM slot.
+        native_custom = VllmConfig()
+        native_custom.attention_config.backend = AttentionBackendEnum.CUSTOM
+
+        with mock.patch.object(
+            vllm_cuda.CudaPlatform,
+            "get_attn_backend_cls",
+            return_value="vendor.answer",
+        ):
+            # No engine is being built.
+            assert (
+                CudaGRPlatform.get_attn_backend_cls(AttentionBackendEnum.CUSTOM, object())
+                == "vendor.answer"
+            )
+            with set_current_vllm_config(native_custom):
+                assert (
+                    CudaGRPlatform.get_attn_backend_cls(AttentionBackendEnum.CUSTOM, object())
+                    == "vendor.answer"
+                )
+            with set_current_vllm_config(beam_config):
+                assert CudaGRPlatform.get_attn_backend_cls(
+                    AttentionBackendEnum.CUSTOM, object()
+                ) == ("vllm_gr.v1.attention.backends.beam_attn.BeamAttentionBackend")
+                assert CudaGRPlatform.get_attn_backend_cls(None, object()) == "vendor.answer"
 
     def test_backend_pins_ascend_kv_cache_shape(self):
         """vLLM 0.30 dropped the base-class method; the NPU runner calls it."""

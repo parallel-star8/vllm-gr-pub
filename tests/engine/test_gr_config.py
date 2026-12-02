@@ -117,19 +117,17 @@ def test_engine_config_rejects_invalid_raw_gr_value_without_cli_override() -> No
         create_engine_config(engine_args)
 
 
-def test_attention_selector_config_reader_propagates_validation_errors() -> None:
-    from vllm_gr.v1.attention.selector_patch import _get_current_gr_attention_backend
+def test_worker_attention_selection_propagates_config_validation_errors() -> None:
+    """The Worker reads the engine's GR settings when it writes the native
+    backend field; an invalid attention backend must surface there too, and
+    leave the field untouched."""
+    from vllm_gr.platforms import select_gr_attention_backend
 
-    with (
-        mock.patch(
-            "vllm.config.get_current_vllm_config_or_none",
-            return_value=config_host(
-                {"vllm_gr": {"attention-config": {"backend": "INVALID"}, "gr": {}}}
-            ),
-        ),
-        pytest.raises(ValueError, match="unsupported.*attention_backend"),
-    ):
-        _get_current_gr_attention_backend()
+    host = config_host({"vllm_gr": {"attention-config": {"backend": "INVALID"}, "gr": {}}})
+    host.attention_config = SimpleNamespace(backend=None)
+    with pytest.raises(ValueError, match="unsupported.*attention_backend"):
+        select_gr_attention_backend(host)
+    assert host.attention_config.backend is None
 
 
 def test_npu_beam_without_catalog_stays_unconstrained(tmp_path: Path) -> None:

@@ -18,9 +18,11 @@ Scope: `core`; backend ID: `null`
 The general plugin reads vLLM's native platform identity and resolves a GR platform class from installed probes and the built-in table. It sets ModelRunner defaults and checks runtime
 compatibility before installing platform and shared patches. The frontend and EngineCore use their own ordered plans. Each
 patch module verifies its bindings so repeated initialization can reuse an
-existing wrapper. The plugin keeps GR Beam decisions out of vLLM's shared
-selector cache so engines with identical geometry retain their own backend.
-The platform method still selects the backend class.
+existing wrapper. Each GR engine's Beam selection travels in vLLM's selector
+cache under the `CUSTOM` backend, which native custom backends share. The GR
+Worker and the end of the GR model load clear that cache, so engines with
+identical geometry retain their own backend. The platform method selects the
+backend class.
 
 ## GR-PATCH-003 — FlatLogprobs Fast Append Override
 

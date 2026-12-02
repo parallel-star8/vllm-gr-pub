@@ -2,9 +2,11 @@
 
 vLLM owns the native hardware platform. GR discovers a separate
 `current_gr_platform`, following vLLM-Omni's combination of platform inheritance
-and independent discovery. GR does not replace `vllm.platforms.current_platform`.
-The selected platform supplies configuration and implementation choices; concrete
-Worker and ModelRunner subclasses own the engine's runtime resources.
+and independent discovery. GR Worker processes run with the selected platform
+as `vllm.platforms.current_platform`; the main and EngineCore processes keep the
+vendor platform. The selected platform supplies configuration and implementation
+choices; concrete Worker and ModelRunner subclasses own the engine's runtime
+resources.
 
 ## Discovery
 
@@ -42,7 +44,7 @@ methods while keeping GR-specific methods on the independent GR object.
 | `check_environment()` | Validate the supported runtime before engine creation. |
 | `prepare_gr_engine()` | Install necessary process compatibility hooks, such as Ascend spawn protection. |
 | `check_and_update_gr_config(config)` | Validate and finalize GR device settings after native configuration. |
-| `get_gr_attention_backend_cls(...)` | Select the backend class for this engine's GR CUSTOM attention. |
+| `get_attn_backend_cls(...)` | Native platform seam: answer the Beam backend path for this engine's GR CUSTOM attention, defer to the vendor platform otherwise. |
 | `get_attention_execution()` | Supply Beam primitives for the current engine, including Ascend cascade/xllm selection. |
 | `get_beam_limits(config)` / `validate_gr_request(config, request)` | Advertise portable admission limits and enforce the platform's authoritative request policy. |
 | `create_constraint_backend(...)` | Construct a worker-owned canonical operator when `constraint_table.backend=platform`. |
@@ -107,16 +109,49 @@ configured limit remain valid. Failed readiness shuts down the executor.
 
 ## Attention selection
 
-The narrow [selector bridge](../../../vllm_gr/v1/attention/selector_patch.py)
-uses the current engine's GR marker. It handles native `None`/`CUSTOM` only when
-that engine requests GR CUSTOM, then calls the selected GR platform's backend
-method. Explicit other native backends pass through unchanged. The bridge
-never writes the shared CUSTOM registry slot or replaces the native platform.
-GR selections bypass the native selector cache, whose key omits GR settings.
+A GR engine carries its Beam intent in the native `attention_config.backend`
+field, which is part of vLLM's selector cache key. The GR Worker writes `CUSTOM`
+there from the engine's GR settings and installs the selected platform as its
+worker process's `current_platform`, so vLLM's native selector consults the
+platform's `get_attn_backend_cls` (the public Platform contract). `CUSTOM` is
+also vLLM's public slot for separately registered native backends, so the
+backend argument alone cannot tell a GR engine from an ordinary one. The GR
+override answers the Beam backend for `CUSTOM` only while vLLM is building an
+engine whose GR settings select it. It reads that from the current
+configuration, which vLLM sets for model construction, and defers to the vendor
+platform through `super()` for everything else.
+vLLM-Ascend resets the native field on every `VllmConfig` post-init, which is
+why the Worker, not engine creation, writes it.
+
+The selector cache does not key on the engine and vLLM offers no public way to
+extend its key. An ordinary engine that uses the native `CUSTOM` slot would
+therefore share one entry with a GR engine of the same attention geometry. Two
+fences keep those entries apart: the GR Worker clears the cache before its
+engine resolves attention, and the GR model load clears it again when it ends,
+whether or not the load succeeded, so a later ordinary `CUSTOM` engine is not
+answered with the Beam class. This relies on engines being constructed one at
+a time in a process, which is also what vLLM's global current configuration
+assumes.
+
+The installed platform must extend the vendor platform of its process, and
+the installation records that vendor platform: state vLLM caches per platform
+class, such as the global graph pool, is read through the recorded vendor. A
+GR platform found in the slot without that record is refused, because the
+vendor platform it replaced is then unknown. The override names the upstream
+parameters explicitly, and a contract test pins them, so a changed vLLM
+signature fails loudly instead of leaving Beam silently unselected.
+
+Engine creation validates the request and raises `ValueError` when an
+explicit native attention backend, global or per attention kind, is combined
+with GR CUSTOM attention. `auto` requests automatic selection and is not an
+explicit native backend. The Worker re-checks the configuration it receives
+and raises `RuntimeError`. The shared CUSTOM registry slot is never claimed,
+and non-worker processes keep the vendor platform untouched.
 
 This preserves Ascend's behavior when its configuration resets native attention
-to auto, and selects Beam attention before its Runner constructor chooses ACL
-graph replay behavior. Plain vLLM engines keep native selection.
+to auto. The resolved class is not an `AscendAttentionBackend` subclass, which
+keeps vLLM-Ascend's graph manager on the plain replay path. Plain vLLM engines
+keep native selection.
 
 ## External platforms
 
@@ -138,8 +173,11 @@ def probe():
 The class extends `GRPlatform` and may also inherit its vendor's native
 `Platform`, as the built-ins do. Declare `native_platform_type` to validate
 compatibility. A vendor reusing CUDA can subclass `CudaGRPlatform` and override
-only the relevant methods. Platform API 3 is the direct-method interface;
-plugins implementing the retired plan/binding API must migrate.
+only the relevant methods. Plugins target a specific vllm-gr release;
+compatibility is enforced structurally at discovery (a `GRPlatform` subclass,
+a zero-argument probe, and the declared `native_platform_type`), not by a
+version number. Plugins implementing the retired plan/binding API must
+migrate to the direct-method interface.
 
 Install the vendor's native vLLM platform and GR platform package in each engine
 and worker environment. GR's packaging continues to support its existing CUDA

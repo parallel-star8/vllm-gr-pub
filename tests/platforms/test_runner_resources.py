@@ -41,6 +41,21 @@ def execution() -> Any:
     return SimpleNamespace(is_available=lambda: True, close=Mock())
 
 
+def test_misrouted_custom_marker_fails_at_startup(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A CUSTOM marker with no Beam-capable layers is a seam misroute: the
+    engine must fail at initialization, not at the first beam request."""
+    config = SimpleNamespace(additional_config={}, model_config=SimpleNamespace(max_model_len=4096))
+    GRConfig(attention_backend=GRAttentionBackend.CUSTOM).write_to_vllm_config(config)
+    misrouted = SimpleNamespace(
+        vllm_config=config,
+        model=SimpleNamespace(modules=lambda: [SimpleNamespace(impl=SimpleNamespace())]),
+    )
+    select(monkeypatch, execution())
+    with pytest.raises(RuntimeError, match="misrouted"):
+        lifecycle.initialize_gr_attention(misrouted)
+    assert not getattr(misrouted, "_gr_ready", False)
+
+
 def test_engines_own_separate_attention_and_close_idempotently(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

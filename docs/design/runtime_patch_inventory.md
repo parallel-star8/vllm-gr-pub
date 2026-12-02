@@ -23,12 +23,23 @@ Scope: `core`; backend ID: `null`
 
 Owner: `vllm_gr/plugin.py`
 
-Installer: `vllm_gr.plugin.register`
+Installer: `vllm_gr.platforms.install_gr_platform_on_worker` (attention seam)
+and `vllm_gr.plugin.register` (runtime patch plan)
 
-The plugin discovers an independent `current_gr_platform`. A narrow selector
-bridge handles GR CUSTOM for the current engine and delegates to that platform's
-`get_gr_attention_backend_cls`. Native `current_platform` and the CUSTOM
-registry remain unchanged. Engine-dependent selections bypass the native cache.
+The plugin discovers an independent `current_gr_platform`. GR Worker
+construction installs it as that worker process's `current_platform`, so
+vLLM's native selector consults `GRPlatform.get_attn_backend_cls`, and writes
+the engine's Beam intent into `attention_config.backend`. That field is part of
+the selector cache key. `CUSTOM` is also vLLM's slot for separately registered
+native backends, so the override answers `CUSTOM` with the Beam backend only
+while vLLM builds an engine whose GR settings select it, read from the current
+vLLM configuration; everything else defers to the vendor platform through
+`super()`. The selector cache is not keyed on the engine, so it is cleared
+when the GR Worker installs the platform and again when the GR model load
+ends, whether or not the load succeeded. The installed platform must extend
+the process's vendor platform, which is recorded for state vLLM caches per
+platform class. Non-worker processes keep the vendor platform and the CUSTOM
+registry is never claimed.
 
 Risk: `high`; process roles: `main`, `engine_core`, `worker`
 

@@ -14,12 +14,23 @@ patches:
   scope: core
   backend_id: null
   owner: vllm_gr/plugin.py
-  installer: vllm_gr.plugin.register
-  activation: vLLM loads the general plugin; GR discovers an independent platform and installs an engine-scoped
-    CUSTOM selector bridge without replacing native current_platform or the CUSTOM registry
+  installer: vllm_gr.platforms.install_gr_platform_on_worker (attention seam in GR Worker processes)
+    and vllm_gr.plugin.register (runtime patch plan in every process)
+  activation: GR Worker construction installs the discovered platform as that worker process's current_platform,
+    so vLLM's native selector consults GRPlatform.get_attn_backend_cls, and writes the engine's Beam intent
+    into attention_config.backend. That field is part of the selector cache key. CUSTOM is also vLLM's slot
+    for separately registered native backends, so the override answers CUSTOM with the Beam backend only
+    while vLLM builds an engine whose GR settings select it, read from the current vLLM configuration;
+    everything else defers to the vendor platform through super(). The selector cache is not keyed on the
+    engine, so it is cleared when the GR Worker installs the platform and again when the GR model load
+    ends, whether or not the load succeeded. The installed platform must extend the process's vendor
+    platform, which is recorded for state vLLM caches per platform class. Non-worker processes keep the
+    vendor platform and the CUSTOM registry is never claimed
   validator_or_test:
   - tests/patch/test_patch_initialization.py::test_plugin_exposes_simple_per_patch_status
   - tests/platforms/test_platform_attention_seam.py
+  - tests/integration/test_ascend_attention_backend.py
+  - tests/v1/attention/test_attention_backend_custom.py
   - tests/platforms/test_runtime_wiring.py
   - tests/platforms/test_platform_plugins.py
   - tests/platforms/test_import_isolation.py::test_cuda_plugin_initialization_does_not_import_ascend
@@ -27,7 +38,8 @@ patches:
   - main
   - engine_core
   - worker
-  target: vllm_gr.plugin.register and vllm.v1.attention.selector._cached_get_attn_backend
+  target: vllm.platforms.current_platform (GR Worker processes) and the native Platform.get_attn_backend_cls
+    contract through vLLM's attention selector
   risk: high
   contract: plugin-entrypoint
   removal_condition: runtime patch installation is no longer required

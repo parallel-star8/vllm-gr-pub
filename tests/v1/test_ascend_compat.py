@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import subprocess
 import sys
-from functools import lru_cache
 from types import ModuleType, SimpleNamespace
 from typing import Any
 from unittest import mock
@@ -14,7 +13,6 @@ import pytest
 
 from tests.helpers.paths import REPO_ROOT
 from vllm_gr.platforms.ascend import config_patch
-from vllm_gr.v1.attention import selector_patch
 
 
 def test_import_does_not_load_npu_worker() -> None:
@@ -35,23 +33,6 @@ for module_name in ("torch_npu", "vllm_ascend", "vllm_ascend.worker.worker"):
         capture_output=True,
         text=True,
     )
-
-
-@pytest.mark.l1  # type: ignore[misc]
-def test_selector_cache_reset_clears_cached_resolutions(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from vllm.v1.attention import selector
-
-    @lru_cache
-    def lookup(key: str) -> object:
-        return object()
-
-    monkeypatch.setattr(selector, "_cached_get_attn_backend", lookup)
-    cached = lookup("key")
-    selector_patch.clear_attention_backend_cache()
-    assert selector._cached_get_attn_backend is lookup
-    assert lookup("key") is not cached
 
 
 def _install_fake_ascend_config(

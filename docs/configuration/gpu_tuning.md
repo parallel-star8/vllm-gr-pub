@@ -169,7 +169,7 @@ in the following sections tune the full-vocabulary path. See
 | `async-scheduling`, `enable-chunked-prefill` | Beam requires asynchronous scheduling and complete Prefill. Keep `true` and `false`, respectively. Partial Prefill scheduling is unsupported. |
 | `enable-prefix-caching` | Cross-request reuse of already computed prefix KV. It can reduce Prefill model work for repeated prefixes. Measure cache-miss and cache-hit workloads separately and record cache state. |
 | `enforce-eager` | `true` disables graph execution for a diagnostic reference. For replay measurements use `false` and check actual graph dispatch. |
-| `attention-config.backend` | Select the supported attention backend. The CUDA Beam optimizations use `CUSTOM`. Use the native attention configuration rather than placing the backend under `gr`. |
+| `attention-config.backend` | Select the supported attention backend. The CUDA Beam optimizations use `CUSTOM`. Use the native attention configuration rather than placing the backend under `gr`. Engine creation fails when another backend is selected explicitly together with GR `CUSTOM`, globally or for one attention kind. |
 
 The supported execution constraints are enforced in the
 [runtime validation](../../vllm_gr/config/execution.py). See

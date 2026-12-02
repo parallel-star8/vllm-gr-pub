@@ -8,8 +8,10 @@ vLLM calls ``load_general_plugins()`` in every process (main, EngineCore subproc
 Worker subprocess), which discovers and executes this entry point.
 
 This module is the formal runtime initialization boundary for vllm-gr.
-It checks runtime compatibility and installs the patches for Beam Search,
-sliced vocabulary projection, and Ascend integration.
+It checks runtime compatibility and installs the Beam frontend patch plan.
+Beam attention routing itself lives on the native platform seam
+(:meth:`GRPlatform.get_attn_backend_cls`), which the GR Worker installs for
+its process via :func:`vllm_gr.platforms.install_gr_platform_on_worker`.
 """
 
 import logging
@@ -34,9 +36,6 @@ def initialize_runtime(*, required: bool = True) -> dict[str, object]:
         if required:
             raise
         return {"patch_count": 0, "patches": {}}
-    from vllm_gr.v1.attention.selector_patch import install_gr_attention_selector
-
-    install_gr_attention_selector()
     configure_model_runner_default()
     integration.check_environment()
 
@@ -48,7 +47,6 @@ def initialize_runtime(*, required: bool = True) -> dict[str, object]:
     state: dict[str, object] = {
         "patch_count": patch_count,
         "patches": report.statuses() if report is not None else {},
-        "attention_selector": True,
     }
     logger.debug("vllm-gr runtime initialized: patches=%d", patch_count)
     return state

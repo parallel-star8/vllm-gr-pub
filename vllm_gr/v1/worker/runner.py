@@ -56,6 +56,16 @@ def initialize_gr_attention(runner: Any) -> None:
                     )
                 )
             )
+            if not layers:
+                # The seam must have routed every Attention layer to the Beam
+                # backend. Reaching here means the engine was misrouted to
+                # native attention: fail at startup, not at the first beam
+                # request deep in the runner.
+                raise RuntimeError(
+                    "GR attention backend CUSTOM selected but no Beam attention "
+                    "layers were constructed: the platform attention seam "
+                    "misrouted this engine to native attention"
+                )
             for impl in layers:
                 impl.validate_execution(execution)
             for impl in layers:
@@ -105,6 +115,15 @@ def load_gr_model(original, *, close_runtime=None):
             except Exception:
                 logger.exception("Failed to release constraints after model load failure")
             raise
+        finally:
+            # Model construction resolved this engine's attention classes.
+            # vLLM's selector cache does not key on the engine and CUSTOM is
+            # shared with native custom backends, so a later engine in this
+            # process must not be answered from these entries. This runs for
+            # a failed load too, which may have constructed some layers.
+            from vllm_gr.platforms import fence_attention_selection_cache
+
+            fence_attention_selection_cache()
 
     return load
 

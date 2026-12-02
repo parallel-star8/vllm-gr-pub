@@ -74,7 +74,6 @@ def test_plugin_routes_validation_and_patches_through_selected_integration(
         assert state == {
             "patch_count": 2 if device_type == "npu" else 1,
             "patches": {},
-            "attention_selector": True,
         }
         beam.assert_called_with()
 

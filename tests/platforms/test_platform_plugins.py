@@ -241,15 +241,6 @@ def test_incompatible_or_broken_winner_never_falls_back(platform_wheel: Path) ->
                 raise AssertionError("malformed probe silently fell back to CUDA")
         assert not vendor.instances and "gr_plugin_fixture.cuda" not in __import__("sys").modules
         vendor.probe = original_probe
-        vendor.VendorPlatform.api_version = 300
-        try:
-            table.get_current_gr_platform()
-        except RuntimeError as exc:
-            assert "platform API 300" in str(exc) and "gr-test-vendor-platform" in str(exc)
-        else:
-            raise AssertionError("incompatible external platform was accepted")
-        assert vendor.instances == []
-        vendor.VendorPlatform.api_version = 3
         from tests.helpers.native_platform import VendorNative
         vendor.VendorPlatform.native_platform_type = VendorNative
         try:

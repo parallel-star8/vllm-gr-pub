@@ -251,7 +251,6 @@ def test_plugin_exposes_simple_per_patch_status(
     reapply.assert_called_once_with(integration=integration)
     assert state == {
         "patch_count": 1,
-        "attention_selector": True,
         "patches": {"flat_logprobs": "applied"},
     }
 

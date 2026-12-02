@@ -84,10 +84,27 @@ class BeamAttentionExecution(Protocol):
     ) -> None: ...
 
 
+def _building_gr_attention_engine() -> bool:
+    """Whether the engine vLLM is building selects GR attention.
+
+    vLLM sets the engine's own configuration for the duration of model
+    construction, which is the only time attention classes are resolved, so
+    this reads the engine being built rather than process-wide state.
+    """
+    from vllm.config import get_current_vllm_config_or_none
+
+    from vllm_gr.config import GRAttentionBackend, GRConfig
+
+    config = get_current_vllm_config_or_none()
+    return (
+        config is not None
+        and GRConfig.from_vllm_config(config).attention_backend is GRAttentionBackend.CUSTOM
+    )
+
+
 class GRPlatform(Platform):
     """Select concrete GR implementations; engine state belongs to the runner."""
 
-    api_version = 3
     native_platform_type: type[Platform] | None = None
     backend_id = "unspecified"
     plugin_distribution: str | None = None
@@ -136,10 +153,34 @@ class GRPlatform(Platform):
         """Additional device checks, run by the authoritative EngineCore."""
 
     @classmethod
-    def get_gr_attention_backend_cls(
-        cls, selected_backend, attn_selector_config, num_heads: int | None = None
+    def get_attn_backend_cls(
+        cls,
+        selected_backend,
+        attn_selector_config,
+        num_heads: int | None = None,
     ) -> str:
-        return "vllm_gr.v1.attention.backends.beam_attn.BeamAttentionBackend"
+        """The single Beam attention selection seam (native Platform contract).
+
+        The Beam backend is answered for the CUSTOM backend only while vLLM is
+        building an engine whose GR settings select it; everything else defers
+        to the vendor platform through ``super()``. ``CUSTOM`` is also vLLM's
+        public slot for separately registered native backends, so the backend
+        alone cannot tell a GR engine from an ordinary one. vLLM exposes the
+        engine being built through its current configuration, which it sets for
+        the duration of model construction. The GR Worker writes the CUSTOM
+        field from the engine's GR settings right before building its runner.
+        The shared ``AttentionBackendEnum.CUSTOM`` registry slot is never
+        claimed, and the resolved class (not an ``AscendAttentionBackend``
+        subclass) also keeps vllm-ascend's graph manager on the plain replay
+        path.
+        """
+        from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+        if selected_backend is AttentionBackendEnum.CUSTOM and _building_gr_attention_engine():
+            return "vllm_gr.v1.attention.backends.beam_attn.BeamAttentionBackend"
+        return super().get_attn_backend_cls(
+            selected_backend, attn_selector_config=attn_selector_config, num_heads=num_heads
+        )
 
     def get_attention_execution(self) -> BeamAttentionExecution:
         raise NotImplementedError(f"{self.backend_id} has no Beam attention implementation")

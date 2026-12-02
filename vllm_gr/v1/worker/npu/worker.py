@@ -17,10 +17,16 @@ class AscendGRWorker(NPUWorker):
     reload_trie = reload_trie
 
     def __init__(self, *args, **kwargs):
+        from vllm_gr.platforms import install_gr_platform_on_worker
         from vllm_gr.platforms.ascend.config_patch import install_ascend_config_filter
 
         install_ascend_config_filter()
         super().__init__(*args, **kwargs)
+        # worker_cls proved this process runs a GR engine: take the platform
+        # slot so vLLM's native attention seam consults the GR platform, and
+        # carry this engine's Beam intent in the native backend field before
+        # any runner is built (vllm-ascend resets the field at config creation).
+        install_gr_platform_on_worker(self.vllm_config)
 
     def init_device(self):
         from .kv_layout_patch import apply_npu_contiguous_kv_cache_patch

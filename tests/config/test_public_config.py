@@ -422,6 +422,12 @@ def test_startup_logs_the_complete_public_snapshot(monkeypatch: pytest.MonkeyPat
 
 
 def test_native_attention_backend_reaches_worker_snapshot(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A requested native CUSTOM backend reaches the worker through GR settings.
+
+    The native field is not the carrier: vLLM-Ascend resets it to None while
+    creating the configuration, and the GR Worker writes it back from these
+    settings before building its runner.
+    """
     from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
     from vllm_gr.config import GRAttentionBackend
@@ -430,12 +436,17 @@ def test_native_attention_backend_reaches_worker_snapshot(monkeypatch: pytest.Mo
     host = SimpleNamespace(
         additional_config={},
         scheduler_config=SimpleNamespace(max_num_seqs=8, async_scheduling=True),
-        attention_config=SimpleNamespace(backend=AttentionBackendEnum.CUSTOM),
+        attention_config=SimpleNamespace(backend=None),
     )
     monkeypatch.setattr(arg_utils_gr, "origin_create_engine_config", lambda *a: host)
     monkeypatch.setattr(arg_utils_gr, "get_current_gr_platform", lambda: test_platform("cuda"))
-    arg_utils_gr.create_engine_config(SimpleNamespace(additional_config={"vllm_gr": {"gr": {}}}))
+    args = SimpleNamespace(
+        additional_config={"vllm_gr": {"gr": {}}},
+        attention_backend=AttentionBackendEnum.CUSTOM,
+    )
+    arg_utils_gr.create_engine_config(args)
     assert GRConfig.from_vllm_config(host).attention_backend is GRAttentionBackend.CUSTOM
+    assert host.attention_config.backend is None
 
 
 def test_existing_runner_reads_republished_config() -> None:
