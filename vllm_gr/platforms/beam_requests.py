@@ -36,10 +36,8 @@ def validate_gr_device_config(config: Any, request: BeamBatchRequest | None = No
         platform = None
     from vllm_gr.platforms.identity import qualified_class_name
 
-    same_platform = platform is not None and (
-        limits.platform_class == qualified_class_name(type(platform))
-        or limits.platform_class is None
-        and limits.device_type == platform.device_type
+    same_platform = platform is not None and limits.platform_class == qualified_class_name(
+        type(platform)
     )
     if same_platform and platform is not None:
         platform.validate_gr_request(config, request)

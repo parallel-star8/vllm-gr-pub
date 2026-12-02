@@ -12,8 +12,10 @@ import torch
 from tests.helpers.gr_config import worker_config
 from vllm_gr.config import GRConfig
 from vllm_gr.constraints.backend import ConstraintOutput
+from vllm_gr.v1.attention.backends.ascend.context import (
+    AscendBeamAttentionContext as BeamAttentionContext,
+)
 from vllm_gr.v1.beam import BEAM_DATA_VAR
-from vllm_gr.v1.beam.attention_context import BeamAttentionContext
 from vllm_gr.v1.beam.dispatch import GR_RETIRE_RESULT_ATTR, GRRetireMetadata
 from vllm_gr.v1.beam.session import BeamSearchSession
 from vllm_gr.v1.worker.npu import npu_beam_stage_runner as stage_module

@@ -85,12 +85,15 @@ patches:
   backend_id: null
   owner: vllm_gr/engine/arg_utils.py
   installer: vllm_gr.engine.arg_utils.patch_create_engine_config
-  activation: the frontend installs the creation hook; only engines carrying GR settings run GR finalization
+  activation: the frontend installs the creation hook; only engines carrying GR settings run GR finalization.
+    Finalization publishes the selected platform's Beam limits. Remote admission reads that snapshot;
+    local admission before publication asks the selected platform and never infers capabilities from device names
   validator_or_test:
   - vllm_gr.engine.arg_utils.validate_engine_args_patch
   - tests/engine/test_native_engine_args_example.py
   - tests/v1/attention/test_attention_backend_custom.py
   - tests/engine/test_gr_config.py::test_canonical_inputs_produce_identical_worker_configuration
+  - tests/platforms/test_admission_platform_policy.py
   process_roles:
   - main
   - api_server
@@ -302,7 +305,8 @@ patches:
   backend_id: ascend
   owner: vllm_gr/v1/worker/npu/kv_layout_patch.py
   installer: vllm_gr.v1.worker.npu.kv_layout_patch.apply_npu_contiguous_kv_cache_patch
-  activation: AscendGRWorker.init_device before native runner construction; known Ascend 0.30.0rc2 bindings
+  activation: AscendGRWorker.init_device before native runner construction; known Ascend 0.30.0rc2 bindings;
+    exact AscendBeamAttentionImpl layers only
   validator_or_test:
   - tests/v1/test_npu_kv_layout.py
   - tests/platforms/test_ascend_worker.py::test_ascend_subclass_preserves_initialization_order_and_native_class

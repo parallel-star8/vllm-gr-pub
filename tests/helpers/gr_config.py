@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -43,6 +43,17 @@ def test_platform(device: str | None) -> GRPlatform:
 
 
 setattr(test_platform, "__test__", False)
+
+
+def publish_test_limits(config: Any, device: str) -> None:
+    """Publish the simulated engine's platform capabilities for frontend tests."""
+    if not hasattr(config, "additional_config"):
+        config.additional_config = {}
+    device = device.split(":", 1)[0]
+    limits = test_platform(device).get_beam_limits(config)
+    if device not in ("cuda", "npu"):
+        limits = replace(limits, constraint_backend=None)
+    config.additional_config["vllm_gr_limits"] = asdict(limits)
 
 
 def config_host(additional_config: object | None = None) -> SimpleNamespace:

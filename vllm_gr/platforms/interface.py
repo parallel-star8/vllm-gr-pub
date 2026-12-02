@@ -16,16 +16,13 @@ if TYPE_CHECKING:
 
 
 class BeamAttentionExecution(Protocol):
-    """Platform-specific Beam Attention execution primitives."""
+    """Execution methods shared by runners and Beam routing.
+
+    Attention kernel signatures belong to the concrete Impl, which adapts
+    its own executor. They are deliberately outside this common protocol.
+    """
 
     def is_available(self) -> bool: ...
-
-    def get_flash_attn_version(
-        self,
-        *,
-        requires_alibi: bool = False,
-        head_size: int | None = None,
-    ) -> int | None: ...
 
     def supports_sinks(self) -> bool: ...
 
@@ -50,37 +47,6 @@ class BeamAttentionExecution(Protocol):
         slot: int,
         decode_step: int,
         beam_session: Any = None,
-    ) -> None: ...
-
-    def prefill_attention(
-        self,
-        output: Any,
-        query: Any,
-        key_cache: Any,
-        value_cache: Any,
-        attn_metadata: Any,
-        sliding_window_size: list[int] | tuple[int, int] | None,
-        scale: float,
-        logits_soft_cap: float,
-        vllm_flash_attn_version: int,
-        s_aux: Any = None,
-        alibi_slopes: Any = None,
-    ) -> None: ...
-
-    def cascade_attention(
-        self,
-        output: Any,
-        query: Any,
-        key_cache: Any,
-        value_cache: Any,
-        attn_metadata: Any,
-        sliding_window_size: list[int] | tuple[int, int] | None,
-        scale: float,
-        logits_soft_cap: float,
-        vllm_flash_attn_version: int,
-        s_aux: Any = None,
-        alibi_slopes: Any = None,
-        beam_pool: Any = None,  # Per-layer pool (GPU incremental decode only)
     ) -> None: ...
 
 
@@ -109,7 +75,7 @@ class GRPlatform(Platform):
     backend_id = "unspecified"
     plugin_distribution: str | None = None
     vendor_distribution: str | None = None
-    beam_attention_layout: str | None = None
+    beam_attention_backend_cls: str | None = None
     canonical_constraint_backend = "platform"
     default_use_v2_model_runner: bool | None = None
     default_worker_decision = False
@@ -177,7 +143,9 @@ class GRPlatform(Platform):
         from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
         if selected_backend is AttentionBackendEnum.CUSTOM and _building_gr_attention_engine():
-            return "vllm_gr.v1.attention.backends.beam_attn.BeamAttentionBackend"
+            if cls.beam_attention_backend_cls is None:
+                raise NotImplementedError(f"{cls.__name__} has no Beam attention backend")
+            return cls.beam_attention_backend_cls
         return super().get_attn_backend_cls(
             selected_backend, attn_selector_config=attn_selector_config, num_heads=num_heads
         )

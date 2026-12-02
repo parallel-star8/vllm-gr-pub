@@ -17,6 +17,8 @@ from tests.helpers.native_platform import native_platform
 from tests.helpers.paths import REPO_ROOT
 from vllm_gr.platforms.errors import UnsupportedBackendError
 from vllm_gr.v1.attention.backends import beam_attn
+from vllm_gr.v1.attention.backends.ascend.beam_attn import AscendBeamAttentionImpl
+from vllm_gr.v1.attention.backends.cuda.beam_attn import CudaBeamAttentionImpl
 
 try:
     import torch_npu  # noqa: F401
@@ -31,8 +33,16 @@ def test_facade_import_does_not_load_platform_execution_modules() -> None:
     code = """
 import sys
 
+import vllm_gr.platforms
+
+def unexpected_platform_resolution():
+    raise AssertionError("shared attention import must not resolve hardware")
+
+vllm_gr.platforms.get_current_gr_platform = unexpected_platform_resolution
 import vllm_gr.v1.attention.backends.beam_attn
 
+assert "vllm_gr.v1.attention.backends.cuda.beam_attn" not in sys.modules
+assert "vllm_gr.v1.attention.backends.ascend.beam_attn" not in sys.modules
 assert "vllm_gr.v1.attention.backends.beam_attn_gpu" not in sys.modules
 assert "vllm_gr.v1.attention.backends.beam_attn_npu" not in sys.modules
 """
@@ -148,8 +158,6 @@ def test_npu_dispatch_selects_execution_mode_module(
     mode: str,
     expected_module_name: str,
 ) -> None:
-    monkeypatch.setattr(beam_attn, "CUDA_DEVICE", False)
-    monkeypatch.setattr(beam_attn, "NPU_DEVICE", True)
     from tests.helpers.ascend_platform import AscendGRPlatform
     from vllm_gr.platforms.ascend import decode
 
@@ -195,10 +203,8 @@ def test_forward_preserves_cache_and_attention_arguments(
         "_get_platform_execution_module",
         lambda: execution,
     )
-    monkeypatch.setattr(beam_attn, "NPU_DEVICE", tuple_cache)
-    monkeypatch.setattr(beam_attn, "CUDA_DEVICE", not tuple_cache)
 
-    impl = object.__new__(beam_attn.BeamAttentionImpl)
+    impl = object.__new__(AscendBeamAttentionImpl if tuple_cache else CudaBeamAttentionImpl)
     impl.kv_sharing_target_layer_name = None
     impl.kv_cache_dtype = "auto"
     impl.sliding_window = (6, 0)
@@ -260,7 +266,10 @@ def test_forward_preserves_cache_and_attention_arguments(
     assert cascade_args["sliding_window_size"] == [6, 0]
     assert cascade_args["scale"] == 0.5
     assert cascade_args["logits_soft_cap"] == 9.0
-    assert cascade_args["vllm_flash_attn_version"] == 3
+    if tuple_cache:
+        assert "vllm_flash_attn_version" not in cascade_args
+    else:
+        assert cascade_args["vllm_flash_attn_version"] == 3
     assert cascade_args["s_aux"] is impl.sinks
     assert cascade_args["alibi_slopes"] is impl.alibi_slopes
 
@@ -289,8 +298,6 @@ def test_forward_incremental_uses_beam_pool_and_skips_paged_cache(
         cache_unshared_kv=write_eager_step,
     )
     monkeypatch.setattr(beam_attn, "_get_platform_execution_module", lambda: execution)
-    monkeypatch.setattr(beam_attn, "CUDA_DEVICE", True)
-    monkeypatch.setattr(beam_attn, "NPU_DEVICE", False)
 
     # Create a session using our 3-layer architecture
     context = BeamAttentionContext(
@@ -316,7 +323,7 @@ def test_forward_incremental_uses_beam_pool_and_skips_paged_cache(
         prefix_indices=torch.arange(2),
     )
 
-    impl = object.__new__(beam_attn.BeamAttentionImpl)
+    impl = object.__new__(CudaBeamAttentionImpl)
     impl.kv_sharing_target_layer_name = None
     impl.kv_cache_dtype = "auto"
     impl.sliding_window = (-1, -1)
@@ -398,7 +405,9 @@ def test_npu_prefill_attention_consumes_common_metadata(
         beam_attn_npu = importlib.import_module(npu_name)
     monkeypatch.setattr(beam_attn_npu, "torch_npu", fake_torch_npu)
 
-    from vllm_gr.v1.attention.backends.beam_attn_metadata import BeamAttentionMetadata
+    from vllm_gr.v1.attention.backends.ascend.metadata import (
+        AscendBeamAttentionMetadata as BeamAttentionMetadata,
+    )
 
     block_table = torch.tensor([[0, 1], [2, 3]], dtype=torch.int32)
     metadata = BeamAttentionMetadata(
@@ -434,7 +443,6 @@ def test_npu_prefill_attention_consumes_common_metadata(
         sliding_window_size=None,
         scale=0.125,
         logits_soft_cap=0.0,
-        vllm_flash_attn_version=0,
     )
 
     assert fia_kwargs["query"].shape == (7, 8, 64)
@@ -464,8 +472,6 @@ def test_incremental_forward_rejects_invalid_state_before_cache_write(
     def unexpected(*args: Any, **kwargs: Any) -> None:
         raise AssertionError("invalid beam state reached a device operation")
 
-    monkeypatch.setattr(beam_attn, "CUDA_DEVICE", True)
-    monkeypatch.setattr(beam_attn, "NPU_DEVICE", False)
     monkeypatch.setattr(
         beam_attn,
         "_get_platform_execution_module",
@@ -480,7 +486,7 @@ def test_incremental_forward_rejects_invalid_state_before_cache_write(
         suffix_max_q_len=2 if invalid == "multi-query" else 1,
         beam_session=None if invalid == "missing-session" else session,
     )
-    impl = object.__new__(beam_attn.BeamAttentionImpl)
+    impl = object.__new__(CudaBeamAttentionImpl)
     impl.vllm_flash_attn_version = 2
     impl.head_size = 8
     tensor = torch.empty(2, 1, 8)

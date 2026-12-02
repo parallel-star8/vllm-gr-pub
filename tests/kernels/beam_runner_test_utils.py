@@ -6,7 +6,9 @@ from __future__ import annotations
 
 import torch
 
-from vllm_gr.v1.beam.attention_context import BeamAttentionContext
+from vllm_gr.v1.attention.backends.cuda.context import (
+    CudaBeamAttentionContext as BeamAttentionContext,
+)
 from vllm_gr.v1.beam.session import BeamSearchSession
 from vllm_gr.v1.worker.cuda.beam_search_runner import BeamSearchRunner
 from vllm_gr.v1.worker.cuda.beam_state import BeamSearchState

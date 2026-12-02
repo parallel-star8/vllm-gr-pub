@@ -47,6 +47,7 @@ class AscendGRModelRunner(NPUModelRunner):
     retire_gr_stage = execute_npu_gr_retirement
     capture_gr_startup = capture_ascend_forward
     gr_graph_status = _stage_graph_status
+    gr_graph_runtime_stats = gr.graph_runtime_stats
 
     def sample_gr_stage(self, grammar_output=None):
         return self._gr_npu_stage_runner.sample(grammar_output)

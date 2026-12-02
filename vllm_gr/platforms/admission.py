@@ -68,36 +68,18 @@ def local_kv_geometry(config: Any) -> tuple[int | None, int | None]:
     return heads, head_size
 
 
-def beam_limits(config: Any) -> BeamLimits:
+def beam_limits(config: Any, *, platform: Any = None) -> BeamLimits:
     additional = getattr(config, "additional_config", None) or {}
     fields = additional.get("vllm_gr_limits")
     if fields is not None:
         return BeamLimits(**fields)
-    # Before admission a host config may carry only native placement.
-    device = getattr(getattr(config, "device_config", None), "device", None)
-    placement = str(device).split(":", 1)[0] if device is not None else None
-    scheduler = getattr(config, "scheduler_config", None)
-    budget = getattr(scheduler, "max_num_batched_tokens", None) if placement == "npu" else None
-    backend = placement if placement in ("cuda", "npu") else ("cuda" if placement is None else None)
-    generation = "v2" if getattr(config, "use_v2_model_runner", False) else "v1"
-    heads, size = None, None
-    if placement == "npu":
-        from vllm_gr.config import GRConfig
+    # Local pre-admission callers use the selected integration. Remote frontends
+    # carry the published snapshot above and do not need a hardware plugin.
+    from vllm_gr.platforms import get_current_gr_platform
 
-        if GRConfig.from_vllm_config(config).beam_max_decode_steps > 3:
-            heads, size = local_kv_geometry(config)
-    return BeamLimits(
-        placement,
-        budget,
-        placement == "npu",
-        backend,
-        generation,
-        heads,
-        size,
-        supports_unconstrained=backend is not None,
-        supports_dynamic_width=backend is not None,
-        supports_sid_stage_vocab=placement == "npu",
-    )
+    if platform is None:
+        platform = get_current_gr_platform()
+    return platform.get_beam_limits(config)
 
 
 def validate_beam_batch(request: BeamBatchRequest, limits: BeamLimits) -> None:

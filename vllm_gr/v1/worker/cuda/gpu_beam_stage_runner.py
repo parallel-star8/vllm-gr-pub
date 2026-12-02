@@ -695,9 +695,7 @@ class GPUBeamStageRunner:
         from vllm_gr.v1.attention.backends.beam_attn_gpu import (
             GPUBeamAttentionBatch,
         )
-        from vllm_gr.v1.attention.backends.beam_attn_metadata import (
-            build_async,
-        )
+        from vllm_gr.v1.attention.backends.cuda.metadata import build_async
 
         if self.prepared is None or self.prepared.metadata != m or self.inputs is None:
             raise RuntimeError(
@@ -1237,10 +1235,8 @@ def get_stage_runner(
     dispatch_session = validate_dispatch_session(scheduler_output)
     stages = validate_dispatch(scheduler_output, session=dispatch_session)
     (m,) = stages
-    from vllm_gr.v1.worker.gr_context import (
-        _create_beam_context,
-        _get_gr_config,
-    )
+    from vllm_gr.v1.attention.backends.cuda.context import create_beam_context
+    from vllm_gr.v1.worker.gr_context import _get_gr_config
 
     cfg = _get_gr_config(worker)
     capacity = GRExecutionCapacity(cfg.beam_max_width)
@@ -1356,7 +1352,7 @@ def get_stage_runner(
         raise ValueError("multi-trie execution requires the initial batch request")
     context = getattr(worker, "_beam_context", None)
     if context is None:
-        context = _create_beam_context(worker, cfg, max_batch=max(SUPPORTED_BATCH_SIZES))
+        context = create_beam_context(worker, cfg, max_batch=max(SUPPORTED_BATCH_SIZES))
         worker._beam_context = context
     if (
         context.registry.num_active_sessions

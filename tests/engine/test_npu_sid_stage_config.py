@@ -55,9 +55,28 @@ def _mapping(*, enabled: bool = True) -> dict[str, Any]:
     return cast(dict[str, Any], gr_config_to_mapping(config))
 
 
-def _device_config(device: str | None, *, enabled: bool = True) -> SimpleNamespace:
+def _device_config(
+    device: str | None, *, enabled: bool = True, supports_sid_stage_vocab: bool = False
+) -> SimpleNamespace:
+    """A frontend receives capabilities explicitly, independently of placement."""
     return SimpleNamespace(
-        additional_config={GR_CONFIG_KEY: _mapping(enabled=enabled)},
+        additional_config={
+            GR_CONFIG_KEY: _mapping(enabled=enabled),
+            "vllm_gr_limits": asdict(
+                BeamLimits(
+                    device_type=device,
+                    max_decode_rows=None,
+                    retain_candidate_widths=False,
+                    constraint_backend="platform",
+                    runner_generation="v1",
+                    local_kv_heads=None,
+                    head_size=None,
+                    platform_class="vendor.Platform",
+                    supports_unconstrained=True,
+                    supports_sid_stage_vocab=supports_sid_stage_vocab,
+                )
+            ),
+        },
         device_config=SimpleNamespace(device=device),
     )
 
@@ -148,18 +167,18 @@ def test_sid_stage_vocab_rejects_mixed_canonical_and_legacy_inputs(
 
 
 @_parametrize("device", ["npu", "npu:0", "npu:7"])
-def test_sid_stage_vocab_admits_npu_without_importing_device_runtime(device: str) -> None:
-    validate_gr_device_config(_device_config(device))
+def test_sid_stage_vocab_admits_supported_snapshot_without_device_runtime(device: str) -> None:
+    validate_gr_device_config(_device_config(device, supports_sid_stage_vocab=True))
 
 
 @_parametrize("device", ["cuda", "cuda:0", None])
-def test_sid_stage_vocab_rejects_other_or_unknown_device(device: str | None) -> None:
+def test_sid_stage_vocab_rejects_unsupported_snapshot(device: str | None) -> None:
     with pytest.raises(ValueError, match=r"does not support beam.sid_stage_vocab"):
         validate_gr_device_config(_device_config(device))
 
 
 @_parametrize("device", ["cuda", "cuda:0", "npu", "npu:0", None])
-def test_full_vocabulary_default_keeps_device_admission(device: str | None) -> None:
+def test_full_vocabulary_default_keeps_snapshot_admission(device: str | None) -> None:
     validate_gr_device_config(_device_config(device, enabled=False))
 
 
@@ -170,21 +189,32 @@ pytestmark = pytest.mark.cpu_test
 @_parametrize("device", ["cuda", "npu", "vendor"])
 @_parametrize("supported", [False, True])
 def test_remote_sid_stage_admission_uses_platform_capability(device: str, supported: bool) -> None:
+    config = _device_config(device, supports_sid_stage_vocab=supported)
+    if supported:
+        validate_gr_device_config(config)
+    else:
+        with pytest.raises(ValueError, match="does not support beam.sid_stage_vocab"):
+            validate_gr_device_config(config)
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@_parametrize("device", ["cuda", "npu", "vendor", None])
+@_parametrize("supported", [False, True])
+def test_local_sid_stage_admission_uses_selected_platform_without_snapshot(
+    monkeypatch: pytest.MonkeyPatch, device: str | None, supported: bool
+) -> None:
+    from vllm_gr import platforms
+    from vllm_gr.platforms.interface import GRPlatform
+
+    class SelectedPlatform(GRPlatform):  # type: ignore[misc]
+        device_type = "vendor"
+        supports_unconstrained = True
+        supports_sid_stage_vocab = supported
+
+    selected = SelectedPlatform()
+    monkeypatch.setattr(platforms, "get_current_gr_platform", lambda: selected)
     config = _device_config(device)
-    config.additional_config["vllm_gr_limits"] = asdict(
-        BeamLimits(
-            device_type=device,
-            max_decode_rows=None,
-            retain_candidate_widths=False,
-            constraint_backend="platform",
-            runner_generation="v1",
-            local_kv_heads=None,
-            head_size=None,
-            platform_class="vendor.Platform",
-            supports_unconstrained=True,
-            supports_sid_stage_vocab=supported,
-        )
-    )
+    del config.additional_config["vllm_gr_limits"]
     if supported:
         validate_gr_device_config(config)
     else:

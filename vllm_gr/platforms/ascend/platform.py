@@ -20,7 +20,9 @@ class AscendGRPlatform(GRPlatform, NPUPlatform):
     native_platform_type = NPUPlatform
     backend_id = "ascend"
     vendor_distribution = "vllm-ascend"
-    beam_attention_layout = "ascend"
+    beam_attention_backend_cls = (
+        "vllm_gr.v1.attention.backends.ascend.beam_attn.AscendBeamAttentionBackend"
+    )
     canonical_constraint_backend = "npu"
     default_use_v2_model_runner = False
     default_worker_decision = True
@@ -95,7 +97,9 @@ class AscendGRPlatform(GRPlatform, NPUPlatform):
         from ..admission import beam_limits
         from .admission import validate_npu_device_config
 
-        validate_npu_device_config(beam_limits(config), GRConfig.from_vllm_config(config), request)
+        validate_npu_device_config(
+            beam_limits(config, platform=self), GRConfig.from_vllm_config(config), request
+        )
 
     def get_attention_execution(self) -> BeamAttentionExecution:
         from vllm.config import get_current_vllm_config_or_none

@@ -1183,7 +1183,9 @@ def test_npu_bsnd_config_defaults_off() -> None:
 
 
 def test_bsnd_metadata_resources_are_instance_owned() -> None:
-    from vllm_gr.v1.attention.backends.beam_attn_metadata import BeamAttentionMetadata
+    from vllm_gr.v1.attention.backends.ascend.metadata import (
+        AscendBeamAttentionMetadata as BeamAttentionMetadata,
+    )
 
     tensor = torch.empty(0)
     first = BeamAttentionMetadata(0, 0, tensor, 0, tensor, tensor, tensor)

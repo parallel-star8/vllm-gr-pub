@@ -20,7 +20,7 @@ ROOT = REPO_ROOT
 RUNNER = "vllm_gr/v1/worker/npu/npu_prefill_graph_runner.py"
 PATCH = "vllm_gr/v1/worker/npu/npu_model_runner_patch.py"
 ATTENTION = "vllm_gr/v1/attention/backends/beam_attn_npu.py"
-BACKEND = "vllm_gr/v1/attention/backends/beam_attn.py"
+BACKEND = "vllm_gr/v1/attention/backends/ascend/beam_attn.py"
 
 
 def extract(path: str, name: str, env: dict[str, Any]) -> Callable[..., Any]:
@@ -152,10 +152,7 @@ class BSNDRegressions(unittest.TestCase):
         fn = extract(
             BACKEND,
             "prefill_forward",
-            {
-                "NPU_DEVICE": True,
-                "CUDA_DEVICE": False,
-            },
+            {"cast": cast, "AscendBeamAttentionMetadata": SimpleNamespace},
         )
         owner = SimpleNamespace(
             kv_sharing_target_layer_name=None,
@@ -165,11 +162,12 @@ class BSNDRegressions(unittest.TestCase):
             logits_soft_cap=0,
             sinks=None,
             alibi_slopes=None,
-            vllm_flash_attn_version=None,
-            prefill_flash_attn_version=None,
             execution=platform,
         )
         owner._kv_cache_views = MethodType(extract(BACKEND, "_kv_cache_views", {}), owner)
+        shared = "vllm_gr/v1/attention/backends/beam_attn.py"
+        owner._cache_kv = MethodType(extract(shared, "_cache_kv", {}), owner)
+        owner._cache_scales = MethodType(extract(shared, "_cache_scales", {}), owner)
         meta = SimpleNamespace(
             prefill_fia_layout="BSND",
             num_reqs=4,

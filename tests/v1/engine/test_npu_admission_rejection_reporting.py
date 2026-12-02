@@ -86,6 +86,9 @@ def _config(
             else ConstraintConfig(),
         ),
     )
+    from tests.helpers.gr_config import publish_test_limits
+
+    publish_test_limits(config, device)
     return config
 
 
@@ -324,6 +327,9 @@ def test_deployment_and_preprocessing_faults_keep_the_real_error_path(
     request = _request(4, (2, 2, 2))
     if fault == "runner-v2":
         core.vllm_config.use_v2_model_runner = True
+        from tests.helpers.gr_config import publish_test_limits
+
+        publish_test_limits(core.vllm_config, "npu")
     elif fault == "runtime":
         core.vllm_config.scheduler_config.async_scheduling = False
     elif fault == "preprocessing":

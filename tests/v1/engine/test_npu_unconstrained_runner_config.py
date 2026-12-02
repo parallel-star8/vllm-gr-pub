@@ -11,7 +11,11 @@ from unittest.mock import Mock
 
 import pytest
 
-from tests.helpers.gr_config import engine_args_from_file, test_platform
+from tests.helpers.gr_config import (
+    engine_args_from_file,
+    publish_test_limits,
+    test_platform,
+)
 from vllm_gr.config import (
     ConstraintBackendKind,
     ConstraintConfig,
@@ -53,7 +57,7 @@ def _gr_config(mode: str) -> GRConfig:
 
 
 def _host(device: str, use_v2: bool) -> SimpleNamespace:
-    return SimpleNamespace(
+    config = SimpleNamespace(
         additional_config={},
         device_config=SimpleNamespace(device=device),
         scheduler_config=SimpleNamespace(async_scheduling=True, max_num_batched_tokens=8192),
@@ -61,6 +65,8 @@ def _host(device: str, use_v2: bool) -> SimpleNamespace:
         model_config=SimpleNamespace(is_hybrid=False),
         use_v2_model_runner=use_v2,
     )
+    publish_test_limits(config, device)
+    return config
 
 
 @pytest.mark.l1  # type: ignore[misc]

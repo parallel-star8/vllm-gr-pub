@@ -14,6 +14,9 @@ from unittest import mock
 import pytest
 
 from tests.helpers.paths import REPO_ROOT
+from vllm_gr.v1.attention.backends.ascend.beam_attn import AscendBeamAttentionBackend
+from vllm_gr.v1.attention.backends.cuda import metadata as cuda_metadata
+from vllm_gr.v1.attention.backends.cuda.beam_attn import CudaBeamAttentionBackend
 
 ROOT = REPO_ROOT
 if str(ROOT) not in sys.path:
@@ -296,15 +299,10 @@ class TestBeamAttentionVllmApiContract(unittest.TestCase):
         import torch
         from vllm.platforms.interface import DeviceCapability
 
-        from vllm_gr.v1.attention.backends import beam_attn
+        from vllm_gr.v1.attention.backends import beam_attn_gpu
 
-        execution = SimpleNamespace(is_available=lambda: True)
-        with (
-            mock.patch.object(beam_attn, "CUDA_DEVICE", True),
-            mock.patch.object(beam_attn, "NPU_DEVICE", False),
-            mock.patch.object(beam_attn, "_get_platform_execution_module", return_value=execution),
-        ):
-            reasons = beam_attn.BeamAttentionBackend.validate_configuration(
+        with mock.patch.object(beam_attn_gpu, "is_available", return_value=True):
+            reasons = CudaBeamAttentionBackend.validate_configuration(
                 head_size=128,
                 dtype=torch.bfloat16,
                 kv_cache_dtype="auto",
@@ -364,18 +362,16 @@ class TestBeamAttentionVllmApiContract(unittest.TestCase):
             with set_current_vllm_config(beam_config):
                 assert CudaGRPlatform.get_attn_backend_cls(
                     AttentionBackendEnum.CUSTOM, object()
-                ) == ("vllm_gr.v1.attention.backends.beam_attn.BeamAttentionBackend")
+                ) == ("vllm_gr.v1.attention.backends.cuda.beam_attn.CudaBeamAttentionBackend")
                 assert CudaGRPlatform.get_attn_backend_cls(None, object()) == "vendor.answer"
 
     def test_backend_pins_ascend_kv_cache_shape(self):
         """vLLM 0.30 dropped the base-class method; the NPU runner calls it."""
         from vllm import envs as vllm_envs
 
-        from vllm_gr.v1.attention.backends import beam_attn
-
         def shape_for(layout):
             with mock.patch.object(vllm_envs, "VLLM_KV_CACHE_LAYOUT", layout):
-                return beam_attn.BeamAttentionBackend.get_kv_cache_shape(8, 128, 2, 64)
+                return AscendBeamAttentionBackend.get_kv_cache_shape(8, 128, 2, 64)
 
         # Default (unset) and the token-major NHD view.
         assert shape_for(None) == (2, 8, 128, 2, 64)
@@ -400,10 +396,7 @@ class TestBeamAttentionVllmApiContract(unittest.TestCase):
 
         import torch
 
-        import vllm_gr.v1.attention.backends.beam_attn_metadata_tensors as beam_metadata_tensors
-        from vllm_gr.v1.attention.backends import beam_attn_metadata
-
-        builder = object.__new__(beam_attn_metadata.BeamAttentionMetadataBuilder)
+        builder = object.__new__(cuda_metadata.CudaBeamAttentionMetadataBuilder)
         builder.aot_schedule = True
         builder.cache_config = SimpleNamespace(cache_dtype="auto")
         builder.kv_cache_dtype = torch.bfloat16
@@ -414,12 +407,12 @@ class TestBeamAttentionVllmApiContract(unittest.TestCase):
         builder.aot_sliding_window = (-1, -1)
 
         with mock.patch.object(
-            beam_attn_metadata,
+            cuda_metadata,
             "get_scheduler_metadata",
             return_value={},
         ) as scheduler:
-            beam_metadata_tensors.get_schedule(
-                builder._tensor_context(),
+            cuda_metadata.get_schedule(
+                builder,
                 batch_size=2,
                 cu_query_lens=torch.tensor([0, 1, 2], dtype=torch.int32),
                 max_query_len=1,
@@ -427,7 +420,7 @@ class TestBeamAttentionVllmApiContract(unittest.TestCase):
                 max_seq_len=8,
                 causal=True,
                 max_num_splits=0,
-                scheduler=beam_attn_metadata.get_scheduler_metadata,
+                scheduler=cuda_metadata.get_scheduler_metadata,
             )
 
         kwargs = scheduler.call_args.kwargs

@@ -118,6 +118,10 @@ Owner: `vllm_gr/engine/arg_utils.py`
 
 Installer: `vllm_gr.engine.arg_utils.patch_create_engine_config`
 
+GR finalization publishes the selected platform's Beam limits. Remote admission
+uses that snapshot; local admission before publication queries the selected
+platform. Device names do not select capabilities or default to CUDA.
+
 Risk: `high`; process roles: `main`, `api_server`
 
 GR serve and `GRLLM` pass a validated snapshot through native
@@ -299,6 +303,10 @@ lets eligible Ascend xllm Beam layers request contiguous prefix K/V at native
 allocation. Attention row selection is a separate reader (`select_beam_rows`)
 that checks layout, strides and format before using the paged block table.
 An unsuitable layout keeps the gather path.
+
+The contiguous Beam prefix policy accepts the exact `AscendBeamAttentionImpl`
+class. Other implementations and subclasses retain native allocation policy.
+This guard follows the Ascend backend selected through the native platform seam.
 
 ## Retired patches
 

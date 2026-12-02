@@ -1098,3 +1098,18 @@ def capture_prefill_graphs(runner) -> None:
 
 
 make_patched_model_forward = make_patched_model_forward_npu
+
+
+def graph_runtime_stats(runner: Any) -> dict[str, Any]:
+    """Report the Ascend graph state without teaching shared diagnostics its layout."""
+    from vllm_gr.v1.worker.gr_context import _get_gr_config
+
+    return {
+        "beam_graph_batch_size": int(_get_gr_config(runner).beam_graph_batch_size),
+        "captured_shapes": sorted(
+            tuple(int(value) for value in shape)
+            for shape in getattr(runner, "_gr_npu_beam_graph_shapes", ())
+        ),
+        "fallbacks": int(getattr(runner, "_beam_graph_fallback_count", 0)),
+        "fallback_reasons": dict(getattr(runner, "_beam_graph_fallback_reasons", {})),
+    }

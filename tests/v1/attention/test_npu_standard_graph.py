@@ -18,6 +18,8 @@ import pytest
 import torch
 
 from tests.helpers.paths import REPO_ROOT
+from vllm_gr.v1.attention.backends.ascend.beam_attn import AscendBeamAttentionImpl
+from vllm_gr.v1.attention.backends.cuda.beam_attn import CudaBeamAttentionImpl
 
 
 @dataclass(frozen=True)
@@ -554,7 +556,6 @@ def prefill_wiring(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]
     from vllm.config import CUDAGraphMode
 
     from vllm_gr.v1.attention import backends
-    from vllm_gr.v1.attention.backends import beam_attn
     from vllm_gr.v1.beam import BEAM_DATA_VAR
 
     config_module = importlib.import_module("vllm.config")
@@ -592,9 +593,8 @@ def prefill_wiring(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]
         ),
     )
     monkeypatch.setattr(context_module, "get_forward_context", lambda: context)
-    monkeypatch.setattr(beam_attn, "NPU_DEVICE", True)
-    monkeypatch.setattr(beam_attn, "CUDA_DEVICE", False)
-    implementation = SimpleNamespace(
+    implementation = object.__new__(AscendBeamAttentionImpl)
+    implementation.__dict__.update(
         kv_sharing_target_layer_name="shared-cache",
         kv_cache_dtype="auto",
         sliding_window=None,
@@ -607,11 +607,8 @@ def prefill_wiring(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]
         execution=SimpleNamespace(
             reshape_and_cache=unexpected_cache_write,
             prefill_attention=fallback,
-            _GRAPH_CAPTURE_STATE=getattr(npu_module, "_GRAPH_CAPTURE_STATE"),
+            _GRAPH_CAPTURE_STATE=npu_module._GRAPH_CAPTURE_STATE,
         ),
-    )
-    implementation._kv_cache_views = beam_attn.BeamAttentionImpl._kv_cache_views.__get__(
-        implementation
     )
     query = torch.zeros((1, 2, 4), device="cpu")
     output = torch.empty_like(query)
@@ -621,8 +618,7 @@ def prefill_wiring(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]
     layer = SimpleNamespace(layer_name="model.layers.0.self_attn.attn")
 
     def invoke() -> Any:
-        return beam_attn.BeamAttentionImpl.prefill_forward(
-            implementation,
+        return implementation.prefill_forward(
             layer,
             query,
             query,
@@ -636,7 +632,7 @@ def prefill_wiring(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]
     try:
         yield SimpleNamespace(
             invoke=invoke,
-            facade=beam_attn,
+            implementation=implementation,
             npu=npu_module,
             capture_calls=capture_calls,
             fallback_calls=fallback_calls,
@@ -676,8 +672,7 @@ def test_prefill_capture_wiring_preserves_platform_and_private_graph_guards(
 ) -> None:
     wiring = prefill_wiring
     if guard == "gpu":
-        wiring.facade.NPU_DEVICE = False
-        wiring.facade.CUDA_DEVICE = True
+        wiring.implementation.__class__ = CudaBeamAttentionImpl
     else:
         wiring.npu._GRAPH_CAPTURE_STATE["capturing"] = True
     assert wiring.invoke() is wiring.output

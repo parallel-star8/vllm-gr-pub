@@ -52,7 +52,8 @@ def _supported_signature(function: Any) -> bool:
 def _plain_beam_impl(layer: Any, beam_module: Any) -> bool:
     impl = getattr(layer, "impl", None)
     return (
-        type(impl) is beam_module.BeamAttentionImpl
+        impl is not None
+        and type(impl) is beam_module.AscendBeamAttentionImpl
         and impl.attn_type == beam_module.AttentionType.DECODER
         and impl.sliding_window in (None, (-1, -1))
         and impl.kv_sharing_target_layer_name is None
@@ -142,13 +143,8 @@ def _eligible_beam_layer(layer: Any, vllm_config: Any, spec: Any) -> bool:
     # module or checking ordinary/CUDA configs never imports Beam's backends.
     from vllm_gr.platforms.ascend.decode import engine_mode
 
-    beam = import_module("vllm_gr.v1.attention.backends.beam_attn")
-    if (
-        not beam.NPU_DEVICE
-        or beam.CUDA_DEVICE
-        or engine_mode(vllm_config) != "xllm"
-        or not _plain_beam_impl(layer, beam)
-    ):
+    beam = import_module("vllm_gr.v1.attention.backends.ascend.beam_attn")
+    if engine_mode(vllm_config) != "xllm" or not _plain_beam_impl(layer, beam):
         return False
     if not import_module("vllm_gr.ops.npu.beam_ops").is_available():
         return False

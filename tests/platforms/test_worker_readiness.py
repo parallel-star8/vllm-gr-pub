@@ -172,8 +172,10 @@ def test_constraint_artifact_identity_must_match() -> None:
     readiness.validate_worker_readiness(value, [report], expected_workers=1)
 
 
+@pytest.mark.parametrize("platform_class", [None, "vendor.platform.AnotherNPUPlatform"])  # type: ignore[misc]
 def test_remote_limits_do_not_invoke_another_platform_on_same_device(
     monkeypatch: pytest.MonkeyPatch,
+    platform_class: str | None,
 ) -> None:
     from dataclasses import asdict
 
@@ -184,7 +186,7 @@ def test_remote_limits_do_not_invoke_another_platform_on_same_device(
     native = config()
     native.scheduler_config = SimpleNamespace(max_num_batched_tokens=128)
     limits = asdict(AscendGRPlatform().get_beam_limits(native))
-    limits["platform_class"] = "vendor.platform.AnotherNPUPlatform"
+    limits["platform_class"] = platform_class
     native.additional_config["vllm_gr_limits"] = limits
     builtin = AscendGRPlatform()
     builtin.validate_gr_request = Mock(side_effect=AssertionError("foreign policy was applied"))

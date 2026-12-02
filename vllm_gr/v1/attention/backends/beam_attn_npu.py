@@ -12,8 +12,8 @@ import torch
 import torch_npu
 from vllm.logger import init_logger
 
+from vllm_gr.v1.attention.backends.ascend.metadata import AscendBeamAttentionMetadata
 from vllm_gr.v1.attention.backends.beam_attn_metadata import (
-    BeamAttentionMetadata,
     require_beam_decode_session,
     resolve_beam_pool,
 )
@@ -29,15 +29,6 @@ cache_unshared_kv = write_eager_step
 
 def is_available() -> bool:
     return True
-
-
-def get_flash_attn_version(
-    *,
-    requires_alibi: bool = False,
-    head_size: int | None = None,
-) -> int:
-    del requires_alibi, head_size
-    return 0
 
 
 def supports_sinks() -> bool:
@@ -107,11 +98,10 @@ def cascade_attention(
     query: torch.Tensor,
     key_cache: torch.Tensor,
     value_cache: torch.Tensor,
-    attn_metadata: BeamAttentionMetadata,
+    attn_metadata: AscendBeamAttentionMetadata,
     sliding_window_size: list[int] | tuple[int, int] | None,
     scale: float,
     logits_soft_cap: float,
-    vllm_flash_attn_version: int,
     s_aux: torch.Tensor | None = None,
     alibi_slopes: torch.Tensor | None = None,
     beam_pool: object = None,  # Per-layer pool, passed explicitly by forward()
@@ -315,11 +305,10 @@ def prefill_attention(
     query: torch.Tensor,
     key_cache: torch.Tensor,
     value_cache: torch.Tensor,
-    attn_metadata: BeamAttentionMetadata,
+    attn_metadata: AscendBeamAttentionMetadata,
     sliding_window_size: list[int] | tuple[int, int] | None,
     scale: float,
     logits_soft_cap: float,
-    vllm_flash_attn_version: int,
     s_aux: torch.Tensor | None = None,
     alibi_slopes: torch.Tensor | None = None,
 ) -> None:
@@ -329,7 +318,7 @@ def prefill_attention(
     block_table): for pure prefill batches all the grouped std_* fields are
     None, so they must not be consulted here.
     """
-    del sliding_window_size, logits_soft_cap, vllm_flash_attn_version, s_aux, alibi_slopes
+    del sliding_window_size, logits_soft_cap, s_aux, alibi_slopes
     num_reqs = attn_metadata.num_reqs
     if num_reqs <= 0:
         return
@@ -411,7 +400,7 @@ def _prefill_attention_graph(
     query: torch.Tensor,
     key_cache: torch.Tensor,
     value_cache: torch.Tensor,
-    attn_metadata: BeamAttentionMetadata,
+    attn_metadata: AscendBeamAttentionMetadata,
     scale: float,
 ) -> None:
     """Capture-time prefill attention: FIA-v2 wrapped in a graph task group.
@@ -669,7 +658,7 @@ def prefill_attention_bsnd(
     query: torch.Tensor,
     key: torch.Tensor,
     value: torch.Tensor,
-    attn_metadata: BeamAttentionMetadata,
+    attn_metadata: AscendBeamAttentionMetadata,
     scale: float,
 ) -> None:
     """BSND prefill attention: shape-bound FIA, no per-layer host update.

@@ -54,8 +54,18 @@ def _purge_modules(*prefixes: str) -> dict[str, types.ModuleType]:
 
 
 def _restore_modules(saved: dict[str, types.ModuleType]) -> None:
+    # Imports made against stubs must not survive teardown, including modules
+    # that were absent from the original snapshot (for example chat.py).
+    _purge_modules("vllm", "vllm_gr", "benchmarks.open_one_rec")
     for name, module in saved.items():
         sys.modules[name] = module
+    # Importing a replacement package also overwrites its parent's attribute.
+    # Restore that binding along with sys.modules for string-based patches.
+    for name, module in saved.items():
+        parent_name, _, child = name.rpartition(".")
+        parent = sys.modules.get(parent_name)
+        if parent is not None:
+            setattr(parent, child, module)
 
 
 def _legacy_phase_scrape(rows: list[tuple[str, float, float]]) -> str:

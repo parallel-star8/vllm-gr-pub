@@ -62,6 +62,9 @@ def _config(*, device="npu", budget=512, width=128, constrained=True):
     engine.vllm_config.model_config.max_model_len = 512
     engine.vllm_config.scheduler_config.max_num_seqs = 128
     engine.vllm_config.scheduler_config.max_num_batched_tokens = budget
+    from tests.helpers.gr_config import publish_test_limits
+
+    publish_test_limits(engine.vllm_config, device)
     return engine
 
 
@@ -222,6 +225,9 @@ def _configure_core_budget(core):
     # makes rejected B2*W4 and accepted B1*W4 fit this CPU fixture's KV pool.
     core.vllm_config.device_config = SimpleNamespace(device="npu")
     core.vllm_config.scheduler_config.max_num_batched_tokens = 4
+    from tests.helpers.gr_config import publish_test_limits
+
+    publish_test_limits(core.vllm_config, "npu")
 
 
 def _oversized_core_request():

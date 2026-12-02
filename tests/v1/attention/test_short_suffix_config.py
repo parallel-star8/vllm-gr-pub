@@ -14,12 +14,18 @@ import torch
 
 from tests.helpers.gr_config import engine_args_from_file, test_platform
 from vllm_gr.config import GRConfig, gr_config_from_mapping, gr_config_to_mapping
+from vllm_gr.v1.attention.backends.ascend.beam_attn import AscendBeamAttentionImpl
 from vllm_gr.v1.attention.backends.beam_attn_gpu import (
     GPUBeamAttentionBatch,
     validate_short_suffix_attention,
 )
-from vllm_gr.v1.attention.backends.beam_attn_metadata import BeamAttentionMetadata
-from vllm_gr.v1.beam.attention_context import BeamAttentionContext
+from vllm_gr.v1.attention.backends.cuda.beam_attn import CudaBeamAttentionImpl
+from vllm_gr.v1.attention.backends.cuda.context import (
+    CudaBeamAttentionContext as BeamAttentionContext,
+)
+from vllm_gr.v1.attention.backends.cuda.metadata import (
+    CudaBeamAttentionMetadata as BeamAttentionMetadata,
+)
 
 
 @pytest.fixture
@@ -268,8 +274,6 @@ def test_fusion_preserves_platform_auto_selection(
     monkeypatch.setattr(
         flash_backend, "is_fa_version_supported", lambda version: version in (2, default_version)
     )
-    monkeypatch.setattr(beam_attn, "CUDA_DEVICE", True)
-    monkeypatch.setattr(beam_attn, "NPU_DEVICE", False)
     monkeypatch.setattr(beam_attn, "_get_platform_execution_module", lambda: beam_attn_gpu)
     # Exercise the installed vLLM selector, including device fallbacks.
     if fa_version == 3 and capability == 8:
@@ -288,7 +292,7 @@ def test_fusion_preserves_platform_auto_selection(
         "sliding_window": None,
         "kv_cache_dtype": "auto",
     }
-    impl = beam_attn.BeamAttentionImpl(**kwargs)
+    impl = CudaBeamAttentionImpl(**kwargs)
     assert impl.vllm_flash_attn_version == expected
     assert impl.supports_quant_query_input is (enabled is False)
 
@@ -745,8 +749,6 @@ def test_layer_constructor_validates_before_execution(
         **({"enable_short_suffix_attention": enabled} if enabled is not None else {}),
     ).write_to_vllm_config(config)
     monkeypatch.setattr(vllm.config, "get_current_vllm_config_or_none", lambda: config)
-    monkeypatch.setattr(beam_attn, "CUDA_DEVICE", cuda)
-    monkeypatch.setattr(beam_attn, "NPU_DEVICE", not cuda)
     monkeypatch.setattr(
         beam_attn,
         "_get_platform_execution_module",
@@ -762,18 +764,19 @@ def test_layer_constructor_validates_before_execution(
         "kv_cache_dtype": "auto",
         "logits_soft_cap": 10.0,
     }
+    impl_cls = CudaBeamAttentionImpl if cuda else AscendBeamAttentionImpl
     active = cuda and width is not None and enabled is not False
     if not cuda:
         with pytest.raises(NotImplementedError, match="logits_soft_cap"):
-            beam_attn.BeamAttentionImpl(**kwargs)
+            impl_cls(**kwargs)
     elif active:
         with pytest.raises(ValueError, match="softcap"):
-            beam_attn.BeamAttentionImpl(**kwargs)
+            impl_cls(**kwargs)
     else:
-        beam_attn.BeamAttentionImpl(**kwargs)
+        impl_cls(**kwargs)
 
     kwargs["logits_soft_cap"] = 0.0
-    impl = beam_attn.BeamAttentionImpl(**kwargs)
+    impl = impl_cls(**kwargs)
     assert impl.supports_quant_query_input is (not active)
 
 

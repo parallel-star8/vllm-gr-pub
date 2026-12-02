@@ -19,7 +19,9 @@ if TYPE_CHECKING:
 class CudaGRPlatform(GRPlatform, CudaPlatform):
     native_platform_type = CudaPlatformBase
     backend_id = "cuda"
-    beam_attention_layout = "cuda"
+    beam_attention_backend_cls = (
+        "vllm_gr.v1.attention.backends.cuda.beam_attn.CudaBeamAttentionBackend"
+    )
     canonical_constraint_backend = "cuda"
     # Let native vLLM select V2 and fall back to V1 for unsupported configurations.
     default_use_v2_model_runner = None

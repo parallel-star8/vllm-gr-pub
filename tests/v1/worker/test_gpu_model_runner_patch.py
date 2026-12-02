@@ -746,7 +746,7 @@ def test_create_beam_context_uses_grconfig_params(device: str, enabled: bool | N
         device=torch.device(device),
     )
 
-    with patch("vllm_gr.v1.beam.attention_context.BeamAttentionContext") as MockCtx:
+    with patch("vllm_gr.v1.attention.backends.cuda.context.CudaBeamAttentionContext") as MockCtx:
         mock_instance = MagicMock()
         MockCtx.return_value = mock_instance
         gpu_patch._create_beam_context(runner, gr_cfg, max_batch=1)
@@ -757,9 +757,7 @@ def test_create_beam_context_uses_grconfig_params(device: str, enabled: bool | N
         assert call_kwargs["max_decode_steps"] == 10
         assert call_kwargs["dtype"] is torch.float16
         assert call_kwargs["max_batch"] == 1
-        assert call_kwargs["enable_short_suffix_attention"] is (
-            device == "cuda" and enabled is not False
-        )
+        assert call_kwargs["enable_short_suffix_attention"] is (enabled is not False)
 
 
 def test_create_beam_context_dtype_from_model_config() -> None:
@@ -778,12 +776,12 @@ def test_create_beam_context_dtype_from_model_config() -> None:
         device=torch.device("cpu"),
     )
 
-    with patch("vllm_gr.v1.beam.attention_context.BeamAttentionContext") as MockCtx:
+    with patch("vllm_gr.v1.attention.backends.cuda.context.CudaBeamAttentionContext") as MockCtx:
         MockCtx.return_value = MagicMock()
         gpu_patch._create_beam_context(runner, gr_cfg)
         call_kwargs = MockCtx.call_args[1]
         assert call_kwargs["dtype"] is torch.bfloat16
-        assert call_kwargs["enable_short_suffix_attention"] is False
+        assert call_kwargs["enable_short_suffix_attention"] is True
 
 
 # ---------------------------------------------------------------------------

@@ -279,8 +279,8 @@ class NPUPrefillGraphRunner(BasePrefillGraphRunner):
             )
 
     def _build_dummy_metadata(self, bucket: int, builder: Any, buf: PrefillBucketBuffers) -> Any:
-        from vllm_gr.v1.attention.backends.beam_attn_metadata import (
-            BeamAttentionMetadata,
+        from vllm_gr.v1.attention.backends.ascend.metadata import (
+            AscendBeamAttentionMetadata,
         )
 
         # Every dummy request needs at least one token: with fewer tokens than
@@ -316,7 +316,7 @@ class NPUPrefillGraphRunner(BasePrefillGraphRunner):
                 block_table[r, c] = blk
                 blk += 1
 
-        return BeamAttentionMetadata(
+        return AscendBeamAttentionMetadata(
             num_actual_tokens=bucket,
             max_query_len=bucket,
             query_start_loc=qsl_dev,
@@ -638,8 +638,8 @@ class NPUPrefillGraphRunner(BasePrefillGraphRunner):
         qsl_cpu = [0, P, 2P, ...]; prefill_fia_layout="BSND"; slot_mapping
         uses the arange capture buffer (replay rewrites it per batch).
         """
-        from vllm_gr.v1.attention.backends.beam_attn_metadata import (
-            BeamAttentionMetadata,
+        from vllm_gr.v1.attention.backends.ascend.metadata import (
+            AscendBeamAttentionMetadata,
         )
 
         P = T // B
@@ -647,7 +647,7 @@ class NPUPrefillGraphRunner(BasePrefillGraphRunner):
         qsl_cpu = [i * P for i in range(B + 1)]
         qsl_dev = torch.tensor(qsl_cpu, dtype=torch.int32, device=self.device)
         seq_lens_dev = torch.tensor(req_lens, dtype=torch.int32, device=self.device)
-        return BeamAttentionMetadata(
+        return AscendBeamAttentionMetadata(
             num_actual_tokens=T,
             max_query_len=P,
             query_start_loc=qsl_dev,

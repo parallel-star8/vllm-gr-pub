@@ -2,8 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 """GR attention is selected per engine through vLLM's native platform seam."""
 
+from collections.abc import Iterator
 from types import SimpleNamespace
-from typing import Any, Iterator
+from typing import Any
 
 import pytest
 import torch
@@ -43,7 +44,7 @@ def _make_stand_ins() -> tuple[Any, Any]:
     vendor = type("VendorStandIn", (_VendorAnswer, type(vllm.platforms.current_platform)), {})
 
     class _SeamHostPlatform(GRPlatform, vendor):  # type: ignore[misc,valid-type]
-        pass
+        beam_attention_backend_cls = _BEAM_BACKEND_PATH
 
     return vendor, _SeamHostPlatform
 
@@ -133,11 +134,16 @@ def test_seam_answers_beam_only_for_the_engine_being_built() -> None:
     with set_current_vllm_config(_native_custom_config()):
         assert GRPlatform.get_attn_backend_cls(AttentionBackendEnum.CUSTOM, geometry) == ""
 
+    class DeclaredPlatform(GRPlatform):  # type: ignore[misc]
+        beam_attention_backend_cls = _BEAM_BACKEND_PATH
+
     with set_current_vllm_config(_beam_config()):
-        assert GRPlatform.get_attn_backend_cls(AttentionBackendEnum.CUSTOM, geometry) == (
+        assert DeclaredPlatform.get_attn_backend_cls(AttentionBackendEnum.CUSTOM, geometry) == (
             _BEAM_BACKEND_PATH
         )
-        assert GRPlatform.get_attn_backend_cls(AttentionBackendEnum.FLASH_ATTN, geometry) == ""
+        assert (
+            DeclaredPlatform.get_attn_backend_cls(AttentionBackendEnum.FLASH_ATTN, geometry) == ""
+        )
 
 
 def _offer_beam_execution(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -312,6 +318,8 @@ def test_discovery_adopts_installed_platform_without_re_probing(
     """After a Worker installation, discovery adopts the installed platform
     instead of resolving against it: the builtin probes would re-match
     through the MRO and instantiate a second platform object."""
+    monkeypatch.setattr(platforms, "_current_gr_platform", None)
+    monkeypatch.setattr(platforms, "_native_platform", None)
     probes = _CountingProbe(f"{__name__}._SeamHostPlatform")
     monkeypatch.setattr(platforms, "BUILTIN_PROBES", {"cuda": probes})
     monkeypatch.setattr(platforms, "_vendor_platform", None)
@@ -325,3 +333,11 @@ def test_discovery_adopts_installed_platform_without_re_probing(
     finally:
         vllm.platforms.current_platform = saved_platform
         selector._cached_get_attn_backend.cache_clear()
+
+
+def test_platform_requires_an_explicit_beam_backend() -> None:
+    with (
+        set_current_vllm_config(_beam_config()),
+        pytest.raises(NotImplementedError, match="Beam attention backend"),
+    ):
+        GRPlatform.get_attn_backend_cls(AttentionBackendEnum.CUSTOM, object())

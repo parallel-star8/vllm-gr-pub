@@ -47,7 +47,9 @@ def test_native_backend_loads_after_normal_ascend_op_registration() -> None:
         install_gr_platform_on_worker,
     )
     from vllm_gr.platforms.ascend.environment import check_ascend_environment
-    from vllm_gr.v1.attention.backends.beam_attn import BeamAttentionBackend
+    from vllm_gr.v1.attention.backends.ascend.beam_attn import (
+        AscendBeamAttentionBackend as BeamAttentionBackend,
+    )
 
     check_ascend_environment(require_npu_platform=True)
 

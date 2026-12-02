@@ -729,10 +729,13 @@ pytestmark = pytest.mark.cpu_test
 
 
 @pytest.fixture(autouse=True)
-def select_test_npu_platform(monkeypatch: pytest.MonkeyPatch) -> None:
+def select_test_npu_platform(
+    monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> None:
     import vllm_gr.platforms
-    from tests.helpers.ascend_platform import AscendGRPlatform
+    from tests.helpers.gr_config import test_platform
 
+    device = getattr(getattr(request.node, "callspec", None), "params", {}).get("device", "npu")
     monkeypatch.setattr(
-        vllm_gr.platforms, "get_current_gr_platform", lambda **kw: AscendGRPlatform()
+        vllm_gr.platforms, "get_current_gr_platform", lambda **kw: test_platform(device)
     )

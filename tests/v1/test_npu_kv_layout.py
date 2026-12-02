@@ -47,9 +47,7 @@ def policy(monkeypatch: pytest.MonkeyPatch) -> Any:
         return getattr(vllm_config, "native_result", False)
 
     beam = SimpleNamespace(
-        NPU_DEVICE=True,
-        CUDA_DEVICE=False,
-        BeamAttentionImpl=_BeamImpl,
+        AscendBeamAttentionImpl=_BeamImpl,
         AttentionType=SimpleNamespace(DECODER="decoder"),
         _get_npu_decode_execution=lambda: "xllm",
     )
@@ -67,7 +65,7 @@ def policy(monkeypatch: pytest.MonkeyPatch) -> Any:
             GRAttentionBackend=_AttentionBackend,
             NPUDecodeExecution=_Decode,
         ),
-        "vllm_gr.v1.attention.backends.beam_attn": beam,
+        "vllm_gr.v1.attention.backends.ascend.beam_attn": beam,
         "vllm_gr.ops.npu.beam_ops": SimpleNamespace(is_available=lambda: True),
         "vllm.v1.kv_cache_interface": SimpleNamespace(FullAttentionSpec=_Spec),
         "torch": SimpleNamespace(bfloat16="bf16", float16="fp16"),
@@ -336,7 +334,7 @@ def test_other_layouts_do_not_opt_in(
 
 def test_actual_execution_and_operator_presence_required(policy: Any) -> None:
     wrapper = _installed(policy)
-    beam = policy.modules["vllm_gr.v1.attention.backends.beam_attn"]
+    beam = policy.modules["vllm_gr.v1.attention.backends.ascend.beam_attn"]
     beam._get_npu_decode_execution = lambda: "cascade"
     assert wrapper(*_case()) is False
     beam._get_npu_decode_execution = lambda: "xllm"
@@ -362,7 +360,7 @@ def test_native_result_and_exception_are_not_replaced(policy: Any) -> None:
     case[1].native_result = True
     case[1].gr = None
     assert wrapper(*case) is True
-    assert "vllm_gr.v1.attention.backends.beam_attn" not in policy.imports
+    assert "vllm_gr.v1.attention.backends.ascend.beam_attn" not in policy.imports
 
     def failing(layer: Any, vllm_config: Any, spec: Any) -> bool:
         raise RuntimeError("native failure")
@@ -376,7 +374,7 @@ def test_ordinary_config_never_imports_beam_backend(policy: Any) -> None:
     case = _case()
     case[1].gr.beam_max_width = None
     assert _installed(policy)(*case) is False
-    assert "vllm_gr.v1.attention.backends.beam_attn" not in policy.imports
+    assert "vllm_gr.v1.attention.backends.ascend.beam_attn" not in policy.imports
 
 
 @pytest.mark.parametrize("device", ["cuda", "cpu"])  # type: ignore[misc]
@@ -423,7 +421,7 @@ def test_unknown_binding_contract_is_not_overwritten(policy: Any, mismatch: str)
 def test_idempotence_and_known_original_alias_repair(policy: Any, alias: str) -> None:
     wrapper = _installed(policy)
     assert policy.module.apply_npu_contiguous_kv_cache_patch() == 0
-    setattr(policy.modules[alias], "requires_contiguous_pa_kv_cache", policy.native)
+    policy.modules[alias].requires_contiguous_pa_kv_cache = policy.native
     assert policy.module.apply_npu_contiguous_kv_cache_patch() == 1
     assert policy.modules[alias].requires_contiguous_pa_kv_cache is wrapper
     assert policy.module.apply_npu_contiguous_kv_cache_patch() == 0
