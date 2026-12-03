@@ -4,13 +4,12 @@
 
 from __future__ import annotations
 
-from importlib import import_module
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 from vllm.platforms.cuda import CudaPlatform, CudaPlatformBase
 
 from .. import cuda_platform_plugin
-from ..interface import BeamAttentionExecution, GRPlatform
+from ..interface import GRPlatform
 
 if TYPE_CHECKING:
     from vllm_gr.v1.worker.prefill_graph_common import BasePrefillGraphRunner
@@ -58,12 +57,6 @@ class CudaGRPlatform(GRPlatform, CudaPlatform):
         report = check_vllm_runtime()
         report["platform"] = "cuda"
         return report
-
-    def get_attention_execution(self) -> BeamAttentionExecution:
-        return cast(
-            BeamAttentionExecution,
-            import_module("vllm_gr.v1.attention.backends.beam_attn_gpu"),
-        )
 
     def get_prefill_graph_runner_class(self) -> type[BasePrefillGraphRunner]:
         from vllm_gr.v1.worker.cuda.v1.gpu_prefill_graph_runner import (

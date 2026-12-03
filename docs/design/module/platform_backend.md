@@ -45,7 +45,6 @@ methods while keeping GR-specific methods on the independent GR object.
 | `prepare_gr_engine()` | Install necessary process compatibility hooks, such as Ascend spawn protection. |
 | `check_and_update_gr_config(config)` | Validate and finalize GR device settings after native configuration. |
 | `get_attn_backend_cls(...)` | Native platform seam: answer the Beam backend path for this engine's GR CUSTOM attention, defer to the vendor platform otherwise. |
-| `get_attention_execution()` | Supply Beam primitives for the current engine, including Ascend cascade/xllm selection. |
 | `get_beam_limits(config)` / `validate_gr_request(config, request)` | Advertise portable admission limits and enforce the platform's authoritative request policy. |
 | `create_constraint_backend(...)` | Construct a worker-owned canonical operator when `constraint_table.backend=platform`. |
 | `get_prefill_graph_runner_class()` | Supply the graph runner when the implementation supports GR Prefill capture. |
@@ -65,7 +64,10 @@ flowchart TD
     V --> E[Shared EngineCore and Beam scheduler]
     E --> W[Selected Worker subclass]
     W --> R[Concrete GR ModelRunner subclass]
-    R --> A[Attention primitives and canonical constraints]
+    R --> A[Canonical constraints and graph resources]
+    V --> B[Concrete Attention Backend]
+    B --> I[Concrete Impl owns kernel calls]
+    B --> M[Concrete MetadataBuilder]
     R --> S[Shared Beam stage and graph algorithms]
     R --> Q[Actual readiness report]
     Q --> E
@@ -100,8 +102,9 @@ reviewed on vLLM upgrades. Ascend exposes `_init_device()`, which the GR Worker
 reuses directly. Neither path mutates a native Worker or ModelRunner class to
 install GR execution methods.
 
-Loading a model initializes its canonical constraints and binds the selected
-attention primitives to that model's layers. Failed loads unwind acquired
+Loading a model initializes its canonical constraints and constructs each
+Attention Impl through its selected Backend. The runner validates the actual
+Backend/Impl pairs before publishing readiness. Failed loads unwind acquired
 resources. Reload waits for the previous execute/sample dispatch to finish and
 releases old resources before replacement. Separate runners own separate
 state; the cached platform does not own an engine's models, tables or graphs.
@@ -202,8 +205,9 @@ Each concrete backend implements vLLM's `get_impl_cls()` and `get_builder_cls()`
 The shared `BeamAttentionImpl` owns session validation, pool lookup, and Beam
 versus ordinary attention routing. Its hooks delegate cache views, cache
 writes, row selection, and attention calls to the concrete implementation.
-The runner still binds the execution object to each layer, including Ascend's
-cascade/xllm choice.
+Concrete Impls import their own kernels. Ascend resolves cascade/xllm once from
+the engine configuration, sharing that resolved choice with its context and KV
+layout policy. No second platform execution factory or runner rebinding occurs.
 
 - CUDA owns native strided KV views, FlashAttention capabilities and versions,
   FP8 cache views and scales, dense prefill, and graph-safe suffix KV writes.
@@ -224,18 +228,39 @@ The shared tensor helpers build geometry only; CUDA's builder attaches and
 caches its scheduler results after those tensors are ready.
 
 Neither shared initialization nor shared routing reads a hardware name or
-requires a FlashAttention version. `BeamAttentionExecution` covers availability,
-sink capability, and cache writes; it does not promise a common attention kernel
-signature. Each concrete Impl owns its attention calls and declares the executor
-methods it requires before runner binding. CUDA's implementation resolves and
-validates its FlashAttention version and supplies CUDA-specific call arguments. Ascend and
-external implementations need no placeholder FlashAttention API. A vendor can
-extend the shared metadata and choose it with its builder's `metadata_cls`,
-while reusing request segmentation and tensor construction.
+requires a FlashAttention version. Concrete Impls implement the cache-write and
+attention hooks directly. CUDA checks its own kernel availability and resolves
+FlashAttention versions before capture. Ascend stores its selected kernel module
+on the Impl; external implementations need no placeholder FlashAttention API.
+A vendor can extend `BeamAttentionBackend` and supply its own native Impl and
+Builder, including a shared `BeamAttentionImpl` subclass when Beam routing is
+useful. Plugins that previously supplied an execution object must move kernel
+calls into their concrete Impl. A vendor can extend shared metadata and choose
+it with its builder's `metadata_cls`, while reusing request segmentation and
+tensor construction.
+
+The Worker readiness RPC exposes `attention_implementations`, a list of
+`{backend, impl, decode_mode}` records for the Beam layers actually loaded.
+Diagnostics that consumed `attention_execution` or the top-level `decode_mode`
+must read this list. All ranks must agree, including when the engine selects
+its decode mode automatically.
+
+GR CUSTOM requires a Beam backend for every decoder attention kind and at
+least one Beam layer. Engine creation rejects explicit native backend overrides,
+including entries in `attention_config.backend_per_kind`. For example, a hybrid
+decoder cannot combine CUSTOM full attention with native sliding attention.
+The Worker rechecks this policy before model construction. Its post-load check
+rejects a native decoder, a Beam backend that returns the shared base Impl, or
+a mismatched Impl. Independently selected native encoder and
+cross-attention layers do not use Beam decoder KV and are excluded from this
+post-load check. Clearing readiness does not close a module:
+contexts, graph runners, and constraints retain ownership of their resources.
+Ascend's capture-scoped graph state still uses its existing context manager;
+removing execution binding does not change that state's concurrency semantics.
 
 Combination validation uses the native `supports_block_size()` capability, so
 a plugin's kernel block-size declaration also controls GR selection. Unsupported
-Ascend options, including attention sinks, fail before executor resolution and
+Ascend options, including attention sinks, fail before kernel imports and
 layer initialization, including under optimized Python execution.
 
 The shared `BeamAttentionContext` owns pool geometry, the session registry,

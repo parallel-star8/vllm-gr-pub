@@ -10,6 +10,10 @@ from unittest.mock import Mock
 import pytest
 
 from vllm_gr.config import GRAttentionBackend, GRConfig
+from vllm_gr.v1.attention.backends.ascend.beam_attn import (
+    AscendBeamAttentionBackend,
+    AscendBeamAttentionImpl,
+)
 from vllm_gr.v1.engine import worker_readiness as readiness
 
 pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
@@ -30,14 +34,23 @@ def config() -> Any:
     return value
 
 
+def _impl() -> Any:
+    impl = object.__new__(AscendBeamAttentionImpl)
+    impl.decode_mode = "cascade"
+    return impl
+
+
 def worker(value: Any) -> Any:
     return SimpleNamespace(
         model_runner=SimpleNamespace(
             vllm_config=value,
             _gr_ready=True,
             _gr_loaded_config=GRConfig.from_vllm_config(value),
-            _gr_attention_execution=SimpleNamespace(
-                __name__="vendor.attention", DECODE_MODE="cascade"
+            _gr_attention_layers=(
+                SimpleNamespace(
+                    attn_backend=AscendBeamAttentionBackend,
+                    impl=_impl(),
+                ),
             ),
             gr_graph_status=lambda: {"captured": [], "fallback": {}},
         )
@@ -52,7 +65,7 @@ def test_reports_native_autofit_and_loaded_configuration() -> None:
     readiness.validate_worker_readiness(host, [report], expected_workers=1)
     assert report["max_model_len"] == 2048
     assert report["runner"] == "types.SimpleNamespace"
-    assert report["attention_execution"] == "vendor.attention"
+    assert report["attention_implementations"][0]["impl"].endswith(".AscendBeamAttentionImpl")
     assert report["versions"] == readiness._runtime_versions()
 
 
@@ -66,7 +79,12 @@ def test_reports_native_autofit_and_loaded_configuration() -> None:
         ({"gr_config": {}}, "different GR configuration"),
         ({"max_model_len": 4097}, "max_model_len"),
         ({"max_model_len": True}, "max_model_len"),
-        ({"attention_execution": None}, "attention implementation"),
+        ({"attention_implementations": None}, "attention implementation"),
+        ({"attention_implementations": [{}]}, "attention implementation"),
+        (
+            {"attention_implementations": [{"backend": "B", "impl": "I", "decode_mode": 1}]},
+            "decode_mode",
+        ),
         ({"graph": None}, "graph execution status"),
         ({"graph": {"captured": [[1, 16, 1024]], "fallback": {}}}, "eager configuration"),
     ],
@@ -89,6 +107,37 @@ def test_every_rank_must_report_same_initialized_implementation() -> None:
         )
 
 
+def test_auto_decode_rejects_different_resolved_modes_across_ranks() -> None:
+    value = config()
+    assert GRConfig.from_vllm_config(value).npu_decode_execution is None
+    first, second = worker(value), worker(value)
+    second.model_runner._gr_attention_layers[0].impl.decode_mode = "xllm"
+    reports = [readiness.worker_backend_readiness(rank) for rank in (first, second)]
+    for report in reports:
+        readiness.validate_worker_readiness(value, [report], expected_workers=1)
+    with pytest.raises(RuntimeError, match="workers disagree"):
+        readiness.validate_worker_readiness(value, reports, expected_workers=2)
+
+
+def test_worker_rejects_malformed_decode_mode_before_sorting_layers() -> None:
+    instance = worker(config())
+    instance.model_runner._gr_attention_layers[0].impl.decode_mode = []
+    with pytest.raises(RuntimeError, match="decode_mode"):
+        readiness.worker_backend_readiness(instance)
+
+
+def test_readiness_orders_missing_and_empty_decode_modes() -> None:
+    value = config()
+    instance = worker(value)
+    missing, empty = (worker(value).model_runner._gr_attention_layers[0] for _ in range(2))
+    del missing.impl.decode_mode
+    empty.impl.decode_mode = ""
+    for layers in ((missing, empty), (empty, missing)):
+        instance.model_runner._gr_attention_layers = layers
+        implementations = readiness.worker_backend_readiness(instance)["attention_implementations"]
+        assert [item["decode_mode"] for item in implementations] == [None, ""]
+
+
 def test_explicit_decode_and_per_kind_attention_are_honored() -> None:
     from dataclasses import replace
 
@@ -101,7 +150,7 @@ def test_explicit_decode_and_per_kind_attention_are_honored() -> None:
     report = readiness.worker_backend_readiness(worker(value))
     with pytest.raises(RuntimeError, match="requested decode mode"):
         readiness.validate_worker_readiness(value, [report], expected_workers=1)
-    report["decode_mode"] = "xllm"
+    report["attention_implementations"][0]["decode_mode"] = "xllm"
     report["attention_by_kind"] = {"full_attention": ["FLASH_ATTN"]}
     with pytest.raises(RuntimeError, match="explicit full_attention"):
         readiness.validate_worker_readiness(value, [report], expected_workers=1)

@@ -46,6 +46,12 @@ def _runtime_versions() -> dict[str, str | None]:
     return {name: installed_version(name) for name in sorted(distributions)}
 
 
+def _checked_decode_mode(value: object) -> str | None:
+    if value is not None and not isinstance(value, str):
+        raise RuntimeError("Beam attention decode_mode must be a string or None")
+    return value
+
+
 def worker_backend_readiness(worker: Any) -> dict[str, Any]:
     from vllm.v1.worker.worker_base import WorkerWrapperBase
 
@@ -63,7 +69,17 @@ def worker_backend_readiness(worker: Any) -> dict[str, Any]:
         raise RuntimeError("GR configuration changed after model initialization")
     backend = current_backend(getattr(runner, "constraint_backend", None))
     metadata = getattr(getattr(backend, "info", None), "table_metadata", None)
-    execution = getattr(runner, "_gr_attention_execution", None)
+    attention = sorted(
+        {
+            (
+                qualified_class_name(layer.attn_backend),
+                qualified_class_name(type(layer.impl)),
+                _checked_decode_mode(getattr(layer.impl, "decode_mode", None)),
+            )
+            for layer in getattr(runner, "_gr_attention_layers", ())
+        },
+        key=lambda item: (item[0], item[1], item[2] is not None, item[2] or ""),
+    )
     return {
         "ready": True,
         "platform": qualified_class_name(type(current_gr_platform)),
@@ -74,10 +90,10 @@ def worker_backend_readiness(worker: Any) -> dict[str, Any]:
         "max_model_len": config.model_config.max_model_len,
         "constraint_digest": getattr(metadata, "artifact_digest", None),
         "attention_by_kind": _attention_by_kind(runner),
-        "attention_execution": getattr(
-            execution, "__name__", qualified_class_name(type(execution))
-        ),
-        "decode_mode": getattr(execution, "DECODE_MODE", None),
+        "attention_implementations": [
+            {"backend": backend, "impl": impl, "decode_mode": mode}
+            for backend, impl, mode in attention
+        ],
         "graph": runner.gr_graph_status(),
     }
 
@@ -118,14 +134,22 @@ def validate_worker_readiness(config: Any, reports: Any, *, expected_workers: in
         ):
             raise RuntimeError(f"GR worker {index} loaded a different constraint artifact")
         if gr.attention_backend is GRAttentionBackend.CUSTOM:
-            if (
-                not report.get("attention_execution")
-                or report["attention_execution"] == "builtins.NoneType"
-            ):
+            implementations = report.get("attention_implementations")
+            if not isinstance(implementations, list) or not implementations:
                 raise RuntimeError(f"GR worker {index} has no Beam attention implementation")
-            mode = report.get("decode_mode")
-            if gr.npu_decode_execution not in (None, "auto") and mode != gr.npu_decode_execution:
-                raise RuntimeError(f"GR worker {index} did not select the requested decode mode")
+            for implementation in implementations:
+                if not isinstance(implementation, dict) or any(
+                    not isinstance(implementation.get(field), str) or not implementation[field]
+                    for field in ("backend", "impl")
+                ):
+                    raise RuntimeError(
+                        f"GR worker {index} has an invalid Beam attention implementation"
+                    )
+                mode = _checked_decode_mode(implementation.get("decode_mode"))
+                if gr.npu_decode_execution is not None and mode != gr.npu_decode_execution:
+                    raise RuntimeError(
+                        f"GR worker {index} did not select the requested decode mode"
+                    )
         overrides = getattr(config.attention_config, "backend_per_kind", None) or {}
         for kind, names in report.get("attention_by_kind", {}).items():
             expected = overrides.get(kind)

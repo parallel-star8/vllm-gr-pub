@@ -1,122 +1,160 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
-"""Resource ownership survives reload, failed initialization and separate engines."""
+"""Model readiness and concrete runtime ownership survive reload and failed loads."""
 
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock
 
 import pytest
+from vllm.v1.attention.backend import AttentionBackend, AttentionType
 
 from vllm_gr.config import GRAttentionBackend, GRConfig
+from vllm_gr.v1.attention.backends.ascend.beam_attn import AscendBeamAttentionBackend
+from vllm_gr.v1.attention.backends.beam_attn import (
+    BeamAttentionBackend,
+    BeamAttentionImpl,
+)
 from vllm_gr.v1.worker import runner as lifecycle
 
 pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
 
 
-def runner() -> Any:
+def runner() -> tuple[Any, Any]:
     config = SimpleNamespace(additional_config={}, model_config=SimpleNamespace(max_model_len=4096))
     GRConfig(beam_max_width=16, attention_backend=GRAttentionBackend.CUSTOM).write_to_vllm_config(
         config
     )
-    impl = SimpleNamespace(
-        validate_execution=Mock(),
-        bind_gr_attention_execution=Mock(),
-        release_gr_attention_execution=Mock(),
+    layer = SimpleNamespace(
+        attn_backend=AscendBeamAttentionBackend,
+        impl=object.__new__(AscendBeamAttentionBackend.get_impl_cls()),
     )
     return SimpleNamespace(
-        vllm_config=config, model=SimpleNamespace(modules=lambda: [SimpleNamespace(impl=impl)])
-    ), impl
+        vllm_config=config, model=SimpleNamespace(modules=lambda: [layer])
+    ), layer
 
 
-def select(monkeypatch: pytest.MonkeyPatch, *executions: Any) -> Any:
-    import vllm_gr.platforms
-
-    platform = SimpleNamespace(get_attention_execution=Mock(side_effect=executions))
-    monkeypatch.setattr(vllm_gr.platforms, "current_gr_platform", platform, raising=False)
-    return platform
-
-
-def execution() -> Any:
-    return SimpleNamespace(is_available=lambda: True, close=Mock())
-
-
-def test_misrouted_custom_marker_fails_at_startup(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A CUSTOM marker with no Beam-capable layers is a seam misroute: the
-    engine must fail at initialization, not at the first beam request."""
-    config = SimpleNamespace(additional_config={}, model_config=SimpleNamespace(max_model_len=4096))
-    GRConfig(attention_backend=GRAttentionBackend.CUSTOM).write_to_vllm_config(config)
-    misrouted = SimpleNamespace(
-        vllm_config=config,
-        model=SimpleNamespace(modules=lambda: [SimpleNamespace(impl=SimpleNamespace())]),
-    )
-    select(monkeypatch, execution())
+def test_misrouted_custom_marker_fails_at_startup() -> None:
+    instance, layer = runner()
+    del layer.attn_backend
     with pytest.raises(RuntimeError, match="misrouted"):
-        lifecycle.initialize_gr_attention(misrouted)
-    assert not getattr(misrouted, "_gr_ready", False)
+        lifecycle.initialize_gr_attention(instance)
+    assert not instance._gr_ready
 
 
-def test_engines_own_separate_attention_and_close_idempotently(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+@pytest.mark.parametrize("attn_type", [AttentionType.DECODER, None])  # type: ignore[misc]
+def test_mixed_native_and_beam_layers_fail_at_startup(attn_type: Any) -> None:
+    instance, layer = runner()
+    instance.model.modules = lambda: [
+        layer,
+        SimpleNamespace(attn_backend=AttentionBackend, attn_type=attn_type),
+    ]
+    with pytest.raises(RuntimeError, match="misrouted"):
+        lifecycle.initialize_gr_attention(instance)
+    assert not instance._gr_ready and not instance._gr_attention_layers
+
+
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "attn_type", [AttentionType.ENCODER_ONLY, AttentionType.ENCODER, AttentionType.ENCODER_DECODER]
+)
+def test_native_non_decoder_layer_is_excluded_from_beam_readiness(attn_type: AttentionType) -> None:
+    instance, beam = runner()
+    native = SimpleNamespace(attn_backend=AttentionBackend, attn_type=attn_type)
+    instance.model.modules = lambda: [native, beam]
+    lifecycle.initialize_gr_attention(instance)
+    assert instance._gr_attention_layers == (beam,)
+    instance.model.modules = lambda: [native]
+    with pytest.raises(RuntimeError, match="no Beam attention layers"):
+        lifecycle.initialize_gr_attention(instance)
+
+
+def test_shared_implementation_is_rejected_before_serving() -> None:
+    class IncompleteBackend(BeamAttentionBackend):  # type: ignore[misc]
+        pass
+
+    instance, layer = runner()
+    for backend in (BeamAttentionBackend, IncompleteBackend):
+        layer.attn_backend = backend
+        layer.impl = object.__new__(BeamAttentionImpl)
+        with pytest.raises(RuntimeError, match="concrete"):
+            lifecycle.initialize_gr_attention(instance)
+        assert not instance._gr_ready
+
+
+def test_mismatched_backend_impl_fails_at_startup() -> None:
+    instance, layer = runner()
+    layer.impl = SimpleNamespace()
+    with pytest.raises(RuntimeError, match="Backend/Impl"):
+        lifecycle.initialize_gr_attention(instance)
+    assert not instance._gr_ready
+
+
+def test_engines_record_their_own_layers_and_close_idempotently() -> None:
     first, layer_a = runner()
     second, layer_b = runner()
-    a, b = execution(), execution()
-    select(monkeypatch, a, b)
     lifecycle.initialize_gr_attention(first)
     lifecycle.initialize_gr_attention(second)
-    layer_a.bind_gr_attention_execution.assert_called_once_with(a)
-    layer_b.bind_gr_attention_execution.assert_called_once_with(b)
+    assert first._gr_attention_layers == (layer_a,)
+    assert second._gr_attention_layers == (layer_b,)
     lifecycle.close_gr_attention(first)
     lifecycle.close_gr_attention(first)
-    a.close.assert_called_once_with()
-    b.close.assert_not_called()
     assert first._gr_ready is False and second._gr_ready is True
-    layer_a.release_gr_attention_execution.assert_called_once_with(a)
+    assert not first._gr_attention_layers
+    assert second._gr_attention_layers == (layer_b,)
 
 
-def test_reload_closes_previous_resources_then_binds_replacement(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_reload_closes_runtime_before_loading_replacement() -> None:
+    instance, old_layer = runner()
+    lifecycle.initialize_gr_attention(instance)
+    events = []
+    replacement = SimpleNamespace(
+        attn_backend=AscendBeamAttentionBackend,
+        impl=object.__new__(AscendBeamAttentionBackend.get_impl_cls()),
+    )
+
+    def close_runtime(owner: Any) -> None:
+        events.append("close")
+
+    def native(owner: Any) -> str:
+        assert not owner._gr_ready
+        assert not owner._gr_attention_layers
+        owner.model = SimpleNamespace(modules=lambda: [replacement])
+        events.append("load")
+        return "loaded"
+
+    assert lifecycle.load_gr_model(native, close_runtime=close_runtime)(instance) == "loaded"
+    assert events == ["close", "load"]
+    assert instance._gr_attention_layers == (replacement,)
+    assert replacement.impl is not old_layer.impl
+
+
+def test_failed_initialization_releases_resources_without_hiding_original_error() -> None:
     instance, _ = runner()
-    a, b = execution(), execution()
-    select(monkeypatch, a, b)
-    native = Mock(return_value="loaded")
-    load = lifecycle.load_gr_model(native)
-    assert load(instance) == "loaded"
-    assert load(instance) == "loaded"
-    a.close.assert_called_once_with()
-    b.close.assert_not_called()
-    assert instance._gr_attention_execution is b
-    assert native.call_count == 2
+    lifecycle.initialize_gr_attention(instance)
+    assert instance._gr_loaded_config == GRConfig.from_vllm_config(instance.vllm_config)
+    backend = SimpleNamespace(close=Mock())
+    failure = ValueError("unsupported attention geometry")
+    close_runtime = Mock(side_effect=[None, RuntimeError("secondary cleanup failure")])
 
+    def native(owner: Any) -> None:
+        owner.constraint_backend = backend
+        raise failure
 
-def test_failed_binding_closes_resources_without_hiding_original_error(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    instance, layer = runner()
-    chosen = execution()
-    select(monkeypatch, chosen)
-    expected = ValueError("unsupported attention geometry")
-    layer.validate_execution.side_effect = expected
-    chosen.close.side_effect = RuntimeError("secondary cleanup failure")
     with pytest.raises(ValueError, match="geometry") as caught:
-        lifecycle.load_gr_model(lambda self: None)(instance)
-    assert caught.value is expected
-    chosen.close.assert_called_once_with()
-    layer.bind_gr_attention_execution.assert_not_called()
-    assert instance._gr_ready is False
-    assert instance._gr_attention_execution is None
+        lifecycle.load_gr_model(native, close_runtime=close_runtime)(instance)
+    assert caught.value is failure
+    backend.close.assert_called_once_with()
+    assert close_runtime.call_count == 2
+    assert instance._gr_loaded_config is None
+    assert not instance._gr_ready and not instance._gr_attention_layers
 
 
-def test_failed_native_load_closes_partially_created_constraints(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_failed_native_load_closes_partially_created_constraints() -> None:
     instance, _ = runner()
     backend = SimpleNamespace(close=Mock())
 
-    def native(self: Any) -> Any:
-        self.constraint_backend = backend
+    def native(owner: Any) -> None:
+        owner.constraint_backend = backend
         raise RuntimeError("load failed")
 
     with pytest.raises(RuntimeError, match="load failed"):
@@ -125,55 +163,30 @@ def test_failed_native_load_closes_partially_created_constraints(
     assert instance.constraint_backend is None and not instance._gr_ready
 
 
-def test_native_autofit_allowed_but_gr_config_drift_rejected(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_native_autofit_allowed_but_gr_config_drift_rejected() -> None:
     instance, _ = runner()
-    select(monkeypatch, execution())
 
-    def fit(self: Any) -> Any:
-        self.vllm_config.model_config.max_model_len = 2048
+    def fit(owner: Any) -> None:
+        owner.vllm_config.model_config.max_model_len = 2048
 
     lifecycle.load_gr_model(fit)(instance)
     assert instance._gr_ready
 
-    def drift(self: Any) -> Any:
-        GRConfig(beam_max_width=32).write_to_vllm_config(self.vllm_config)
+    def drift(owner: Any) -> None:
+        GRConfig(beam_max_width=32).write_to_vllm_config(owner.vllm_config)
 
     with pytest.raises(RuntimeError, match="changed while loading"):
         lifecycle.load_gr_model(drift)(instance)
     assert not instance._gr_ready
 
 
-def test_reload_rejects_pending_sample_before_releasing_current_resources(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    instance, _ = runner()
-    chosen = execution()
-    select(monkeypatch, chosen)
+def test_reload_rejects_pending_sample_before_releasing_current_resources() -> None:
+    instance, layer = runner()
     lifecycle.initialize_gr_attention(instance)
     instance._gr_pending_stage_sample = True
-    native = Mock()
+    native, close_runtime = Mock(), Mock()
     with pytest.raises(RuntimeError, match="previous dispatch"):
-        lifecycle.load_gr_model(native)(instance)
-    chosen.close.assert_not_called()
+        lifecycle.load_gr_model(native, close_runtime=close_runtime)(instance)
+    close_runtime.assert_not_called()
     native.assert_not_called()
-    assert instance._gr_ready
-
-
-def test_attention_cleanup_failure_still_releases_constraints(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from vllm_gr.v1.worker.model_runner_patch import close_constraint_backend
-
-    instance, _ = runner()
-    chosen = execution()
-    select(monkeypatch, chosen)
-    lifecycle.initialize_gr_attention(instance)
-    backend = SimpleNamespace(close=Mock())
-    instance.constraint_backend = backend
-    chosen.close.side_effect = RuntimeError("vendor close failed")
-    with pytest.raises(RuntimeError, match="vendor close failed"):
-        close_constraint_backend(instance)
-    backend.close.assert_called_once_with()
-    assert instance.constraint_backend is None and not instance._gr_ready
+    assert instance._gr_ready and instance._gr_attention_layers == (layer,)

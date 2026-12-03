@@ -144,7 +144,8 @@ patches:
   installer: vllm_gr.v1.engine.engine_core_patch.apply_engine_core_request_patches
   activation: the shared EngineCore plan, including the sanitized NPU child entrypoint, detects incomplete request
     dispatch or Trie-capacity initialization; the constructor also verifies actual Worker readiness before accepting
-    requests; the same installer mounts hot-update utilities independently of the optional management listener
+    requests, including the actual Backend/Impl classes and resolved decode modes without an execution binding;
+    the same installer mounts hot-update utilities independently of the optional management listener
   validator_or_test:
   - vllm_gr.v1.engine.engine_core_patch.validate_engine_core_request_group
   - vllm_gr.v1.engine.engine_core_patch.validate_engine_core_entrypoint_patch

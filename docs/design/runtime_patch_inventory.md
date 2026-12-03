@@ -21,7 +21,7 @@ selection and ownership.
 | --- | --- |
 | Frontend | The frontend patch plan installs the GR configuration and request adapters before native engine construction. |
 | EngineCore | EngineCore installs and verifies the dispatch and scheduling hooks, then checks actual Worker readiness before accepting requests. |
-| Worker | The selected GR Worker constructs its ModelRunner subclass and installs the remaining compatibility hooks at the required lifecycle points. Model loading initializes runner-owned attention and constraints. |
+| Worker | The selected GR Worker constructs its ModelRunner subclass and installs the remaining compatibility hooks at the required lifecycle points. Model loading constructs backend-owned Attention Impls and initializes runner-owned constraints. |
 
 Backend ownership identifies the shipped platform class responsible for a
 hook. Its installer can run later, for example when a Worker initializes its
@@ -170,6 +170,11 @@ Risk: `critical`; process roles: `engine_core`
 EngineCore admits grouped submissions and routes their terminal results and
 retirement acknowledgements. Native socket dispatch and output collection must
 keep ordinary requests progressing alongside GR work.
+
+Worker readiness records the Backend/Impl classes constructed by native Attention
+and each Impl's resolved decode mode. The runner validates these pairs without
+selecting or rebinding a separate attention execution object. Model load failure,
+reload cleanup, and selector-cache fences remain active.
 
 ### GR-PATCH-010 — Scheduler Beam Override
 

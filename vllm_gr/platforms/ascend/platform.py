@@ -5,12 +5,11 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from importlib import import_module
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 from vllm_ascend.platform import NPUPlatform
 
-from ..interface import BeamAttentionExecution, GRPlatform
+from ..interface import GRPlatform
 
 if TYPE_CHECKING:
     from vllm_gr.v1.worker.prefill_graph_common import BasePrefillGraphRunner
@@ -100,20 +99,6 @@ class AscendGRPlatform(GRPlatform, NPUPlatform):
         validate_npu_device_config(
             beam_limits(config, platform=self), GRConfig.from_vllm_config(config), request
         )
-
-    def get_attention_execution(self) -> BeamAttentionExecution:
-        from vllm.config import get_current_vllm_config_or_none
-
-        from .decode import engine_mode
-
-        return self._attention_module(engine_mode(get_current_vllm_config_or_none()))
-
-    @staticmethod
-    def _attention_module(mode: str) -> BeamAttentionExecution:
-        path = "vllm_gr.v1.attention.backends.beam_attn_npu"
-        if mode == "xllm":
-            path += "_xllm"
-        return cast(BeamAttentionExecution, import_module(path))
 
     def get_prefill_graph_runner_class(self) -> type[BasePrefillGraphRunner]:
         from vllm_gr.v1.worker.npu.npu_prefill_graph_runner import NPUPrefillGraphRunner

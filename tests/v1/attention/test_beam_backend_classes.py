@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 """Concrete attention families coexist without process-wide layout flags."""
 
-import inspect
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -20,7 +19,7 @@ from vllm.v1.kv_cache_interface import FullAttentionSpec
 from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_gr.config import GRAttentionBackend, GRConfig
-from vllm_gr.platforms.interface import BeamAttentionExecution, GRPlatform
+from vllm_gr.platforms.interface import GRPlatform
 from vllm_gr.v1.attention.backends.ascend.beam_attn import (
     AscendBeamAttentionBackend,
     AscendBeamAttentionImpl,
@@ -222,11 +221,7 @@ def test_native_group_preserves_metadata_family_and_resource_ownership(
         assert captured.bsnd_resources == other.bsnd_resources == {}
 
 
-def test_plugin_can_build_bind_and_execute_without_flash_attention(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from vllm_gr.v1.attention.backends import beam_attn
-
+def test_plugin_can_build_and_execute_without_flash_attention() -> None:
     @dataclass
     class PluginMetadata(BeamAttentionMetadata):  # type: ignore[misc]
         vendor_mode: str = "reference"
@@ -235,7 +230,11 @@ def test_plugin_can_build_bind_and_execute_without_flash_attention(
         metadata_cls = PluginMetadata
 
     class PluginImpl(BeamAttentionImpl):  # type: ignore[misc]
-        required_execution_methods = (*BeamAttentionImpl.required_execution_methods, "attend")
+        def _cache_kv(self, *args: Any) -> None:
+            cache_write(*args)
+
+        def _cache_beam_kv(self, *args: Any) -> None:
+            beam_write(*args)
 
         def _run_cascade_attention(
             self,
@@ -247,7 +246,7 @@ def test_plugin_can_build_bind_and_execute_without_flash_attention(
             *,
             beam_pool: Any = None,
         ) -> None:
-            self.execution.attend(query, output=output, description=attn_metadata, pool=beam_pool)
+            attention(query, output=output, description=attn_metadata, pool=beam_pool)
 
         def _run_prefill_attention(
             self,
@@ -260,7 +259,7 @@ def test_plugin_can_build_bind_and_execute_without_flash_attention(
             key: Any,
             value: Any,
         ) -> None:
-            self.execution.attend(query, output=output, description=attn_metadata)
+            attention(query, output=output, description=attn_metadata)
 
     class PluginBackend(BeamAttentionBackend):  # type: ignore[misc]
         @staticmethod
@@ -287,20 +286,8 @@ def test_plugin_can_build_bind_and_execute_without_flash_attention(
         calls.append("beam" if pool is not None else "standard")
         output.copy_(query)
 
-    def executor() -> Any:
-        return SimpleNamespace(
-            attend=attention,
-            reshape_and_cache=Mock(),
-            cache_unshared_kv=Mock(),
-        )
-
-    bootstrap, bound = executor(), executor()
-    monkeypatch.setattr(beam_attn, "_get_platform_execution_module", lambda: bootstrap)
+    cache_write, beam_write = Mock(), Mock()
     impl = PluginBackend.get_impl_cls()(2, 64, 0.125, 1, None, None, "auto")
-    with pytest.raises(RuntimeError, match="missing attend"):
-        impl.validate_execution(SimpleNamespace(reshape_and_cache=Mock(), cache_unshared_kv=Mock()))
-    impl.validate_execution(bound)
-    impl.bind_gr_attention_execution(bound)
     assert not hasattr(impl, "vllm_flash_attn_version")
     spec = FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float16)
     builder = PluginBackend.get_builder_cls()(
@@ -323,11 +310,8 @@ def test_plugin_can_build_bind_and_execute_without_flash_attention(
         assert impl.forward(layer, query, key, value, (key, value), metadata, output) is output
         torch.testing.assert_close(output, query)
     assert calls == ["standard", "standard", "beam"]
-    bound.reshape_and_cache.assert_called()
-    bound.cache_unshared_kv.assert_called_once()
-    bootstrap.reshape_and_cache.assert_not_called()
-    impl.release_gr_attention_execution(bound)
-    assert impl.execution is bootstrap
+    cache_write.assert_called()
+    beam_write.assert_called_once()
 
 
 @pytest.mark.parametrize("block_size", [None, 8, 12, 16, 24, 32])  # type: ignore[misc]
@@ -360,31 +344,23 @@ def test_combination_respects_native_block_size_declaration(
             assert "block_size" in reason
 
 
-def test_cuda_executor_accepts_shared_protocol_arguments() -> None:
-    from vllm_gr.v1.attention.backends import beam_attn_gpu
-
-    for name, method in vars(BeamAttentionExecution).items():
-        if name.startswith("_") or not callable(method):
-            continue
-        kwargs = {name: object() for name in inspect.signature(method).parameters if name != "self"}
-        inspect.signature(getattr(beam_attn_gpu, name)).bind(**kwargs)
-
-
 def test_cuda_impl_supplies_real_kernel_signature_arguments(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from vllm_gr.v1.attention.backends import beam_attn, beam_attn_gpu
+    from vllm_gr.v1.attention.backends import beam_attn_gpu
 
     execution = SimpleNamespace(
         get_flash_attn_version=lambda **_: 2,
+        resolve_prefill_flash_attn_version=lambda *args, **kwargs: 3,
         cascade_attention=create_autospec(beam_attn_gpu.cascade_attention),
         prefill_attention=create_autospec(beam_attn_gpu.prefill_attention),
         reshape_and_cache=Mock(),
         cache_unshared_kv=Mock(),
     )
-    monkeypatch.setattr(beam_attn, "_get_platform_execution_module", lambda: execution)
+    monkeypatch.setattr(beam_attn_gpu, "is_available", lambda: True)
+    for name, function in vars(execution).items():
+        monkeypatch.setattr(beam_attn_gpu, name, function)
     impl = CudaBeamAttentionImpl(2, 64, 0.125, 1, None, None, "auto")
-    impl.prefill_flash_attn_version = 3
     spec = FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float16)
     builder = CudaBeamAttentionMetadataBuilder(
         spec, ["layer.0"], _metadata_config(), torch.device("cpu")
@@ -402,24 +378,32 @@ def test_cuda_impl_supplies_real_kernel_signature_arguments(
     assert execution.prefill_attention.call_args.kwargs["vllm_flash_attn_version"] == 3
 
 
-def test_cuda_rebinding_still_rejects_a_different_flash_attention_version(
+def test_cuda_impl_keeps_its_initialized_flash_attention_version(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from vllm_gr.v1.attention.backends import beam_attn
+    from vllm_gr.v1.attention.backends import beam_attn_gpu
 
-    original = SimpleNamespace(get_flash_attn_version=lambda **_: 2)
-    monkeypatch.setattr(beam_attn, "_get_platform_execution_module", lambda: original)
-    impl = CudaBeamAttentionImpl(2, 64, 0.125, 1, None, None, "auto")
-    replacement = SimpleNamespace(
-        get_flash_attn_version=lambda **_: 3,
-        cascade_attention=Mock(),
-        prefill_attention=Mock(),
-        reshape_and_cache=Mock(),
-        cache_unshared_kv=Mock(),
+    monkeypatch.setattr(beam_attn_gpu, "is_available", lambda: True)
+    monkeypatch.setattr(beam_attn_gpu, "get_flash_attn_version", lambda **_: 2)
+    monkeypatch.setattr(
+        beam_attn_gpu, "resolve_prefill_flash_attn_version", lambda requested, decode, **_: decode
     )
-    with pytest.raises(RuntimeError, match="FlashAttention version"):
-        impl.validate_execution(replacement)
-    assert impl.execution is original
+    first = CudaBeamAttentionImpl(2, 64, 0.125, 1, None, None, "auto")
+    monkeypatch.setattr(beam_attn_gpu, "get_flash_attn_version", lambda **_: 3)
+    second = CudaBeamAttentionImpl(2, 64, 0.125, 1, None, None, "auto")
+    assert first.vllm_flash_attn_version == first.prefill_flash_attn_version == 2
+    assert second.vllm_flash_attn_version == second.prefill_flash_attn_version == 3
+
+
+def test_cuda_impl_rejects_unresolved_flash_attention_version(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vllm_gr.v1.attention.backends import beam_attn_gpu
+
+    monkeypatch.setattr(beam_attn_gpu, "is_available", lambda: True)
+    monkeypatch.setattr(beam_attn_gpu, "get_flash_attn_version", lambda **_: None)
+    with pytest.raises(RuntimeError, match="could not select a FlashAttention version"):
+        CudaBeamAttentionImpl(2, 64, 0.125, 1, None, None, "auto")
 
 
 @pytest.mark.parametrize("capture", [False, True])  # type: ignore[misc]
@@ -471,81 +455,25 @@ def test_cuda_pure_prefill_finalizes_split_policy(
     assert metadata.prefix_scheduler_metadata is None
 
 
-@pytest.mark.parametrize("missing", [True, False])  # type: ignore[misc]
-def test_cuda_binding_rejects_missing_version_method(
-    monkeypatch: pytest.MonkeyPatch, missing: bool
-) -> None:
-    from vllm_gr.v1.attention.backends import beam_attn
-
-    original = SimpleNamespace(get_flash_attn_version=lambda **_: 2)
-    monkeypatch.setattr(beam_attn, "_get_platform_execution_module", lambda: original)
-    impl = CudaBeamAttentionImpl(2, 64, 0.125, 1, None, None, "auto")
-    replacement = SimpleNamespace(
-        cascade_attention=Mock(),
-        prefill_attention=Mock(),
-        reshape_and_cache=Mock(),
-        cache_unshared_kv=Mock(),
-    )
-    if not missing:
-        replacement.get_flash_attn_version = None
-    with pytest.raises(RuntimeError, match=r"missing get_flash_attn_version\(\)"):
-        impl.validate_execution(replacement)
-    assert impl.execution is original
-
-
-@pytest.mark.parametrize("missing", [True, False])  # type: ignore[misc]
-@pytest.mark.parametrize("initializing", [False, True])  # type: ignore[misc]
-def test_binding_rejects_missing_sink_capability(
-    monkeypatch: pytest.MonkeyPatch, missing: bool, initializing: bool
-) -> None:
-    from vllm_gr.v1.attention.backends import beam_attn
-
-    original = SimpleNamespace(supports_sinks=lambda: True)
-    monkeypatch.setattr(beam_attn, "_get_platform_execution_module", lambda: original)
-    impl = BeamAttentionImpl(2, 64, 0.125, 1, None, None, "auto", sinks=torch.zeros(2))
-    replacement = SimpleNamespace(reshape_and_cache=Mock(), cache_unshared_kv=Mock())
-    if not missing:
-        replacement.supports_sinks = None
-    with pytest.raises(RuntimeError, match=r"missing supports_sinks\(\)"):
-        if initializing:
-            monkeypatch.setattr(beam_attn, "_get_platform_execution_module", lambda: replacement)
-            BeamAttentionImpl(2, 64, 0.125, 1, None, None, "auto", sinks=torch.zeros(2))
-        else:
-            impl.validate_execution(replacement)
-    assert impl.execution is original
-
-
 @pytest.mark.parametrize("kv_cache_dtype", ["int8", "float32", "fp8_e5m2"])  # type: ignore[misc]
 def test_cuda_rejects_unsupported_cache_dtype_with_actual_name(
     monkeypatch: pytest.MonkeyPatch, kv_cache_dtype: str
 ) -> None:
-    from vllm_gr.v1.attention.backends import beam_attn
+    from vllm_gr.v1.attention.backends import beam_attn_gpu
 
-    monkeypatch.setattr(beam_attn, "_get_platform_execution_module", lambda: object())
+    monkeypatch.setattr(beam_attn_gpu, "is_available", lambda: True)
     with pytest.raises(NotImplementedError, match=kv_cache_dtype):
         CudaBeamAttentionImpl(2, 64, 0.125, 1, None, None, kv_cache_dtype)
 
 
-def test_cuda_initialization_rejects_unavailable_flash_attention_version(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from vllm_gr.v1.attention.backends import beam_attn
-
-    execution = SimpleNamespace(get_flash_attn_version=lambda **_: None)
-    monkeypatch.setattr(beam_attn, "_get_platform_execution_module", lambda: execution)
-    with pytest.raises(RuntimeError, match="FlashAttention version"):
-        CudaBeamAttentionImpl(2, 64, 0.125, 1, None, None, "auto")
-
-
 def test_cuda_version_rejection_survives_optimized_python() -> None:
     code = """
-from types import SimpleNamespace
 from unittest.mock import patch
 from vllm_gr.v1.attention.backends.cuda.beam_attn import CudaBeamAttentionImpl
 
-with patch(
-    "vllm_gr.v1.attention.backends.beam_attn._get_platform_execution_module",
-    return_value=SimpleNamespace(get_flash_attn_version=lambda **_: None),
+with (
+    patch("vllm_gr.v1.attention.backends.beam_attn_gpu.is_available", return_value=True),
+    patch("vllm_gr.v1.attention.backends.beam_attn_gpu.get_flash_attn_version", return_value=None),
 ):
     impl = object.__new__(CudaBeamAttentionImpl)
     try:
@@ -561,7 +489,7 @@ with patch(
 
 
 @pytest.mark.parametrize("available", [False, True])  # type: ignore[misc]
-def test_cuda_capabilities_do_not_resolve_foreign_gr_execution(
+def test_cuda_capabilities_do_not_resolve_gr_platform(
     monkeypatch: pytest.MonkeyPatch, available: bool
 ) -> None:
     from vllm.platforms import current_platform
@@ -569,12 +497,8 @@ def test_cuda_capabilities_do_not_resolve_foreign_gr_execution(
     from vllm_gr import platforms
     from vllm_gr.v1.attention.backends import beam_attn_gpu
 
-    foreign_execution = Mock(side_effect=AssertionError("must not resolve foreign execution"))
-    monkeypatch.setattr(
-        platforms,
-        "get_current_gr_platform",
-        lambda: SimpleNamespace(get_attention_execution=foreign_execution),
-    )
+    resolve_platform = Mock(side_effect=AssertionError("must not resolve the GR platform"))
+    monkeypatch.setattr(platforms, "get_current_gr_platform", resolve_platform)
     monkeypatch.setattr(beam_attn_gpu, "is_available", lambda: available)
     monkeypatch.setattr(beam_attn_gpu, "get_flash_attn_version", lambda: 3)
     monkeypatch.setattr(beam_attn_gpu, "supports_sinks", lambda: True)
@@ -593,4 +517,4 @@ def test_cuda_capabilities_do_not_resolve_foreign_gr_execution(
         device_capability=DeviceCapability(8, 0),
     )
     assert reason == (None if available else "No FlashAttention varlen support.")
-    foreign_execution.assert_not_called()
+    resolve_platform.assert_not_called()

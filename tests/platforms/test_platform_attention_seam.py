@@ -19,7 +19,7 @@ from vllm_gr.platforms.interface import GRPlatform
 
 pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
 
-_BEAM_BACKEND_PATH = "vllm_gr.v1.attention.backends.beam_attn.BeamAttentionBackend"
+_BEAM_BACKEND_PATH = "vllm_gr.v1.attention.backends.ascend.beam_attn.AscendBeamAttentionBackend"
 
 
 class _VendorAnswer:
@@ -106,14 +106,16 @@ def test_gr_attention_resolves_under_its_own_cache_key(seam_host: Any) -> None:
     """Three engines share one process and one selector cache. The plain
     engines run no GR code at all; the GR engine differs only in the native
     backend field its Worker wrote."""
-    from vllm_gr.v1.attention.backends.beam_attn import BeamAttentionBackend
+    from vllm_gr.v1.attention.backends.ascend.beam_attn import (
+        AscendBeamAttentionBackend,
+    )
 
     plain, beam = _plain_config(), _beam_config()
     assert _resolve(plain) is dict  # plain engine first
 
     assert platforms.install_gr_platform_on_worker(beam) is True  # GR Worker starts
     assert beam.attention_config.backend is AttentionBackendEnum.CUSTOM
-    assert _resolve(beam) is BeamAttentionBackend
+    assert _resolve(beam) is AscendBeamAttentionBackend
     assert _resolve(plain) is dict  # plain engine after the GR engine
 
     # A GR engine that does not select Beam attention leaves the field alone.
@@ -146,34 +148,17 @@ def test_seam_answers_beam_only_for_the_engine_being_built() -> None:
         )
 
 
-def _offer_beam_execution(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Stand in for a GR platform whose Beam attention execution is available."""
-    execution = SimpleNamespace(is_available=lambda: True)
-    monkeypatch.setattr(
-        platforms,
-        "current_gr_platform",
-        SimpleNamespace(get_attention_execution=lambda: execution),
-        raising=False,
-    )
-
-
 def _gr_model_load(beam: VllmConfig) -> Any:
     """A model load that resolves attention as a real one does and leaves one
     Beam-capable layer on the runner."""
-    from unittest import mock
-
-    from vllm_gr.v1.attention.backends.beam_attn import BeamAttentionBackend
 
     def load(self: Any) -> None:
-        # Model construction resolves attention under the engine's configuration.
-        with set_current_vllm_config(beam):
-            assert _resolve(beam) is BeamAttentionBackend
-        impl = SimpleNamespace(
-            validate_execution=mock.Mock(),
-            bind_gr_attention_execution=mock.Mock(),
-            release_gr_attention_execution=mock.Mock(),
+        # Construct the implementation class returned by the native selector.
+        backend = _resolve(beam)
+        impl = object.__new__(backend.get_impl_cls())
+        self.model = SimpleNamespace(
+            modules=lambda: [SimpleNamespace(attn_backend=backend, impl=impl)]
         )
-        self.model = SimpleNamespace(modules=lambda: [SimpleNamespace(impl=impl)])
 
     return load
 
@@ -188,7 +173,6 @@ def test_native_custom_and_gr_custom_never_share_cached_selections(
     answered from an entry resolved for the other, in either order."""
     from vllm_gr.v1.worker import runner as lifecycle
 
-    _offer_beam_execution(monkeypatch)
     beam, native_custom = _beam_config(), _native_custom_config()
 
     def start_gr_engine() -> None:
@@ -212,7 +196,6 @@ def test_failed_gr_model_load_still_fences_the_selector_cache(
     not leave its selections behind for the next engine in the process."""
     from vllm_gr.v1.worker import runner as lifecycle
 
-    _offer_beam_execution(monkeypatch)
     beam, native_custom = _beam_config(), _native_custom_config()
     constructing = _gr_model_load(beam)
 

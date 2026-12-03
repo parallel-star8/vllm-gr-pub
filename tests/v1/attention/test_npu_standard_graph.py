@@ -604,7 +604,7 @@ def prefill_wiring(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]
         prefill_flash_attn_version=None,
         sinks=None,
         alibi_slopes=None,
-        execution=SimpleNamespace(
+        _ops=SimpleNamespace(
             reshape_and_cache=unexpected_cache_write,
             prefill_attention=fallback,
             _GRAPH_CAPTURE_STATE=npu_module._GRAPH_CAPTURE_STATE,

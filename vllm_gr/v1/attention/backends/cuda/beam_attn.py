@@ -3,6 +3,7 @@
 # Adapted from https://github.com/vllm-project/vllm
 """CUDA Beam backend and implementation; shared routing stays hardware neutral."""
 
+from functools import cached_property
 from typing import Any
 
 import torch
@@ -62,23 +63,20 @@ def _dense_prefill_kwargs(
 
 
 class CudaBeamAttentionImpl(BeamAttentionImpl):
-    required_execution_methods = (
-        *BeamAttentionImpl.required_execution_methods,
-        "cascade_attention",
-        "prefill_attention",
-        "get_flash_attn_version",
-    )
+    decode_mode = "cuda.cascade"
 
-    def validate_execution(self, execution: Any) -> None:
-        super().validate_execution(execution)
-        if execution is self.execution:
-            return
-        version = execution.get_flash_attn_version(
-            requires_alibi=self.alibi_slopes is not None, head_size=self.head_size
-        )
-        if version != self.vllm_flash_attn_version:
-            raise RuntimeError(
-                "Bound attention executor differs from the loaded layer's FlashAttention version"
+    @cached_property
+    def _ops(self):
+        from vllm_gr.v1.attention.backends import beam_attn_gpu
+
+        return beam_attn_gpu
+
+    def _validate_options(self, *, sliding_window, alibi_slopes, logits_soft_cap, sinks):
+        if not self._ops.is_available():
+            raise RuntimeError("CUDA Beam attention requires FlashAttention varlen support")
+        if sinks is not None and not self._ops.supports_sinks():
+            raise NotImplementedError(
+                "The selected attention implementation does not support sinks"
             )
 
     def _kv_cache_views(
@@ -100,11 +98,12 @@ class CudaBeamAttentionImpl(BeamAttentionImpl):
             )
 
     def _initialize_backend(self, config):
-        self.vllm_flash_attn_version = self.execution.get_flash_attn_version(
+        version = self._ops.get_flash_attn_version(
             requires_alibi=self.alibi_slopes is not None, head_size=self.head_size
         )
-        if self.vllm_flash_attn_version is None:
-            raise RuntimeError("CUDA BeamAttention requires a supported FlashAttention version")
+        if version is None:
+            raise RuntimeError("CUDA Beam attention could not select a FlashAttention version")
+        self.vllm_flash_attn_version = version
         self.batch_invariant_enabled = envs.VLLM_BATCH_INVARIANT
         self._dense_prefill_mode = _resolve_dense_prefill_mode()
         num_heads, num_kv_heads, head_size = self.num_heads, self.num_kv_heads, self.head_size
@@ -113,11 +112,7 @@ class CudaBeamAttentionImpl(BeamAttentionImpl):
             config.beam_max_width is not None and config.enable_short_suffix_attention
         )
         if short_suffix_attention:
-            from vllm_gr.v1.attention.backends.beam_attn_gpu import (
-                validate_short_suffix_attention,
-            )
-
-            validate_short_suffix_attention(
+            self._ops.validate_short_suffix_attention(
                 num_heads,
                 num_kv_heads,
                 head_size,
@@ -136,11 +131,7 @@ class CudaBeamAttentionImpl(BeamAttentionImpl):
         # semantics. Resolve before capture; never change the global config.
         self.prefill_flash_attn_version = self.vllm_flash_attn_version
         if config.prefill_flash_attn_version is not None:
-            from vllm_gr.v1.attention.backends.beam_attn_gpu import (
-                resolve_prefill_flash_attn_version,
-            )
-
-            self.prefill_flash_attn_version = resolve_prefill_flash_attn_version(
+            self.prefill_flash_attn_version = self._ops.resolve_prefill_flash_attn_version(
                 config.prefill_flash_attn_version,
                 self.vllm_flash_attn_version,
                 head_size=head_size,
@@ -165,7 +156,7 @@ class CudaBeamAttentionImpl(BeamAttentionImpl):
         version = self.prefill_flash_attn_version
         if version is not None and version != self.vllm_flash_attn_version:
             kwargs["prefill_flash_attn_version"] = version
-        self.execution.cascade_attention(
+        self._ops.cascade_attention(
             output=output,
             query=query,
             key_cache=key_cache,
@@ -183,8 +174,18 @@ class CudaBeamAttentionImpl(BeamAttentionImpl):
             **kwargs,
         )
 
-    def _cache_scales(self, layer):
-        return getattr(layer, "_k_scale", None), getattr(layer, "_v_scale", None)
+    def _cache_kv(self, layer, key, value, key_cache, value_cache, metadata):
+        if self.kv_sharing_target_layer_name is None and key is not None and value is not None:
+            self._ops.reshape_and_cache(
+                key,
+                value,
+                key_cache,
+                value_cache,
+                metadata.slot_mapping,
+                self.kv_cache_dtype,
+                getattr(layer, "_k_scale", None),
+                getattr(layer, "_v_scale", None),
+            )
 
     def _view_kv_cache(self, key_cache, value_cache):
         if self.kv_cache_dtype.startswith("fp8"):
@@ -195,7 +196,15 @@ class CudaBeamAttentionImpl(BeamAttentionImpl):
     def _cache_beam_kv(self, pool, key, value, session, metadata):
         decode_step_buf = getattr(session.context, "decode_step_buf", None)
         if decode_step_buf is None or not decode_step_buf.is_cuda:
-            return super()._cache_beam_kv(pool, key, value, session, metadata)
+            return self._ops.cache_unshared_kv(
+                pool.unshared_key,
+                pool.unshared_value,
+                key,
+                value,
+                session.slot,
+                session.decode_step,
+                beam_session=session,
+            )
         from vllm_gr.ops.cuda.beam_kv_cache import cache_unshared_kv_graph
 
         cache_unshared_kv_graph(
@@ -211,7 +220,7 @@ class CudaBeamAttentionImpl(BeamAttentionImpl):
     def _run_prefill_attention(
         self, output, query, key_cache, value_cache, attn_metadata, *, key, value
     ) -> None:
-        self.execution.prefill_attention(
+        self._ops.prefill_attention(
             output=output,
             query=query,
             key_cache=key_cache,
@@ -268,23 +277,19 @@ class CudaBeamAttentionBackend(BeamAttentionBackend):
         if kv_cache_dtype in ("fp8", "fp8_e4m3"):
             from vllm.platforms import current_platform
 
-            from vllm_gr.v1.attention.backends.beam_attn_gpu import (
-                get_flash_attn_version,
-            )
+            from vllm_gr.v1.attention.backends import beam_attn_gpu
 
-            return get_flash_attn_version() == 3 and current_platform.is_device_capability_family(
-                90
+            return (
+                beam_attn_gpu.get_flash_attn_version() == 3
+                and current_platform.is_device_capability_family(90)
             )
         return kv_cache_dtype in ["auto", "float16", "bfloat16"]
 
     @classmethod
     def supports_sink(cls) -> bool:
-        from vllm_gr.v1.attention.backends.beam_attn_gpu import (
-            is_available,
-            supports_sinks,
-        )
+        from vllm_gr.v1.attention.backends import beam_attn_gpu
 
-        return is_available() and supports_sinks()
+        return beam_attn_gpu.is_available() and beam_attn_gpu.supports_sinks()
 
     @classmethod
     def supports_compute_capability(cls, capability: DeviceCapability) -> bool:
@@ -292,8 +297,8 @@ class CudaBeamAttentionBackend(BeamAttentionBackend):
 
     @classmethod
     def supports_combination(cls, *args, **kwargs):
-        from vllm_gr.v1.attention.backends.beam_attn_gpu import is_available
+        from vllm_gr.v1.attention.backends import beam_attn_gpu
 
-        if not is_available():
+        if not beam_attn_gpu.is_available():
             return "No FlashAttention varlen support."
         return super().supports_combination(*args, **kwargs)

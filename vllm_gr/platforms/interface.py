@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING
 
 from vllm.platforms.interface import Platform
 
@@ -13,41 +13,6 @@ if TYPE_CHECKING:
 
     from vllm_gr.platforms.admission import BeamLimits
     from vllm_gr.v1.beam.batch_contracts import BeamBatchRequest
-
-
-class BeamAttentionExecution(Protocol):
-    """Execution methods shared by runners and Beam routing.
-
-    Attention kernel signatures belong to the concrete Impl, which adapts
-    its own executor. They are deliberately outside this common protocol.
-    """
-
-    def is_available(self) -> bool: ...
-
-    def supports_sinks(self) -> bool: ...
-
-    def reshape_and_cache(
-        self,
-        key: Any,
-        value: Any,
-        key_cache: Any,
-        value_cache: Any,
-        slot_mapping: Any,
-        kv_cache_dtype: str,
-        k_scale: Any,
-        v_scale: Any,
-    ) -> None: ...
-
-    def cache_unshared_kv(
-        self,
-        unshared_key: Any,
-        unshared_value: Any,
-        curr_key: Any,
-        curr_value: Any,
-        slot: int,
-        decode_step: int,
-        beam_session: Any = None,
-    ) -> None: ...
 
 
 def _building_gr_attention_engine() -> bool:
@@ -149,9 +114,6 @@ class GRPlatform(Platform):
         return super().get_attn_backend_cls(
             selected_backend, attn_selector_config=attn_selector_config, num_heads=num_heads
         )
-
-    def get_attention_execution(self) -> BeamAttentionExecution:
-        raise NotImplementedError(f"{self.backend_id} has no Beam attention implementation")
 
     def create_constraint_backend(self, table, *, device, dtype, max_rows, max_top_k):
         """Build a worker-owned canonical constraint operator from a validated table."""

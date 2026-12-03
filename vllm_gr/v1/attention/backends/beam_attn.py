@@ -4,7 +4,6 @@
 
 """Beam attention over a shared paged prefix and persistent per-beam suffix KV."""
 
-from functools import cached_property
 from typing import Any, ClassVar
 
 import torch
@@ -24,44 +23,11 @@ from vllm_gr.v1.attention.backends.beam_attn_metadata import (
 )
 
 
-def _get_platform_execution_module() -> Any:
-    from vllm_gr.platforms import get_current_gr_platform
-
-    return get_current_gr_platform().get_attention_execution()
-
-
 class BeamAttentionImpl(AttentionImpl):
     """Shared Beam routing; subclasses own device layout, validation and graph work."""
 
     can_return_lse_for_decode: bool = True
-    required_execution_methods: ClassVar[tuple[str, ...]] = (
-        "reshape_and_cache",
-        "cache_unshared_kv",
-    )
-
-    @cached_property
-    def execution(self) -> Any:
-        """Bootstrap implementation until this layer's runner publishes its binding."""
-        return _get_platform_execution_module()
-
-    def bind_gr_attention_execution(self, execution: Any) -> None:
-        self.execution = execution
-
-    def release_gr_attention_execution(self, execution: Any) -> None:
-        if vars(self).get("execution") is execution:
-            del self.execution
-
-    def validate_execution(self, execution: Any) -> None:
-        """Verify the loaded layer can use this executor before publishing it."""
-        for primitive in self.required_execution_methods:
-            if not callable(getattr(execution, primitive, None)):
-                raise RuntimeError(f"Beam attention executor is missing {primitive}()")
-        if self.sinks is not None and not callable(getattr(execution, "supports_sinks", None)):
-            raise RuntimeError("Beam attention executor is missing supports_sinks()")
-        if execution is self.execution:
-            return
-        if self.sinks is not None and not execution.supports_sinks():
-            raise RuntimeError("Bound attention executor does not support the loaded layer's sinks")
+    decode_mode: str | None = None
 
     def _kv_cache_views(
         self, kv_cache: torch.Tensor | tuple[torch.Tensor, torch.Tensor]
@@ -72,6 +38,10 @@ class BeamAttentionImpl(AttentionImpl):
 
     def _validate_options(self, *, sliding_window, alibi_slopes, logits_soft_cap, sinks):
         """Validate device-specific features before allocating layer state."""
+        if sinks is not None:
+            raise NotImplementedError(
+                "The selected attention implementation does not support sinks"
+            )
 
     def _initialize_backend(self, config: Any) -> None:
         self.batch_invariant_enabled = False
@@ -86,22 +56,11 @@ class BeamAttentionImpl(AttentionImpl):
     ) -> None:
         raise NotImplementedError("The attention implementation must define its cascade call")
 
-    def _cache_scales(self, layer):
-        return None, None
-
     def _view_kv_cache(self, key_cache, value_cache):
         return key_cache, value_cache
 
     def _cache_beam_kv(self, pool, key, value, session, metadata):
-        self.execution.cache_unshared_kv(
-            pool.unshared_key,
-            pool.unshared_value,
-            key,
-            value,
-            session.slot,
-            session.decode_step,
-            beam_session=session,
-        )
+        raise NotImplementedError("The attention implementation must define its Beam cache write")
 
     def _select_beam_rows(
         self, tensor: torch.Tensor, metadata: BeamAttentionMetadata
@@ -109,18 +68,7 @@ class BeamAttentionImpl(AttentionImpl):
         return tensor[metadata.prefix_indices]
 
     def _cache_kv(self, layer, key, value, key_cache, value_cache, metadata):
-        if self.kv_sharing_target_layer_name is None and key is not None and value is not None:
-            k_scale, v_scale = self._cache_scales(layer)
-            self.execution.reshape_and_cache(
-                key,
-                value,
-                key_cache,
-                value_cache,
-                metadata.slot_mapping,
-                self.kv_cache_dtype,
-                k_scale,
-                v_scale,
-            )
+        raise NotImplementedError("The attention implementation must define its KV cache write")
 
     def _run_prefill_attention(
         self, output, query, key_cache, value_cache, attn_metadata, *, key, value
@@ -169,15 +117,10 @@ class BeamAttentionImpl(AttentionImpl):
 
         self.num_queries_per_kv = self.num_heads // self.num_kv_heads
         self.attn_type = attn_type
-        platform_execution = self.execution
         self._validate_kv_cache_dtype()
 
         self.sinks = sinks
         if self.sinks is not None:
-            if not callable(getattr(platform_execution, "supports_sinks", None)):
-                raise RuntimeError("Beam attention executor is missing supports_sinks()")
-            if not platform_execution.supports_sinks():
-                raise NotImplementedError("The selected attention executor does not support sinks")
             if self.sinks.shape[0] != num_heads:
                 raise ValueError(
                     "Sinks must have the same number of heads as the number of heads in the layer"

@@ -162,12 +162,10 @@ class BSNDRegressions(unittest.TestCase):
             logits_soft_cap=0,
             sinks=None,
             alibi_slopes=None,
-            execution=platform,
+            _ops=platform,
         )
         owner._kv_cache_views = MethodType(extract(BACKEND, "_kv_cache_views", {}), owner)
-        shared = "vllm_gr/v1/attention/backends/beam_attn.py"
-        owner._cache_kv = MethodType(extract(shared, "_cache_kv", {}), owner)
-        owner._cache_scales = MethodType(extract(shared, "_cache_scales", {}), owner)
+        owner._cache_kv = MethodType(extract(BACKEND, "_cache_kv", {}), owner)
         meta = SimpleNamespace(
             prefill_fia_layout="BSND",
             num_reqs=4,

@@ -3,6 +3,7 @@
 # Adapted from https://github.com/vllm-project/vllm
 """Ascend Beam backend and implementation, including FIA graph integration."""
 
+from importlib import import_module
 from typing import cast
 
 import torch
@@ -17,12 +18,6 @@ from vllm_gr.v1.attention.backends.beam_attn_metadata import BeamAttentionMetada
 
 
 class AscendBeamAttentionImpl(BeamAttentionImpl):
-    required_execution_methods = (
-        *BeamAttentionImpl.required_execution_methods,
-        "cascade_attention",
-        "prefill_attention",
-    )
-
     def _validate_options(self, *, sliding_window, alibi_slopes, logits_soft_cap, sinks):
         unsupported = []
         if sliding_window is not None:
@@ -49,6 +44,41 @@ class AscendBeamAttentionImpl(BeamAttentionImpl):
         super()._initialize_backend(config)
         if config.prefill_flash_attn_version not in (None, "auto"):
             raise ValueError("beam.prefill_flash_attn_version is CUDA-only")
+        from vllm.config import get_current_vllm_config_or_none
+
+        from vllm_gr.platforms.ascend.decode import engine_mode
+
+        self.decode_mode = engine_mode(get_current_vllm_config_or_none())
+        module = "vllm_gr.v1.attention.backends.beam_attn_npu"
+        if self.decode_mode == "xllm":
+            module += "_xllm"
+        self._ops = import_module(module)
+        if not self._ops.is_available():
+            raise RuntimeError("Ascend Beam attention implementation is unavailable")
+
+    def _cache_kv(self, layer, key, value, key_cache, value_cache, metadata):
+        if self.kv_sharing_target_layer_name is None and key is not None and value is not None:
+            self._ops.reshape_and_cache(
+                key,
+                value,
+                key_cache,
+                value_cache,
+                metadata.slot_mapping,
+                self.kv_cache_dtype,
+                None,
+                None,
+            )
+
+    def _cache_beam_kv(self, pool, key, value, session, metadata):
+        self._ops.cache_unshared_kv(
+            pool.unshared_key,
+            pool.unshared_value,
+            key,
+            value,
+            session.slot,
+            session.decode_step,
+            beam_session=session,
+        )
 
     def _kv_cache_views(self, kv_cache):
         if isinstance(kv_cache, tuple):
@@ -56,7 +86,7 @@ class AscendBeamAttentionImpl(BeamAttentionImpl):
         return kv_cache.unbind(0)
 
     def _select_beam_rows(self, tensor, metadata):
-        select_rows = getattr(self.execution, "select_beam_rows", None)
+        select_rows = getattr(self._ops, "select_beam_rows", None)
         if select_rows is not None:
             return select_rows(tensor, metadata)
         return super()._select_beam_rows(tensor, metadata)
@@ -64,7 +94,7 @@ class AscendBeamAttentionImpl(BeamAttentionImpl):
     def _run_cascade_attention(
         self, output, query, key_cache, value_cache, attn_metadata, *, beam_pool=None
     ) -> None:
-        self.execution.cascade_attention(
+        self._ops.cascade_attention(
             output=output,
             query=query,
             key_cache=key_cache,
@@ -118,7 +148,7 @@ class AscendBeamAttentionImpl(BeamAttentionImpl):
     ) -> torch.Tensor:
         """Streamlined fast-path for pure prefill execution in Full Graph mode."""
         attn_metadata = cast(AscendBeamAttentionMetadata, attn_metadata)
-        platform_execution = self.execution
+        ops = self._ops
 
         # Validate the captured layout before submitting even the cache write.
         # A BSND dummy has no block table and cannot fall through to paged TND.
@@ -159,7 +189,7 @@ class AscendBeamAttentionImpl(BeamAttentionImpl):
 
         # Both warmup and capture use current-layer K/V; replay runs this graph.
         if use_bsnd:
-            platform_execution.prefill_attention_bsnd(
+            ops.prefill_attention_bsnd(
                 output=output,
                 query=query,
                 key=key,
@@ -171,7 +201,7 @@ class AscendBeamAttentionImpl(BeamAttentionImpl):
 
         sliding_window_size = list(self.sliding_window) if self.sliding_window is not None else None
 
-        capture_state = getattr(platform_execution, "_GRAPH_CAPTURE_STATE", None)
+        capture_state = getattr(ops, "_GRAPH_CAPTURE_STATE", None)
         if capture_state is not None:
             from vllm.config import CUDAGraphMode
             from vllm.forward_context import get_forward_context
@@ -202,7 +232,7 @@ class AscendBeamAttentionImpl(BeamAttentionImpl):
                 )
                 return output
 
-        platform_execution.prefill_attention(
+        ops.prefill_attention(
             output=output,
             query=query,
             key_cache=key_cache,

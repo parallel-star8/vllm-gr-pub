@@ -12,7 +12,8 @@ import pytest
 import torch
 from vllm import envs
 
-from vllm_gr.v1.attention.backends import beam_attn
+from vllm_gr.v1.attention.backends import beam_attn_gpu
+from vllm_gr.v1.attention.backends.ascend import beam_attn as ascend
 from vllm_gr.v1.attention.backends.ascend.beam_attn import AscendBeamAttentionImpl
 from vllm_gr.v1.attention.backends.cuda.beam_attn import CudaBeamAttentionImpl
 
@@ -60,7 +61,7 @@ def _assert_rejected_before_initialization(
 ) -> None:
     resolve = Mock(side_effect=AssertionError("must reject before resolving execution module"))
     tensor = Mock(side_effect=AssertionError("must reject before allocating ALiBi tensor"))
-    monkeypatch.setattr(beam_attn, "_get_platform_execution_module", resolve)
+    monkeypatch.setattr(ascend, "import_module", resolve)
     monkeypatch.setattr(torch, "tensor", tensor)
 
     # Call the real initializer on an observable empty instance so a rejected
@@ -138,7 +139,7 @@ from unittest.mock import patch
 from vllm_gr.v1.attention.backends.ascend.beam_attn import AscendBeamAttentionImpl
 
 with patch(
-    "vllm_gr.v1.attention.backends.beam_attn._get_platform_execution_module",
+    "vllm_gr.v1.attention.backends.ascend.beam_attn.import_module",
     side_effect=RuntimeError("executor must not be loaded"),
 ):
     # Upstream AttentionImpl.__new__ expects a distributed group under -O.
@@ -156,19 +157,28 @@ with patch(
     assert result.returncode == 0, result.stderr
 
 
-@pytest.mark.parametrize("supported,sink_heads", [(False, 2), (True, 1), (True, 2)])
+@pytest.mark.parametrize(
+    "available,supported,sink_heads",
+    [(False, False, 2), (True, False, 2), (True, True, 1), (True, True, 2)],
+)
 def test_cuda_sinks_validate_capability_and_head_count(
     monkeypatch: pytest.MonkeyPatch,
     attention_config: SimpleNamespace,
+    available: bool,
     supported: bool,
     sink_heads: int,
 ) -> None:
     execution = SimpleNamespace(
         supports_sinks=lambda: supported, get_flash_attn_version=lambda **_: 3
     )
-    monkeypatch.setattr(beam_attn, "_get_platform_execution_module", lambda: execution)
+    monkeypatch.setattr(beam_attn_gpu, "is_available", lambda: available)
+    for name, function in vars(execution).items():
+        monkeypatch.setattr(beam_attn_gpu, name, function)
     options = _options(sinks=torch.zeros(sink_heads))
-    if not supported:
+    if not available:
+        with pytest.raises(RuntimeError, match="FlashAttention varlen support"):
+            CudaBeamAttentionImpl(**options)
+    elif not supported:
         with pytest.raises(NotImplementedError, match="does not support sinks"):
             CudaBeamAttentionImpl(**options)
     elif sink_heads != options["num_heads"]:
@@ -184,9 +194,9 @@ def test_npu_default_features_keep_existing_normalization(
     attention_config: SimpleNamespace,
     soft_cap: float | None,
 ) -> None:
-    execution = SimpleNamespace()
+    execution = SimpleNamespace(is_available=lambda: True)
     resolve = Mock(return_value=execution)
-    monkeypatch.setattr(beam_attn, "_get_platform_execution_module", resolve)
+    monkeypatch.setattr(ascend, "import_module", resolve)
 
     impl = AscendBeamAttentionImpl(**_options(logits_soft_cap=soft_cap))
 
@@ -195,7 +205,7 @@ def test_npu_default_features_keep_existing_normalization(
     assert impl.logits_soft_cap == 0.0
     assert not hasattr(impl, "prefill_flash_attn_version")
     assert not hasattr(impl, "vllm_flash_attn_version")
-    resolve.assert_called_once_with()
+    resolve.assert_called_once_with("vllm_gr.v1.attention.backends.beam_attn_npu")
 
 
 @pytest.mark.parametrize(
@@ -214,7 +224,9 @@ def test_cuda_features_are_not_rejected_by_npu_capability_guard(
 ) -> None:
     flash_version = Mock(return_value=2)
     execution = SimpleNamespace(get_flash_attn_version=flash_version)
-    monkeypatch.setattr(beam_attn, "_get_platform_execution_module", lambda: execution)
+    monkeypatch.setattr(beam_attn_gpu, "is_available", lambda: True)
+    for name, function in vars(execution).items():
+        monkeypatch.setattr(beam_attn_gpu, name, function)
 
     impl = CudaBeamAttentionImpl(**_options(**features))
 

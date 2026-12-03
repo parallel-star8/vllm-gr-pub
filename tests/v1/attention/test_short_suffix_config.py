@@ -256,7 +256,7 @@ def test_fusion_preserves_platform_auto_selection(
     from vllm.v1.attention.backends import fa_utils
 
     from vllm_gr.engine import arg_utils_gr
-    from vllm_gr.v1.attention.backends import beam_attn, beam_attn_gpu
+    from vllm_gr.v1.attention.backends import beam_attn_gpu
 
     config, args = _short_suffix_engine_config(
         tmp_path, monkeypatch, source, enabled=enabled, fa_version=fa_version
@@ -266,6 +266,7 @@ def test_fusion_preserves_platform_auto_selection(
         fa_utils,
         "current_platform",
         SimpleNamespace(
+            is_cuda=lambda: True,
             is_xpu=lambda: False,
             is_rocm=lambda: False,
             get_device_capability=lambda: DeviceCapability(capability, 0),
@@ -274,7 +275,7 @@ def test_fusion_preserves_platform_auto_selection(
     monkeypatch.setattr(
         flash_backend, "is_fa_version_supported", lambda version: version in (2, default_version)
     )
-    monkeypatch.setattr(beam_attn, "_get_platform_execution_module", lambda: beam_attn_gpu)
+    monkeypatch.setattr(beam_attn_gpu, "is_available", lambda: True)
     # Exercise the installed vLLM selector, including device fallbacks.
     if fa_version == 3 and capability == 8:
         pytest.skip("explicit FA3 is not supported on SM8x")
@@ -737,7 +738,8 @@ def test_layer_constructor_validates_before_execution(
 ) -> None:
     import vllm.config
 
-    from vllm_gr.v1.attention.backends import beam_attn
+    from vllm_gr.v1.attention.backends import beam_attn_gpu
+    from vllm_gr.v1.attention.backends.ascend import beam_attn as ascend
 
     config = SimpleNamespace(
         additional_config={},
@@ -749,10 +751,10 @@ def test_layer_constructor_validates_before_execution(
         **({"enable_short_suffix_attention": enabled} if enabled is not None else {}),
     ).write_to_vllm_config(config)
     monkeypatch.setattr(vllm.config, "get_current_vllm_config_or_none", lambda: config)
+    monkeypatch.setattr(beam_attn_gpu, "is_available", lambda: True)
+    monkeypatch.setattr(beam_attn_gpu, "get_flash_attn_version", lambda **kwargs: 2)
     monkeypatch.setattr(
-        beam_attn,
-        "_get_platform_execution_module",
-        lambda: SimpleNamespace(get_flash_attn_version=lambda **kwargs: 2),
+        ascend, "import_module", lambda path: SimpleNamespace(is_available=lambda: True)
     )
     kwargs: dict[str, Any] = {
         "num_heads": 16,

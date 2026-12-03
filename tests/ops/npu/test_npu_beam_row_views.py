@@ -539,7 +539,7 @@ def test_unsupported_shared_kv_keeps_original_gather_dispatch(
 
 
 def test_cuda_forward_keeps_original_kv_gather(monkeypatch: pytest.MonkeyPatch) -> None:
-    from vllm_gr.v1.attention.backends import beam_attn
+    from vllm_gr.v1.attention.backends import beam_attn_gpu
 
     calls: dict[str, torch.Tensor] = {}
 
@@ -554,7 +554,8 @@ def test_cuda_forward_keeps_original_kv_gather(monkeypatch: pytest.MonkeyPatch) 
         cascade_attention=lambda **_kwargs: None,
         select_beam_rows=forbid_select,
     )
-    monkeypatch.setattr(beam_attn, "_get_platform_execution_module", lambda: execution)
+    for name, function in vars(execution).items():
+        monkeypatch.setattr(beam_attn_gpu, name, function, raising=False)
     pool = SimpleNamespace(unshared_key=torch.empty(1), unshared_value=torch.empty(1))
     session = SimpleNamespace(
         is_active=True,
