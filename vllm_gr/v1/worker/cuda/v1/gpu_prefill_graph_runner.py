@@ -122,7 +122,7 @@ class GPUPrefillGraphRunner(BasePrefillGraphRunner):
         )
         from vllm.forward_context import set_forward_context
 
-        from vllm_gr.platforms import get_vendor_platform
+        from vllm_gr.v1.worker.platform import get_vendor_platform
 
         custom_total_buckets = self.gr_settings.prefill_token_buckets is not None
         max_context_len = get_max_context_len(runner)

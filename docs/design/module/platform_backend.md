@@ -55,6 +55,15 @@ the `platform` operator. Algorithm selection follows platform selection.
 
 ## Configuration and ownership
 
+| Responsibility | Owner |
+| --- | --- |
+| Probes, arbitration and process-local discovery cache | `platforms/__init__.py` |
+| Native Platform inheritance and GR extension points | `platforms/interface.py` and concrete platform classes |
+| Worker platform installation, vendor graph state and selector fences | `v1/worker/platform.py` |
+| Shared Beam admission and portable limit snapshot | `v1/beam/admission.py` |
+| Ascend-specific admission and runtime compatibility | `platforms/ascend/` |
+| Concrete attention algorithms, decode policy and context resources | `v1/attention/backends/cuda/` and `ascend/` |
+
 ```mermaid
 flowchart TD
     N[vLLM native current_platform] --> P[Installed probes and built-in probes]
@@ -150,6 +159,12 @@ answered with the Beam class. This relies on engines being constructed one at
 a time in a process, which is also what vLLM's global current configuration
 assumes.
 
+Worker installation lives in `vllm_gr.v1.worker.platform`, separate from
+platform discovery. It validates attention settings before replacing the
+native platform slot, recording vendor state, or fencing the selector cache.
+Rejected configurations leave those process resources unchanged and can be
+corrected and retried.
+
 The installed platform must extend the vendor platform of its process, and
 the installation records that vendor platform: state vLLM caches per platform
 class, such as the global graph pool, is read through the recorded vendor. A
@@ -188,7 +203,11 @@ def probe():
 
 The class extends `GRPlatform` and may also inherit its vendor's native
 `Platform`, as the built-ins do. Declare `native_platform_type` to validate
-compatibility. A vendor reusing CUDA can subclass `CudaGRPlatform` and override
+compatibility: both the selected GR class and the active native platform must
+belong to that family. Discovery rejects a declaration without matching
+inheritance before constructing or caching the GR instance. A Worker that
+installs the platform additionally requires it to extend the concrete native
+class active in that process. A vendor reusing CUDA can subclass `CudaGRPlatform` and override
 only the relevant methods. Plugins target a specific vllm-gr release;
 compatibility is enforced structurally at discovery (a `GRPlatform` subclass,
 a zero-argument probe, and the declared `native_platform_type`), not by a
@@ -220,11 +239,12 @@ owns Ascend configuration filtering and the EngineCore entry wrapper.
 only during native Ascend validation. It preserves the `VllmConfig` identity
 and restores the original `additional_config` mapping on success or failure.
 
-`apply_engine_core_config_sanitizer()` installs `_sanitize_engine_core_entry`
-on `EngineCoreProc.run_engine_core`. Ascend engine preparation and config
-finalization assert this wrapper after native plugin initialization. In the
-child process, it installs the config filter and initializes GR EngineCore
-patches before delegating to the native Ascend entrypoint.
+`install_ascend_engine_core_entry()` installs the top-level, spawn-picklable
+`_run_ascend_engine_core` on `EngineCoreProc.run_engine_core`. Ascend engine
+preparation and config finalization assert this wrapper after native plugin
+initialization. In the child process, it installs the config filter and
+initializes shared Beam patches before delegating to the native Ascend
+entrypoint.
 
 [platforms/ascend/spawn_patch.py](../../../vllm_gr/platforms/ascend/spawn_patch.py)
 extends vLLM's multiprocessing check to force `spawn` when the parent has

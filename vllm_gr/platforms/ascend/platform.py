@@ -47,9 +47,9 @@ class AscendGRPlatform(GRPlatform, NPUPlatform):
         spawn_count = int(apply_npu_spawn_patch())
         from vllm.v1.engine.core import EngineCoreProc
 
-        from .config_compat import apply_engine_core_config_sanitizer
+        from .config_compat import install_ascend_engine_core_entry
 
-        apply_engine_core_config_sanitizer(EngineCoreProc)
+        install_ascend_engine_core_entry(EngineCoreProc)
         return spawn_count
 
     def check_and_update_gr_config(self, config) -> None:
@@ -72,9 +72,9 @@ class AscendGRPlatform(GRPlatform, NPUPlatform):
         # Native plugin initialization can replace the process entrypoint again.
         from vllm.v1.engine.core import EngineCoreProc
 
-        from .config_compat import apply_engine_core_config_sanitizer
+        from .config_compat import install_ascend_engine_core_entry
 
-        apply_engine_core_config_sanitizer(EngineCoreProc)
+        install_ascend_engine_core_entry(EngineCoreProc)
 
     def get_beam_limits(self, config):
         from vllm_gr.config import GRConfig

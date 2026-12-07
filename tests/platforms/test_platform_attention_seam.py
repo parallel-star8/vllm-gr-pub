@@ -16,6 +16,7 @@ from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm_gr import platforms
 from vllm_gr.config import GRAttentionBackend, GRConfig
 from vllm_gr.platforms.interface import GRPlatform
+from vllm_gr.v1.worker import platform as worker_platform
 
 pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
 
@@ -92,7 +93,7 @@ def seam_host(monkeypatch: pytest.MonkeyPatch) -> Iterator[Any]:
     decides when a Worker installs it."""
     host = _SeamHostPlatform()
     monkeypatch.setattr(platforms, "get_current_gr_platform", lambda **kw: host)
-    monkeypatch.setattr(platforms, "_vendor_platform", None)
+    monkeypatch.setattr(worker_platform, "_vendor_platform", None)
     saved_platform = vllm.platforms.current_platform
     vllm.platforms.current_platform = _VendorStandIn()
     try:
@@ -113,13 +114,13 @@ def test_gr_attention_resolves_under_its_own_cache_key(seam_host: Any) -> None:
     plain, beam = _plain_config(), _beam_config()
     assert _resolve(plain) is dict  # plain engine first
 
-    assert platforms.install_gr_platform_on_worker(beam) is True  # GR Worker starts
+    assert worker_platform.install_gr_platform_on_worker(beam) is True  # GR Worker starts
     assert beam.attention_config.backend is AttentionBackendEnum.CUSTOM
     assert _resolve(beam) is AscendBeamAttentionBackend
     assert _resolve(plain) is dict  # plain engine after the GR engine
 
     # A GR engine that does not select Beam attention leaves the field alone.
-    assert platforms.install_gr_platform_on_worker(plain) is False
+    assert worker_platform.install_gr_platform_on_worker(plain) is False
     assert plain.attention_config.backend is None
     assert _resolve(plain) is dict
 
@@ -176,7 +177,7 @@ def test_native_custom_and_gr_custom_never_share_cached_selections(
     beam, native_custom = _beam_config(), _native_custom_config()
 
     def start_gr_engine() -> None:
-        platforms.install_gr_platform_on_worker(beam)  # GR Worker
+        worker_platform.install_gr_platform_on_worker(beam)  # GR Worker
         lifecycle.load_gr_model(_gr_model_load(beam))(SimpleNamespace(vllm_config=beam))
 
     def start_ordinary_custom_engine() -> None:
@@ -203,7 +204,7 @@ def test_failed_gr_model_load_still_fences_the_selector_cache(
         constructing(self)
         raise RuntimeError("weights could not be loaded")
 
-    platforms.install_gr_platform_on_worker(beam)  # GR Worker
+    worker_platform.install_gr_platform_on_worker(beam)  # GR Worker
     with pytest.raises(RuntimeError, match="weights could not be loaded"):
         lifecycle.load_gr_model(failing_load)(SimpleNamespace(vllm_config=beam))
 
@@ -214,22 +215,22 @@ def test_failed_gr_model_load_still_fences_the_selector_cache(
 def test_worker_install_selects_beam_attention_in_the_native_field(seam_host: Any) -> None:
     beam, plain = _beam_config(), _plain_config()
     assert plain.attention_config.backend is None
-    assert platforms.install_gr_platform_on_worker(plain) is True
+    assert worker_platform.install_gr_platform_on_worker(plain) is True
     assert plain.attention_config.backend is None
-    assert platforms.install_gr_platform_on_worker(beam) is False
+    assert worker_platform.install_gr_platform_on_worker(beam) is False
     assert beam.attention_config.backend is AttentionBackendEnum.CUSTOM
 
     conflicting = _beam_config()
     conflicting.attention_config.backend = AttentionBackendEnum.FLASH_ATTN
     with pytest.raises(RuntimeError, match="CUSTOM attention backend"):
-        platforms.install_gr_platform_on_worker(conflicting)
+        worker_platform.install_gr_platform_on_worker(conflicting)
 
     # The Worker re-checks per-kind overrides too: one kind on a native
     # backend would route part of the model away from Beam attention.
     per_kind = _beam_config()
     per_kind.attention_config.backend_per_kind = {"full_attention": AttentionBackendEnum.FLASH_ATTN}
     with pytest.raises(RuntimeError, match="CUSTOM attention backend.*full_attention=FLASH_ATTN"):
-        platforms.install_gr_platform_on_worker(per_kind)
+        worker_platform.install_gr_platform_on_worker(per_kind)
     assert per_kind.attention_config.backend is None
 
 
@@ -253,14 +254,14 @@ def test_attention_seam_signature_contract() -> None:
 def test_class_keyed_state_stays_with_the_vendor_platform(seam_host: Any) -> None:
     """vLLM caches the global graph pool per platform class. After the GR
     platform takes the slot, GR code must still reach the vendor's pool."""
-    vendor = platforms.get_vendor_platform()
+    vendor = worker_platform.get_vendor_platform()
     assert vendor is vllm.platforms.current_platform
     assert vendor is not seam_host
 
-    platforms.install_gr_platform_on_worker(_plain_config())
+    worker_platform.install_gr_platform_on_worker(_plain_config())
 
     assert vllm.platforms.current_platform is seam_host
-    assert platforms.get_vendor_platform() is vendor
+    assert worker_platform.get_vendor_platform() is vendor
 
 
 def test_worker_install_requires_the_vendor_platform(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -275,9 +276,9 @@ def test_worker_install_requires_the_vendor_platform(monkeypatch: pytest.MonkeyP
     saved_platform = vllm.platforms.current_platform
     try:
         with pytest.raises(RuntimeError, match="does not extend"):
-            platforms.install_gr_platform_on_worker(_plain_config())
+            worker_platform.install_gr_platform_on_worker(_plain_config())
         assert vllm.platforms.current_platform is saved_platform
-        assert platforms.get_vendor_platform() is saved_platform
+        assert worker_platform.get_vendor_platform() is saved_platform
     finally:
         vllm.platforms.current_platform = saved_platform
 
@@ -291,7 +292,7 @@ def test_worker_install_refuses_a_slot_taken_by_other_means(seam_host: Any) -> N
     assert vendor is not seam_host
     vllm.platforms.current_platform = seam_host
     with pytest.raises(RuntimeError, match="not installed"):
-        platforms.install_gr_platform_on_worker(_plain_config())
+        worker_platform.install_gr_platform_on_worker(_plain_config())
     assert vllm.platforms.current_platform is seam_host
 
 
@@ -305,13 +306,13 @@ def test_discovery_adopts_installed_platform_without_re_probing(
     monkeypatch.setattr(platforms, "_native_platform", None)
     probes = _CountingProbe(f"{__name__}._SeamHostPlatform")
     monkeypatch.setattr(platforms, "BUILTIN_PROBES", {"cuda": probes})
-    monkeypatch.setattr(platforms, "_vendor_platform", None)
+    monkeypatch.setattr(worker_platform, "_vendor_platform", None)
     saved_platform = vllm.platforms.current_platform
     try:
-        assert platforms.install_gr_platform_on_worker(_plain_config()) is True
+        assert worker_platform.install_gr_platform_on_worker(_plain_config()) is True
         assert probes.calls == 1
         assert platforms.get_current_gr_platform() is vllm.platforms.current_platform
-        assert platforms.install_gr_platform_on_worker(_plain_config()) is False
+        assert worker_platform.install_gr_platform_on_worker(_plain_config()) is False
         assert probes.calls == 1
     finally:
         vllm.platforms.current_platform = saved_platform
@@ -324,3 +325,48 @@ def test_platform_requires_an_explicit_beam_backend() -> None:
         pytest.raises(NotImplementedError, match="Beam attention backend"),
     ):
         GRPlatform.get_attn_backend_cls(AttentionBackendEnum.CUSTOM, object())
+
+
+@pytest.mark.parametrize("installed", [False, True])  # type: ignore[misc]
+@pytest.mark.parametrize("override", ["global", "per_kind"])  # type: ignore[misc]
+def test_rejected_worker_install_keeps_platform_and_selector_state(
+    seam_host: Any, installed: bool, override: str
+) -> None:
+    """Rejected startup must not change an existing engine's platform/cache."""
+    vendor = vllm.platforms.current_platform
+    if installed:
+        worker_platform.install_gr_platform_on_worker(_beam_config())
+    current = vllm.platforms.current_platform
+    recorded_vendor = worker_platform._vendor_platform
+    assert _resolve(_native_custom_config()) is dict
+    cached = selector._cached_get_attn_backend.cache_info()
+    config = _beam_config()
+    if override == "global":
+        config.attention_config.backend = AttentionBackendEnum.FLASH_ATTN
+    else:
+        config.attention_config.backend_per_kind = {
+            "full_attention": AttentionBackendEnum.FLASH_ATTN
+        }
+
+    with pytest.raises(RuntimeError, match="engine creation must reject"):
+        worker_platform.install_gr_platform_on_worker(config)
+
+    assert vllm.platforms.current_platform is current
+    assert worker_platform._vendor_platform is recorded_vendor
+    assert worker_platform.get_vendor_platform() is vendor
+    assert selector._cached_get_attn_backend.cache_info() == cached
+    if override == "global":
+        assert config.attention_config.backend is AttentionBackendEnum.FLASH_ATTN
+        config.attention_config.backend = None
+    else:
+        assert config.attention_config.backend is None
+        assert config.attention_config.backend_per_kind == {
+            "full_attention": AttentionBackendEnum.FLASH_ATTN
+        }
+        config.attention_config.backend_per_kind = {}
+
+    assert worker_platform.install_gr_platform_on_worker(config) is (not installed)
+    assert vllm.platforms.current_platform is seam_host
+    assert worker_platform.get_vendor_platform() is vendor
+    assert config.attention_config.backend is AttentionBackendEnum.CUSTOM
+    assert _resolve(config).__name__ == "AscendBeamAttentionBackend"

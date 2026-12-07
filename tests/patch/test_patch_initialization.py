@@ -100,7 +100,7 @@ def test_runtime_patch_order_preserves_ascend_initialization(
     )
     monkeypatch.setattr(
         config_compat,
-        "apply_engine_core_config_sanitizer",
+        "install_ascend_engine_core_entry",
         sanitize,
     )
     monkeypatch.setattr(

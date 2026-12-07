@@ -32,7 +32,7 @@ class CudaGRWorker(Worker):
     reload_trie = reload_trie
 
     def __init__(self, *args, **kwargs):
-        from vllm_gr.platforms import install_gr_platform_on_worker
+        from vllm_gr.v1.worker.platform import install_gr_platform_on_worker
 
         super().__init__(*args, **kwargs)
         # worker_cls proved this process runs a GR engine: take the platform

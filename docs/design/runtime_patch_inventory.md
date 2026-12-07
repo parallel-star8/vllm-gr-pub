@@ -55,9 +55,9 @@ verify native bindings so repeated initialization can reuse existing wrappers.
 
 Scope: `core`; backend ID: `null`
 
-Owner: `vllm_gr/plugin.py`
+Owner: `vllm_gr/plugin.py`, `vllm_gr/v1/worker/platform.py`
 
-Installer: `vllm_gr.platforms.install_gr_platform_on_worker` (attention seam)
+Installer: `vllm_gr.v1.worker.platform.install_gr_platform_on_worker` (attention seam)
 and `vllm_gr.plugin.register` (runtime patch plan)
 
 The plugin discovers an independent `current_gr_platform`. GR Worker
@@ -73,7 +73,9 @@ when the GR Worker installs the platform and again when the GR model load
 ends, whether or not the load succeeded. The installed platform must extend
 the process's vendor platform, which is recorded for state vLLM caches per
 platform class. Non-worker processes keep the vendor platform and the CUSTOM
-registry is never claimed.
+registry is never claimed. Worker installation validates attention settings
+before publishing the platform or clearing the cache; rejected configurations
+leave the existing platform and selector state intact.
 
 Risk: `high`; process roles: `main`, `engine_core`, `worker`
 
@@ -302,14 +304,18 @@ Scope: `backend`; backend ID: `ascend`
 
 Owner: `vllm_gr/platforms/ascend/config_compat.py`
 
-Installer: `vllm_gr.platforms.ascend.config_compat.apply_engine_core_config_sanitizer and install_ascend_config_filter`
+Installer: `vllm_gr.platforms.ascend.config_compat.install_ascend_engine_core_entry and install_ascend_config_filter`
 
 Risk: `high`; process roles: `main`, `engine_core`, `worker`
 
-The [Ascend configuration patch](../../vllm_gr/platforms/ascend/config_compat.py)
+The [Ascend configuration compatibility hook](../../vllm_gr/platforms/ascend/config_compat.py)
 retains GR settings while filtering keys passed to the native configuration
 reader. Fresh EngineCore processes install the common plan before native
-construction. Worker startup also refreshes the filter's native bindings.
+construction. The top-level child entry is reasserted after native plugin
+initialization and remains picklable for spawn. Worker startup also refreshes
+the filter's native bindings. Removing this entry requires both native handling
+of GR configuration keys and another child startup path that activates the
+required shared Beam patches before EngineCore construction.
 
 ### GR-PATCH-021 — Contiguous Beam Prefix KV
 

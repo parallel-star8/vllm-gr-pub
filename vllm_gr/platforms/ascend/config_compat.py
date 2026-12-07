@@ -70,13 +70,13 @@ def install_ascend_config_filter() -> None:
             setattr(mod, "init_ascend_config", sanitized)
 
 
-def _sanitize_engine_core_entry(
+def _run_ascend_engine_core(
     *args,
     dp_rank: int = 0,
     local_dp_rank: int = 0,
     **kwargs,
 ):
-    """Install the config filter before the child's first Ascend init call.
+    """Prepare the child's config and shared Beam patches before Ascend entry.
 
     Installed on ``EngineCoreProc.run_engine_core`` after vllm-ascend's own
     wrapper, so this function is what multiprocessing pickles as the child's
@@ -98,8 +98,8 @@ def _sanitize_engine_core_entry(
     return ascend_entry(*args, dp_rank=dp_rank, local_dp_rank=local_dp_rank, **kwargs)
 
 
-def apply_engine_core_config_sanitizer(engine_core_proc_cls: Any) -> int:
-    """Wrap the EngineCore entrypoint to strip GR keys before Ascend init.
+def install_ascend_engine_core_entry(engine_core_proc_cls: Any) -> int:
+    """Install the Ascend child entrypoint after native plugin initialization.
 
     Re-asserted on every create_engine_config: each EngineArgs round-trip
     re-runs load_general_plugins, which reinstalls vllm-gr's generic
@@ -109,7 +109,7 @@ def apply_engine_core_config_sanitizer(engine_core_proc_cls: Any) -> int:
     """
     if not is_npu_platform():
         return 0
-    if engine_core_proc_cls.run_engine_core is _sanitize_engine_core_entry:
+    if engine_core_proc_cls.run_engine_core is _run_ascend_engine_core:
         return 0
-    engine_core_proc_cls.run_engine_core = staticmethod(_sanitize_engine_core_entry)
+    engine_core_proc_cls.run_engine_core = staticmethod(_run_ascend_engine_core)
     return 1

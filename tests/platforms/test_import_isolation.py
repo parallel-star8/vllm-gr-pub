@@ -70,6 +70,9 @@ import sys
 
 import vllm_gr.platforms
 
+assert "torch" not in sys.modules
+assert "vllm" not in sys.modules
+assert "vllm_gr.v1.worker.platform" not in sys.modules
 assert "vllm_gr.config.parser" not in sys.modules
 assert "vllm_gr.config.models" not in sys.modules
 
@@ -98,6 +101,7 @@ vllm.platforms.current_platform = native_platform("CUDA", "cuda")
 from vllm_gr.platforms import get_current_gr_platform
 assert get_current_gr_platform().backend_id == "cuda"
 assert "vllm_gr.platforms.ascend.platform" not in sys.modules
+assert "vllm_gr.v1.worker.platform" not in sys.modules
 assert "vllm_musa" not in sys.modules
 assert "vllm_gr.platforms.musa.platform" not in sys.modules
 
@@ -133,6 +137,7 @@ assert platform.backend_id == "musa"
 assert isinstance(platform, native_module.MUSAPlatform)
 assert platform.get_gr_worker_cls() == "vllm_gr.v1.worker.musa.worker.MUSAGRWorker"
 assert "vllm_gr.v1.worker.musa" not in sys.modules
+assert "vllm_gr.v1.worker.platform" not in sys.modules
 
 from vllm_gr.v1.worker.prefill_graph_runner import get_active_v1_prefill_graph_runner_cls
 from vllm_gr.v1.worker.cuda.v1.gpu_prefill_graph_runner import GPUPrefillGraphRunner

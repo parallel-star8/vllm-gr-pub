@@ -260,7 +260,7 @@ def test_engine_config_preserves_supported_and_existing_paths(
     args = engine_args_from_file(tmp_path, gr_config_to_mapping(gr_config))
     monkeypatch.setattr(arg_utils_gr, "origin_create_engine_config", lambda *a: config)
     monkeypatch.setattr(arg_utils_gr, "get_current_gr_platform", lambda: test_platform(device))
-    monkeypatch.setattr(config_compat, "apply_engine_core_config_sanitizer", Mock())
+    monkeypatch.setattr(config_compat, "install_ascend_engine_core_entry", Mock())
 
     assert arg_utils_gr.create_engine_config(args) is config
     effective = GRConfig.from_vllm_config(config)

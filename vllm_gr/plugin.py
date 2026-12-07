@@ -11,7 +11,7 @@ This module is the formal runtime initialization boundary for vllm-gr.
 It checks runtime compatibility and installs the Beam frontend patch plan.
 Beam attention routing itself lives on the native platform seam
 (:meth:`GRPlatform.get_attn_backend_cls`), which the GR Worker installs for
-its process via :func:`vllm_gr.platforms.install_gr_platform_on_worker`.
+its process via :func:`vllm_gr.v1.worker.platform.install_gr_platform_on_worker`.
 """
 
 import logging

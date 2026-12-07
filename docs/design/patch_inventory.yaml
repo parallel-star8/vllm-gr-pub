@@ -15,8 +15,8 @@ patches:
 - id: GR-PATCH-000
   scope: core
   backend_id: null
-  owner: vllm_gr/plugin.py
-  installer: vllm_gr.platforms.install_gr_platform_on_worker (attention seam in GR Worker processes)
+  owner: vllm_gr/plugin.py, vllm_gr/v1/worker/platform.py
+  installer: vllm_gr.v1.worker.platform.install_gr_platform_on_worker (attention seam in GR Worker processes)
     and vllm_gr.plugin.register (runtime patch plan in every process)
   activation: GR Worker construction installs the discovered platform as that worker process's current_platform,
     so vLLM's native selector consults GRPlatform.get_attn_backend_cls, and writes the engine's Beam intent
@@ -27,10 +27,12 @@ patches:
     engine, so it is cleared when the GR Worker installs the platform and again when the GR model load
     ends, whether or not the load succeeded. The installed platform must extend the process's vendor
     platform, which is recorded for state vLLM caches per platform class. Non-worker processes keep the
-    vendor platform and the CUSTOM registry is never claimed
+    vendor platform and the CUSTOM registry is never claimed. Attention settings are validated before
+    publishing the platform or clearing the cache, so rejected configurations preserve existing state
   validator_or_test:
   - tests/patch/test_patch_initialization.py::test_plugin_exposes_simple_per_patch_status
   - tests/platforms/test_platform_attention_seam.py
+  - tests/platforms/test_platform_attention_seam.py::test_rejected_worker_install_keeps_platform_and_selector_state
   - tests/integration/test_ascend_attention_backend.py
   - tests/v1/attention/test_attention_backend_custom.py
   - tests/platforms/test_runtime_wiring.py
@@ -298,7 +300,7 @@ patches:
   scope: backend
   backend_id: ascend
   owner: vllm_gr/platforms/ascend/config_compat.py
-  installer: vllm_gr.platforms.ascend.config_compat.apply_engine_core_config_sanitizer and install_ascend_config_filter
+  installer: vllm_gr.platforms.ascend.config_compat.install_ascend_engine_core_entry and install_ascend_config_filter
   activation: NPU engine configuration and AscendGRWorker construction;
     repair native config caller bindings even when the sanitizer is installed; entrypoint re-asserted on every create_engine_config
     call and initializes the shared EngineCore plan before native construction
@@ -315,8 +317,8 @@ patches:
   target: vllm.v1.engine.core.EngineCoreProc.run_engine_core and vllm_ascend.ascend_config.init_ascend_config
   risk: high
   contract: ascend-config-additional-config-keys
-  removal_condition: vllm-ascend's AscendConfig accepts unknown additional_config keys, or vllm-gr stops carrying
-    its configuration in additional_config
+  removal_condition: native validation no longer needs GR-key filtering and native child startup already
+    activates the required shared EngineCore patches before construction
 - id: GR-PATCH-021
   scope: backend
   backend_id: ascend

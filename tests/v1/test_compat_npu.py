@@ -187,16 +187,16 @@ def test_ascend_entry_installs_filter_before_delegating(
         run_engine_core = staticmethod(native_entry)
 
     monkeypatch.setattr(config_compat, "is_npu_platform", lambda: False)
-    assert config_compat.apply_engine_core_config_sanitizer(EngineCoreProc) == 0
+    assert config_compat.install_ascend_engine_core_entry(EngineCoreProc) == 0
     assert EngineCoreProc.run_engine_core is native_entry
 
     monkeypatch.setattr(config_compat, "is_npu_platform", lambda: True)
-    assert config_compat.apply_engine_core_config_sanitizer(EngineCoreProc) == 1
-    assert EngineCoreProc.run_engine_core is config_compat._sanitize_engine_core_entry
-    assert config_compat.apply_engine_core_config_sanitizer(EngineCoreProc) == 0
+    assert config_compat.install_ascend_engine_core_entry(EngineCoreProc) == 1
+    assert EngineCoreProc.run_engine_core is config_compat._run_ascend_engine_core
+    assert config_compat.install_ascend_engine_core_entry(EngineCoreProc) == 0
 
     monkeypatch.setattr(EngineCoreProc, "run_engine_core", staticmethod(native_entry))
-    assert config_compat.apply_engine_core_config_sanitizer(EngineCoreProc) == 1
+    assert config_compat.install_ascend_engine_core_entry(EngineCoreProc) == 1
     assert (
         EngineCoreProc.run_engine_core(
             "socket-address", vllm_config=config, dp_rank=2, local_dp_rank=1
@@ -296,7 +296,7 @@ def test_ascend_child_activates_live_trie_capacity_before_first_core_initializat
     entry._run_engine_core_patch_func = native_entry
     initialize = None
     for _ in range(2):
-        core = config_compat._sanitize_engine_core_entry(vllm_config=config)
+        core = config_compat._run_ascend_engine_core(vllm_config=config)
         if initialize is None:
             initialize = Core.__init__
         assert Core.__init__ is initialize, "Repeated child activation stacked init wrappers"
@@ -340,7 +340,7 @@ def test_ascend_child_does_not_start_native_core_when_required_patching_fails(
         mock.Mock(side_effect=RuntimeError("required child patch failed")),
     )
     with pytest.raises(RuntimeError, match="required child patch failed"):
-        config_compat._sanitize_engine_core_entry(vllm_config=SimpleNamespace(additional_config={}))
+        config_compat._run_ascend_engine_core(vllm_config=SimpleNamespace(additional_config={}))
     native_entry.assert_not_called()
 
 

@@ -120,7 +120,7 @@ def test_worker_attention_selection_propagates_config_validation_errors() -> Non
     """The Worker reads the engine's GR settings when it writes the native
     backend field; an invalid attention backend must surface there too, and
     leave the field untouched."""
-    from vllm_gr.platforms import select_gr_attention_backend
+    from vllm_gr.v1.worker.platform import select_gr_attention_backend
 
     host = config_host({"vllm_gr": {"attention-config": {"backend": "INVALID"}, "gr": {}}})
     host.attention_config = SimpleNamespace(backend=None)

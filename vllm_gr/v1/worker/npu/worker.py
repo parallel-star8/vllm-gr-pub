@@ -17,8 +17,8 @@ class AscendGRWorker(NPUWorker):
     reload_trie = reload_trie
 
     def __init__(self, *args, **kwargs):
-        from vllm_gr.platforms import install_gr_platform_on_worker
         from vllm_gr.platforms.ascend.config_compat import install_ascend_config_filter
+        from vllm_gr.v1.worker.platform import install_gr_platform_on_worker
 
         install_ascend_config_filter()
         super().__init__(*args, **kwargs)

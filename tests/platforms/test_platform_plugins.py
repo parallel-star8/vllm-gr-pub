@@ -266,6 +266,16 @@ def test_incompatible_or_broken_winner_never_falls_back(platform_wheel: Path) ->
         else:
             raise AssertionError("incompatible native worker family was accepted")
         vendor.VendorPlatform.native_platform_type = type(vllm.platforms.current_platform)
+        try:
+            table.get_current_gr_platform()
+        except TypeError as exc:
+            assert "does not extend its declared native platform" in str(exc)
+        else:
+            raise AssertionError("a native family declaration without inheritance was accepted")
+        assert not vendor.instances
+        assert table._current_gr_platform is None
+        from vllm.platforms.interface import Platform
+        vendor.VendorPlatform.native_platform_type = Platform
         def broken(self):
             raise ValueError("driver unavailable")
         vendor.VendorPlatform.__init__ = broken

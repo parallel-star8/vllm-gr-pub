@@ -104,7 +104,7 @@ def load_gr_model(original, *, close_runtime=None):
             # shared with native custom backends, so a later engine in this
             # process must not be answered from these entries. This runs for
             # a failed load too, which may have constructed some layers.
-            from vllm_gr.platforms import fence_attention_selection_cache
+            from vllm_gr.v1.worker.platform import fence_attention_selection_cache
 
             fence_attention_selection_cache()
 
