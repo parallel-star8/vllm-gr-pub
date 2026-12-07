@@ -15,7 +15,7 @@ from ..compat import (
 
 
 def check_ascend_environment(*, require_npu_platform: bool = False) -> dict[str, str]:
-    """Validate the complete Ascend runtime used by vllm-gr.
+    """Check pinned package versions and the active Triton-Ascend backend.
 
     Checking the ``triton-ascend`` distribution alone is insufficient because
     the standard Triton wheel installs the same top-level ``triton`` package

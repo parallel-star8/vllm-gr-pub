@@ -43,7 +43,7 @@ def make_runner(config, device):
 fake_runner.AscendGRModelRunner = make_runner
 sys.modules[fake_runner.__name__] = fake_runner
 worker_module = importlib.import_module("vllm_gr.v1.worker.npu.worker")
-with patch("vllm_gr.platforms.ascend.config_patch.install_ascend_config_filter",
+with patch("vllm_gr.platforms.ascend.config_compat.install_ascend_config_filter",
            side_effect=lambda: events.append("filter")), \
      patch("vllm_gr.v1.worker.npu.kv_layout_patch.apply_npu_contiguous_kv_cache_patch",
            side_effect=lambda: events.append("kv_layout")), \

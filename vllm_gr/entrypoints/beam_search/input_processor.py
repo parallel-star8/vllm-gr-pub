@@ -26,12 +26,12 @@ from vllm_gr.entrypoints.beam_search.protocol import (
 from vllm_gr.entrypoints.beam_search.request_params import (
     apply_beam_request_defaults,
 )
-from vllm_gr.platforms.admission import beam_limits
-from vllm_gr.platforms.beam_requests import (
+from vllm_gr.user_kv import USER_KV_EXTRA_ARG, UserKVRef
+from vllm_gr.v1.beam.admission import (
+    beam_limits,
     validate_dynamic_width_support,
     validate_frontend_constraint_mode,
 )
-from vllm_gr.user_kv import USER_KV_EXTRA_ARG, UserKVRef
 from vllm_gr.v1.beam.batch_contracts import (
     BEAM_BATCH_PROTOCOL_VERSION,
     DEFAULT_CONSTRAINT_RESOURCE_ID,

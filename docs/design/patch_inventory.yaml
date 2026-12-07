@@ -297,8 +297,8 @@ patches:
 - id: GR-PATCH-019
   scope: backend
   backend_id: ascend
-  owner: vllm_gr/platforms/ascend/config_patch.py
-  installer: vllm_gr.platforms.ascend.config_patch.apply_engine_core_config_sanitizer and install_ascend_config_filter
+  owner: vllm_gr/platforms/ascend/config_compat.py
+  installer: vllm_gr.platforms.ascend.config_compat.apply_engine_core_config_sanitizer and install_ascend_config_filter
   activation: NPU engine configuration and AscendGRWorker construction;
     repair native config caller bindings even when the sanitizer is installed; entrypoint re-asserted on every create_engine_config
     call and initializes the shared EngineCore plan before native construction

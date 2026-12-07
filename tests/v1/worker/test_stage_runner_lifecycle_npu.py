@@ -624,7 +624,7 @@ def test_npu_eager_context_is_not_replaced_while_sessions_are_active() -> None:
         return _context(max_batch)
 
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr("vllm_gr.platforms.ascend.decode.create_beam_context", create)
+        patch.setattr("vllm_gr.v1.attention.backends.ascend.context.create_beam_context", create)
         patch.setattr(_gr_context, "_get_gr_config", lambda worker: object())
         stage = _primed_stage(worker, batch_size=1)
 

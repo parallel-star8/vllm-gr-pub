@@ -89,7 +89,7 @@ def test_cuda_runtime_patch_is_noop() -> None:
 
 
 def test_npu_runtime_patches_preserve_order_and_sum_counts(monkeypatch: pytest.MonkeyPatch) -> None:
-    from vllm_gr.platforms.ascend import config_patch, spawn_patch
+    from vllm_gr.platforms.ascend import config_compat, spawn_patch
 
     events = []
 
@@ -99,7 +99,7 @@ def test_npu_runtime_patches_preserve_order_and_sum_counts(monkeypatch: pytest.M
 
     monkeypatch.setattr(spawn_patch, "apply_npu_spawn_patch", spawn)
     monkeypatch.setattr(
-        config_patch, "apply_engine_core_config_sanitizer", lambda cls: events.append("sanitize")
+        config_compat, "apply_engine_core_config_sanitizer", lambda cls: events.append("sanitize")
     )
     assert npu.prepare_gr_engine() == 1
     assert events == ["spawn", "sanitize"]

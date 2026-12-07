@@ -21,7 +21,7 @@ from vllm_gr.config.models import (
     configured_constraint_mode,
     deployment_for,
 )
-from vllm_gr.platforms.ascend.decode import create_beam_context
+from vllm_gr.v1.attention.backends.ascend.context import create_beam_context
 from vllm_gr.v1.beam.dispatch import GR_STAGE_OUTPUT_ATTR, GRStageKind, GRStageMetadata
 from vllm_gr.v1.worker.gr_context import (
     _beam_full_graph_ready,
@@ -268,7 +268,7 @@ def make_patched_sample_tokens_npu(_orig_sample_tokens):
 def _npu_xllm_decode_mode_active(runner: Any) -> bool:
     """The fused xllm path reads dynamic decode steps during graph replay."""
     try:
-        from vllm_gr.platforms.ascend.decode import engine_mode
+        from vllm_gr.v1.attention.backends.ascend.decode import engine_mode
 
         return engine_mode(runner.vllm_config) == "xllm"
     except Exception:

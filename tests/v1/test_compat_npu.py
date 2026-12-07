@@ -12,14 +12,14 @@ from unittest import mock
 import pytest
 
 from tests.helpers.paths import REPO_ROOT
-from vllm_gr.platforms.ascend import config_patch
+from vllm_gr.platforms.ascend import config_compat
 
 
 def test_import_does_not_load_npu_worker() -> None:
     project_root = REPO_ROOT
     code = """
 import sys
-import vllm_gr.platforms.ascend.config_patch
+import vllm_gr.platforms.ascend.config_compat
 import vllm_gr.v1.worker.npu.startup_patch
 
 for module_name in ("torch_npu", "vllm_ascend", "vllm_ascend.worker.worker"):
@@ -53,10 +53,10 @@ def _install_fake_ascend_config(
     monkeypatch.setitem(sys.modules, worker.__name__, worker)
     if not install:
         return initialize, entry
-    config_patch.install_ascend_config_filter()
+    config_compat.install_ascend_config_filter()
     assert entry.init_ascend_config is config_module.init_ascend_config
     assert worker.init_ascend_config is config_module.init_ascend_config
-    config_patch.install_ascend_config_filter()
+    config_compat.install_ascend_config_filter()
     assert entry.init_ascend_config is config_module.init_ascend_config
     return config_module.init_ascend_config, entry
 
@@ -72,7 +72,7 @@ def test_config_binding_recheck_preserves_unrelated_overrides(
     override = mock.Mock()
     monkeypatch.setattr(overridden_module, "init_ascend_config", override)
 
-    config_patch.install_ascend_config_filter()
+    config_compat.install_ascend_config_filter()
 
     assert overridden_module.init_ascend_config is override
     assert sys.modules["vllm_ascend.ascend_config"].init_ascend_config is sanitizer
@@ -186,17 +186,17 @@ def test_ascend_entry_installs_filter_before_delegating(
     class EngineCoreProc:
         run_engine_core = staticmethod(native_entry)
 
-    monkeypatch.setattr(config_patch, "is_npu_platform", lambda: False)
-    assert config_patch.apply_engine_core_config_sanitizer(EngineCoreProc) == 0
+    monkeypatch.setattr(config_compat, "is_npu_platform", lambda: False)
+    assert config_compat.apply_engine_core_config_sanitizer(EngineCoreProc) == 0
     assert EngineCoreProc.run_engine_core is native_entry
 
-    monkeypatch.setattr(config_patch, "is_npu_platform", lambda: True)
-    assert config_patch.apply_engine_core_config_sanitizer(EngineCoreProc) == 1
-    assert EngineCoreProc.run_engine_core is config_patch._sanitize_engine_core_entry
-    assert config_patch.apply_engine_core_config_sanitizer(EngineCoreProc) == 0
+    monkeypatch.setattr(config_compat, "is_npu_platform", lambda: True)
+    assert config_compat.apply_engine_core_config_sanitizer(EngineCoreProc) == 1
+    assert EngineCoreProc.run_engine_core is config_compat._sanitize_engine_core_entry
+    assert config_compat.apply_engine_core_config_sanitizer(EngineCoreProc) == 0
 
     monkeypatch.setattr(EngineCoreProc, "run_engine_core", staticmethod(native_entry))
-    assert config_patch.apply_engine_core_config_sanitizer(EngineCoreProc) == 1
+    assert config_compat.apply_engine_core_config_sanitizer(EngineCoreProc) == 1
     assert (
         EngineCoreProc.run_engine_core(
             "socket-address", vllm_config=config, dp_rank=2, local_dp_rank=1
@@ -296,7 +296,7 @@ def test_ascend_child_activates_live_trie_capacity_before_first_core_initializat
     entry._run_engine_core_patch_func = native_entry
     initialize = None
     for _ in range(2):
-        core = config_patch._sanitize_engine_core_entry(vllm_config=config)
+        core = config_compat._sanitize_engine_core_entry(vllm_config=config)
         if initialize is None:
             initialize = Core.__init__
         assert Core.__init__ is initialize, "Repeated child activation stacked init wrappers"
@@ -340,7 +340,7 @@ def test_ascend_child_does_not_start_native_core_when_required_patching_fails(
         mock.Mock(side_effect=RuntimeError("required child patch failed")),
     )
     with pytest.raises(RuntimeError, match="required child patch failed"):
-        config_patch._sanitize_engine_core_entry(vllm_config=SimpleNamespace(additional_config={}))
+        config_compat._sanitize_engine_core_entry(vllm_config=SimpleNamespace(additional_config={}))
     native_entry.assert_not_called()
 
 

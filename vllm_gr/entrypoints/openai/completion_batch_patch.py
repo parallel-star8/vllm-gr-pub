@@ -33,7 +33,7 @@ from vllm.renderers.inputs.preprocess import prompt_to_seq
 
 from vllm_gr.config import GRConfig
 from vllm_gr.logger import init_logger
-from vllm_gr.platforms.beam_requests import decode_batch_capacity
+from vllm_gr.v1.beam.admission import decode_batch_capacity
 from vllm_gr.v1.beam.batch_contracts import SUPPORTED_BEAM_BATCH_SIZES
 
 if TYPE_CHECKING:

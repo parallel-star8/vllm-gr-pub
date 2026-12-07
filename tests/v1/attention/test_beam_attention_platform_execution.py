@@ -101,8 +101,8 @@ def test_npu_dispatch_selects_execution_mode_module(
 ) -> None:
     import vllm.config
 
-    from vllm_gr.platforms.ascend import decode
     from vllm_gr.v1.attention.backends.ascend import beam_attn as ascend
+    from vllm_gr.v1.attention.backends.ascend import decode
 
     config = SimpleNamespace(additional_config={"vllm_gr": {"gr": {"npu_decode_execution": mode}}})
     monkeypatch.setattr(vllm.config, "get_current_vllm_config_or_none", lambda: config)
@@ -124,7 +124,7 @@ def test_npu_dispatch_selects_execution_mode_module(
 
 def test_ascend_decode_choices_are_engine_local(monkeypatch: pytest.MonkeyPatch) -> None:
     from vllm_gr.ops.npu import beam_ops
-    from vllm_gr.platforms.ascend.decode import engine_mode
+    from vllm_gr.v1.attention.backends.ascend.decode import engine_mode
 
     auto = SimpleNamespace(additional_config={})
     explicit = SimpleNamespace(
@@ -459,8 +459,8 @@ def test_ascend_impl_keeps_engine_mode_after_another_engine_initializes(
     import vllm.config
 
     from vllm_gr.ops.npu import beam_ops
-    from vllm_gr.platforms.ascend.decode import engine_mode
     from vllm_gr.v1.attention.backends.ascend import beam_attn as ascend
+    from vllm_gr.v1.attention.backends.ascend.decode import engine_mode
 
     auto = SimpleNamespace(additional_config={})
     cascade = SimpleNamespace(

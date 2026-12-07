@@ -12,7 +12,7 @@ from vllm_gr.config.models import (
     CONSTRAINT_TABLE_MAX_DECODE_STEPS,
     runtime_constraint_table,
 )
-from vllm_gr.platforms.beam_requests import (
+from vllm_gr.v1.beam.admission import (
     validate_decode_token_budget,
     validate_gr_device_config,
 )

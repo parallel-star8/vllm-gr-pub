@@ -300,13 +300,13 @@ The inventory lists no behavioural test for this guard.
 
 Scope: `backend`; backend ID: `ascend`
 
-Owner: `vllm_gr/platforms/ascend/config_patch.py`
+Owner: `vllm_gr/platforms/ascend/config_compat.py`
 
-Installer: `vllm_gr.platforms.ascend.config_patch.apply_engine_core_config_sanitizer and install_ascend_config_filter`
+Installer: `vllm_gr.platforms.ascend.config_compat.apply_engine_core_config_sanitizer and install_ascend_config_filter`
 
 Risk: `high`; process roles: `main`, `engine_core`, `worker`
 
-The [Ascend configuration patch](../../vllm_gr/platforms/ascend/config_patch.py)
+The [Ascend configuration patch](../../vllm_gr/platforms/ascend/config_compat.py)
 retains GR settings while filtering keys passed to the native configuration
 reader. Fresh EngineCore processes install the common plan before native
 construction. Worker startup also refreshes the filter's native bindings.

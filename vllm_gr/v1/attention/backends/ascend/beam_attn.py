@@ -46,7 +46,7 @@ class AscendBeamAttentionImpl(BeamAttentionImpl):
             raise ValueError("beam.prefill_flash_attn_version is CUDA-only")
         from vllm.config import get_current_vllm_config_or_none
 
-        from vllm_gr.platforms.ascend.decode import engine_mode
+        from vllm_gr.v1.attention.backends.ascend.decode import engine_mode
 
         self.decode_mode = engine_mode(get_current_vllm_config_or_none())
         module = "vllm_gr.v1.attention.backends.beam_attn_npu"

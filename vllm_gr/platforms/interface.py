@@ -12,7 +12,7 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.v1.executor.abstract import Executor
 
-    from vllm_gr.platforms.admission import BeamLimits
+    from vllm_gr.v1.beam.admission import BeamLimits
     from vllm_gr.v1.beam.batch_contracts import BeamBatchRequest
     from vllm_gr.v1.core.user_kv_cache import UserKVGraphPolicy
 
@@ -65,12 +65,12 @@ class GRPlatform(Platform):
         """Validate platform-specific settings after native configuration."""
 
     def get_beam_limits(self, config: VllmConfig) -> BeamLimits:
-        from .admission import BeamLimits
-        from .identity import qualified_class_name
+        from vllm_gr.v1.beam.admission import BeamLimits
 
+        cls = type(self)
         return BeamLimits(
             device_type=self.device_type,
-            platform_class=qualified_class_name(type(self)),
+            platform_class=f"{cls.__module__}.{cls.__qualname__}",
             max_decode_rows=None,
             retain_candidate_widths=False,
             constraint_backend=self.canonical_constraint_backend,
@@ -121,7 +121,8 @@ class GRPlatform(Platform):
         """Build a worker-owned canonical constraint operator from a validated table."""
         raise NotImplementedError(f"{self.backend_id} has no canonical constraint backend")
 
-    def get_prefill_graph_runner_class(self) -> type:
+    def get_v1_prefill_graph_runner_cls(self) -> type:
+        """Return the V1 Prefill runner; V2 uses its native graph integration."""
         raise NotImplementedError(f"{self.backend_id} has no GR prefill graph runner")
 
     def validate_user_kv_startup(self, config: VllmConfig) -> None:

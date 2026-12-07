@@ -141,7 +141,7 @@ def _eligible_beam_layer(layer: Any, vllm_config: Any, spec: Any) -> bool:
 
     # Resolve only after NPU CUSTOM Beam has been selected. Importing this
     # module or checking ordinary/CUDA configs never imports Beam's backends.
-    from vllm_gr.platforms.ascend.decode import engine_mode
+    from vllm_gr.v1.attention.backends.ascend.decode import engine_mode
 
     beam = import_module("vllm_gr.v1.attention.backends.ascend.beam_attn")
     if engine_mode(vllm_config) != "xllm" or not _plain_beam_impl(layer, beam):

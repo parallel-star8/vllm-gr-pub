@@ -11,7 +11,6 @@ from vllm_gr.config import GRAttentionBackend, GRConfig
 from vllm_gr.config.models import runtime_constraint_table
 from vllm_gr.config.parser import gr_config_to_mapping
 from vllm_gr.constraints.versioned_table import current_backend
-from vllm_gr.platforms.identity import qualified_class_name
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +45,18 @@ def _runtime_versions() -> dict[str, str | None]:
     return {name: installed_version(name) for name in sorted(distributions)}
 
 
+def _checked_backend_name(value: object) -> str:
+    if (
+        not isinstance(value, tuple)
+        or len(value) != 2
+        or any(not isinstance(part, str) or not part for part in value)
+    ):
+        raise RuntimeError(
+            "Beam attention full_cls_name() must return a tuple of two non-empty strings"
+        )
+    return ".".join(value)
+
+
 def _checked_decode_mode(value: object) -> str | None:
     if value is not None and not isinstance(value, str):
         raise RuntimeError("Beam attention decode_mode must be a string or None")
@@ -72,20 +83,22 @@ def worker_backend_readiness(worker: Any) -> dict[str, Any]:
     attention = sorted(
         {
             (
-                qualified_class_name(layer.attn_backend),
-                qualified_class_name(type(layer.impl)),
+                _checked_backend_name(layer.attn_backend.full_cls_name()),
+                f"{type(layer.impl).__module__}.{type(layer.impl).__qualname__}",
                 _checked_decode_mode(getattr(layer.impl, "decode_mode", None)),
             )
             for layer in getattr(runner, "_gr_attention_layers", ())
         },
         key=lambda item: (item[0], item[1], item[2] is not None, item[2] or ""),
     )
+    platform_cls = type(current_gr_platform)
+    runner_cls = type(runner)
     return {
         "ready": True,
-        "platform": qualified_class_name(type(current_gr_platform)),
-        "runner": qualified_class_name(type(runner)),
+        "platform": f"{platform_cls.__module__}.{platform_cls.__qualname__}",
+        "runner": f"{runner_cls.__module__}.{runner_cls.__qualname__}",
         "versions": _runtime_versions(),
-        "worker_classes": [qualified_class_name(cls) for cls in type(worker).__mro__],
+        "worker_classes": [f"{cls.__module__}.{cls.__qualname__}" for cls in type(worker).__mro__],
         "gr_config": gr_config_to_mapping(GRConfig.from_vllm_config(config)),
         "max_model_len": config.model_config.max_model_len,
         "constraint_digest": getattr(metadata, "artifact_digest", None),
@@ -107,14 +120,16 @@ def validate_worker_readiness(config: Any, reports: Any, *, expected_workers: in
     expected_config = gr_config_to_mapping(gr)
     table = runtime_constraint_table(gr)
     expected_versions = _runtime_versions()
+    platform_cls = type(current_gr_platform)
+    expected_platform = f"{platform_cls.__module__}.{platform_cls.__qualname__}"
     expected_worker = config.parallel_config.worker_cls
     if isinstance(expected_worker, type):
-        expected_worker = qualified_class_name(expected_worker)
+        expected_worker = f"{expected_worker.__module__}.{expected_worker.__qualname__}"
     first = None
     for index, report in enumerate(reports):
         if not isinstance(report, dict) or report.get("ready") is not True:
             raise RuntimeError(f"GR worker {index} is not ready: {report}")
-        if report.get("platform") != qualified_class_name(type(current_gr_platform)):
+        if report.get("platform") != expected_platform:
             raise RuntimeError(f"GR worker {index} selected a different platform")
         if report.get("versions") != expected_versions:
             raise RuntimeError(f"GR worker {index} has different runtime or plugin versions")
@@ -209,7 +224,7 @@ def verify_engine_backend_readiness(engine: Any) -> None:
         else:
             reports = engine.model_executor.collective_rpc(worker_backend_readiness)
         validate_worker_readiness(config, reports, expected_workers=expected)
-        from vllm_gr.platforms.beam_requests import engine_request_validator
+        from vllm_gr.v1.beam.admission import engine_request_validator
 
         engine._gr_validate_platform_request = engine_request_validator(config)
     except BaseException:

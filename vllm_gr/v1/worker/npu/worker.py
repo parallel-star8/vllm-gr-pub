@@ -18,7 +18,7 @@ class AscendGRWorker(NPUWorker):
 
     def __init__(self, *args, **kwargs):
         from vllm_gr.platforms import install_gr_platform_on_worker
-        from vllm_gr.platforms.ascend.config_patch import install_ascend_config_filter
+        from vllm_gr.platforms.ascend.config_compat import install_ascend_config_filter
 
         install_ascend_config_filter()
         super().__init__(*args, **kwargs)

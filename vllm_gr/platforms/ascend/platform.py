@@ -47,7 +47,7 @@ class AscendGRPlatform(GRPlatform, NPUPlatform):
         spawn_count = int(apply_npu_spawn_patch())
         from vllm.v1.engine.core import EngineCoreProc
 
-        from .config_patch import apply_engine_core_config_sanitizer
+        from .config_compat import apply_engine_core_config_sanitizer
 
         apply_engine_core_config_sanitizer(EngineCoreProc)
         return spawn_count
@@ -72,14 +72,14 @@ class AscendGRPlatform(GRPlatform, NPUPlatform):
         # Native plugin initialization can replace the process entrypoint again.
         from vllm.v1.engine.core import EngineCoreProc
 
-        from .config_patch import apply_engine_core_config_sanitizer
+        from .config_compat import apply_engine_core_config_sanitizer
 
         apply_engine_core_config_sanitizer(EngineCoreProc)
 
     def get_beam_limits(self, config):
         from vllm_gr.config import GRConfig
 
-        from ..admission import local_kv_geometry
+        from .admission import local_kv_geometry
 
         heads, size = None, None
         if GRConfig.from_vllm_config(config).beam_max_decode_steps > 3:
@@ -96,15 +96,15 @@ class AscendGRPlatform(GRPlatform, NPUPlatform):
 
     def validate_gr_request(self, config, request) -> None:
         from vllm_gr.config import GRConfig
+        from vllm_gr.v1.beam.admission import beam_limits
 
-        from ..admission import beam_limits
         from .admission import validate_npu_device_config
 
         validate_npu_device_config(
             beam_limits(config, platform=self), GRConfig.from_vllm_config(config), request
         )
 
-    def get_prefill_graph_runner_class(self) -> type[BasePrefillGraphRunner]:
+    def get_v1_prefill_graph_runner_cls(self) -> type[BasePrefillGraphRunner]:
         from vllm_gr.v1.worker.npu.npu_prefill_graph_runner import NPUPrefillGraphRunner
 
         return NPUPrefillGraphRunner

@@ -76,7 +76,7 @@ def test_runtime_patch_order_preserves_ascend_initialization(
     import vllm_gr.patch as runtime_patch
     import vllm_gr.platforms as table
     from tests.helpers.ascend_platform import AscendGRPlatform
-    from vllm_gr.platforms.ascend import config_patch, spawn_patch
+    from vllm_gr.platforms.ascend import config_compat, spawn_patch
 
     monkeypatch.setattr(table, "get_current_gr_platform", AscendGRPlatform)
     call_order: list[str] = []
@@ -99,7 +99,7 @@ def test_runtime_patch_order_preserves_ascend_initialization(
         apply_npu_spawn,
     )
     monkeypatch.setattr(
-        config_patch,
+        config_compat,
         "apply_engine_core_config_sanitizer",
         sanitize,
     )

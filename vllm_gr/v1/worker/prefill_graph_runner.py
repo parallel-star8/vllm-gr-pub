@@ -25,7 +25,7 @@ __all__ = [
     "BasePrefillGraphRunner",
     "BeamPrefillGraphRunner",
     "PrefillBucketBuffers",
-    "get_active_prefill_graph_runner_class",
+    "get_active_v1_prefill_graph_runner_cls",
     "get_default_buckets",
     "get_prefill_graph_runner",
     "is_prefill_graph_enabled",
@@ -33,9 +33,9 @@ __all__ = [
 ]
 
 
-def get_active_prefill_graph_runner_class() -> type[BasePrefillGraphRunner]:
+def get_active_v1_prefill_graph_runner_cls() -> type[BasePrefillGraphRunner]:
     """Return the V1 prefill graph implementation of the selected GR platform."""
-    return get_current_gr_platform().get_prefill_graph_runner_class()
+    return get_current_gr_platform().get_v1_prefill_graph_runner_cls()
 
 
 def BeamPrefillGraphRunner(
@@ -44,7 +44,7 @@ def BeamPrefillGraphRunner(
     **kwargs: Any,
 ) -> BasePrefillGraphRunner:
     """Factory function returning the active platform's prefill graph runner."""
-    runner_cls = get_active_prefill_graph_runner_class()
+    runner_cls = get_active_v1_prefill_graph_runner_cls()
     instance: BasePrefillGraphRunner = runner_cls(
         model_runner=model_runner,
         buckets=buckets,

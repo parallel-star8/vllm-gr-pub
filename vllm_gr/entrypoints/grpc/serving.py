@@ -17,11 +17,11 @@ from vllm.sampling_params import RequestOutputKind
 from vllm_gr.config import GRConfig
 from vllm_gr.entrypoints.beam_search.client import AsyncBeamSearchClient
 from vllm_gr.entrypoints.beam_search.request_params import apply_beam_request_defaults
-from vllm_gr.platforms.admission import beam_limits
-from vllm_gr.platforms.beam_requests import (
+from vllm_gr.sampling_params import BeamSearchParams
+from vllm_gr.v1.beam.admission import (
+    beam_limits,
     validate_gr_device_config,
 )
-from vllm_gr.sampling_params import BeamSearchParams
 from vllm_gr.v1.beam.batch_contracts import (
     ADMISSION_REJECTED_CODE,
     BEAM_BATCH_PROTOCOL_VERSION,

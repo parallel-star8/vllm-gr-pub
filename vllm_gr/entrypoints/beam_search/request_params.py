@@ -10,8 +10,8 @@ from vllm.sampling_params import BeamSearchParams as NativeBeamSearchParams
 from vllm_gr.config import GRConfig
 from vllm_gr.config.beam_widths import SUPPORTED_BEAM_WIDTH_SCHEDULE_STEPS
 from vllm_gr.entrypoints.beam_search.exceptions import BeamSearchRequestError
-from vllm_gr.platforms.admission import BeamLimits, beam_limits
 from vllm_gr.sampling_params import BeamSearchParams
+from vllm_gr.v1.beam.admission import BeamLimits, beam_limits
 
 
 def resolve_request_widths(

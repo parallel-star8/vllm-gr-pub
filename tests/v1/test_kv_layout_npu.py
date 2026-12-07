@@ -51,7 +51,7 @@ def policy(monkeypatch: pytest.MonkeyPatch) -> Any:
         AttentionType=SimpleNamespace(DECODER="decoder"),
         _get_npu_decode_execution=lambda: "xllm",
     )
-    from vllm_gr.platforms.ascend import decode
+    from vllm_gr.v1.attention.backends.ascend import decode
 
     monkeypatch.setattr(decode, "engine_mode", lambda config: beam._get_npu_decode_execution())
     modules = {

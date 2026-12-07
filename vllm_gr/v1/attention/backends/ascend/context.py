@@ -19,3 +19,16 @@ class AscendBeamAttentionContext(BeamAttentionContext):
         self.xllm_block_table_buf = torch.zeros(
             self.max_batch, dtype=torch.int32, device=self.device
         )
+
+
+def create_beam_context(runner: Any, gr_cfg: Any, *, max_batch: int) -> Any:
+    from vllm_gr.v1.attention.backends.ascend.decode import engine_mode
+    from vllm_gr.v1.worker.gr_context import _create_beam_context
+
+    return _create_beam_context(
+        runner,
+        gr_cfg,
+        max_batch=max_batch,
+        context_cls=AscendBeamAttentionContext,
+        decode_mode=engine_mode(getattr(runner, "vllm_config", None)),
+    )

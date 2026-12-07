@@ -24,7 +24,7 @@ class MUSAPlatform(GRPlatform, NativeMUSAPlatform):
     def check_environment(self) -> dict[str, str]:
         return {"vllm": require_runtime_version("vllm", "0.32.0")}
 
-    def get_prefill_graph_runner_class(self) -> type[BasePrefillGraphRunner]:
+    def get_v1_prefill_graph_runner_cls(self) -> type[BasePrefillGraphRunner]:
         from vllm_gr.v1.worker.cuda.v1.gpu_prefill_graph_runner import (
             GPUPrefillGraphRunner,
         )

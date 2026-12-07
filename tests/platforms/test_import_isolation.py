@@ -82,7 +82,7 @@ for module_name in (
     "vllm_gr.v1.worker.npu.npu_model_runner_patch",
     "vllm_gr.v1.attention.backends.beam_attn_gpu",
     "vllm_gr.v1.attention.backends.beam_attn_npu",
-    "vllm_gr.platforms.ascend.config_patch",
+    "vllm_gr.platforms.ascend.config_compat",
     "vllm_gr.v1.worker.npu.startup_patch",
     "vllm_gr.v1.worker.npu.kv_layout_patch",
 ):
@@ -133,6 +133,11 @@ assert platform.backend_id == "musa"
 assert isinstance(platform, native_module.MUSAPlatform)
 assert platform.get_gr_worker_cls() == "vllm_gr.v1.worker.musa.worker.MUSAGRWorker"
 assert "vllm_gr.v1.worker.musa" not in sys.modules
+
+from vllm_gr.v1.worker.prefill_graph_runner import get_active_v1_prefill_graph_runner_cls
+from vllm_gr.v1.worker.cuda.v1.gpu_prefill_graph_runner import GPUPrefillGraphRunner
+
+assert get_active_v1_prefill_graph_runner_cls() is GPUPrefillGraphRunner
 """
 
     subprocess.run(
@@ -199,7 +204,7 @@ import sys
 # contract is that vllm-gr's own Ascend integration stays unloaded while the
 # CUDA integration initializes.
 blocked = (
-    "vllm_gr.platforms.ascend.config_patch",
+    "vllm_gr.platforms.ascend.config_compat",
     "vllm_gr.platforms.ascend.spawn_patch",
     "vllm_gr.v1.worker.npu.startup_patch",
     "vllm_gr.v1.worker.npu.kv_layout_patch",

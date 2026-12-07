@@ -12,7 +12,7 @@ from tests.helpers.native_platform import native_platform
 from vllm_gr import patch, plugin
 from vllm_gr.engine import startup
 from vllm_gr.platforms import compat
-from vllm_gr.platforms.ascend import config_patch, environment, spawn_patch
+from vllm_gr.platforms.ascend import config_compat, environment, spawn_patch
 
 pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
 
@@ -52,7 +52,7 @@ def test_plugin_routes_validation_and_patches_through_selected_integration(
     spawn = hook("spawn", True)
     worker = hook("sanitize", None)
     monkeypatch.setattr(spawn_patch, "apply_npu_spawn_patch", spawn)
-    monkeypatch.setattr(config_patch, "apply_engine_core_config_sanitizer", worker)
+    monkeypatch.setattr(config_compat, "apply_engine_core_config_sanitizer", worker)
     beam = hook("beam", 1)
     monkeypatch.setattr(patch, "_apply_gr_beam_patches", beam)
     monkeypatch.setattr(patch, "get_last_beam_patch_report", lambda: None)
@@ -137,7 +137,7 @@ def test_partial_platform_failure_stops_common_plan_and_retains_cause(
     monkeypatch.setattr(spawn_patch, "apply_npu_spawn_patch", spawn)
     failure = RuntimeError("native worker hook failed")
     monkeypatch.setattr(
-        config_patch, "apply_engine_core_config_sanitizer", Mock(side_effect=failure)
+        config_compat, "apply_engine_core_config_sanitizer", Mock(side_effect=failure)
     )
     beam = Mock()
     monkeypatch.setattr(patch, "_apply_gr_beam_patches", beam)

@@ -9,8 +9,12 @@ import pytest
 import torch
 
 from vllm_gr.config import GRConfig
-from vllm_gr.platforms.ascend.decode import create_beam_context as create_ascend_context
-from vllm_gr.v1.attention.backends.ascend.context import AscendBeamAttentionContext
+from vllm_gr.v1.attention.backends.ascend.context import (
+    AscendBeamAttentionContext,
+)
+from vllm_gr.v1.attention.backends.ascend.context import (
+    create_beam_context as create_ascend_context,
+)
 from vllm_gr.v1.attention.backends.cuda.context import CudaBeamAttentionContext
 from vllm_gr.v1.beam.attention_context import BeamAttentionContext
 from vllm_gr.v1.worker.gr_context import (

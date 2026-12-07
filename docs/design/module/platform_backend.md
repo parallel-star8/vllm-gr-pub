@@ -40,14 +40,14 @@ methods while keeping GR-specific methods on the independent GR object.
 
 | Platform method | Responsibility |
 | --- | --- |
-| `get_gr_worker_cls()` | Return the Worker class path used for a GR engine. Explicit user Worker classes remain authoritative. |
+| `get_gr_worker_cls()` | Return the Worker class path used for a GR engine. Explicit user Worker classes take precedence. |
 | `check_environment()` | Validate the supported runtime before engine creation. |
 | `prepare_gr_engine()` | Install necessary process compatibility hooks, such as Ascend spawn protection. |
 | `check_and_update_gr_config(config)` | Validate and finalize GR device settings after native configuration. |
 | `get_attn_backend_cls(...)` | Native platform seam: answer the Beam backend path for this engine's GR CUSTOM attention, defer to the vendor platform otherwise. |
 | `get_beam_limits(config)` / `validate_gr_request(config, request)` | Advertise portable admission limits and enforce the platform's authoritative request policy. |
 | `create_constraint_backend(...)` | Construct a worker-owned canonical operator when `constraint_table.backend=platform`. |
-| `get_prefill_graph_runner_class()` | Supply the graph runner when the implementation supports GR Prefill capture. |
+| `get_v1_prefill_graph_runner_cls()` | Supply the ModelRunner V1 Prefill graph runner; V2 owns its native graph integration. |
 
 CUDA and Ascend reuse the canonical constraint loader and select its existing
 `cuda` or `npu` implementation. A vendor may reuse these algorithms or implement
@@ -73,9 +73,11 @@ flowchart TD
     Q --> E
 ```
 
-`GRConfig` remains the single GR settings representation in
+`GRConfig` is the GR settings representation in
 `VllmConfig.additional_config`. The native `parallel_config.worker_cls` selects
-the Worker. The compact `vllm_gr_limits` record lets a remote frontend enforce
+the Worker. Engine configuration publishes the selected platform's
+`get_beam_limits(config)` result as the `vllm_gr_limits` mapping in
+`additional_config`. This record lets a remote frontend enforce
 portable budgets and capabilities without loading the device plugin. SID stage
 vocabulary support is an explicit capability; a device name does not grant it.
 EngineCore validates the
@@ -85,15 +87,18 @@ Before publication, local callers ask the selected platform for its limits.
 Missing snapshots never grant capabilities from a device name or default to
 CUDA; a local caller without a supported integration fails discovery. Vendor
 request hooks match the snapshot's platform class, not just its device type.
-There is no backend plan, plan fingerprint, service requirement document,
-runner adapter registry or generic stage-binding object.
+
+[v1/beam/admission.py](../../../vllm_gr/v1/beam/admission.py) owns `BeamLimits`
+and the portable admission checks used by frontends and EngineCore.
+[platforms/ascend/admission.py](../../../vllm_gr/platforms/ascend/admission.py)
+owns Ascend-specific request validation and local KV geometry checks.
 
 CUDA's Worker selects `CudaGRModelRunnerV1` or `CudaGRModelRunnerV2` using the
 resolved native `use_v2_model_runner` value. Both inherit their native Runner
 and reuse existing Beam execution helpers. Ascend selects
 `AscendGRModelRunner`, preserving native NPU initialization before Runner
-construction. Ascend GR requires V1. Shared scheduling, protocol, EngineCore,
-constraint formats and CUDA Beam algorithms remain shared.
+construction. Ascend GR requires V1. The workers and runners reuse common
+scheduling, protocol, EngineCore, constraint formats, and Beam execution helpers.
 
 vLLM 0.30's CUDA `Worker.init_device()` hard-codes its Runner constructors, so
 `CudaGRWorker.init_device()` adapts that pinned method with native distributed,
@@ -113,7 +118,11 @@ Before serving, EngineCore gathers actual Worker reports. It checks the selected
 platform, configured Worker class, runtime/plugin versions, GR settings,
 constraint artifact, requested attention/decode selection, graph outcomes and
 agreement across ranks. Positive native `max_model_len` reductions within the
-configured limit remain valid. Failed readiness shuts down the executor.
+configured limit are valid. Failed readiness shuts down the executor.
+
+Attention backends identify themselves through vLLM's `full_cls_name()` method.
+The Worker requires a `(module, qualname)` tuple of two non-empty strings before
+recording the dotted backend name in its readiness report.
 
 ## Attention selection
 
@@ -156,10 +165,9 @@ explicit native backend. The Worker re-checks the configuration it receives
 and raises `RuntimeError`. The shared CUSTOM registry slot is never claimed,
 and non-worker processes keep the vendor platform untouched.
 
-This preserves Ascend's behavior when its configuration resets native attention
-to auto. The resolved class is not an `AscendAttentionBackend` subclass, which
-keeps vLLM-Ascend's graph manager on the plain replay path. Plain vLLM engines
-keep native selection.
+On Ascend, the resolved Beam class uses vLLM-Ascend's plain graph replay path
+because it is not an `AscendAttentionBackend` subclass. Plain vLLM engines use
+native selection.
 
 ## External platforms
 
@@ -184,14 +192,46 @@ compatibility. A vendor reusing CUDA can subclass `CudaGRPlatform` and override
 only the relevant methods. Plugins target a specific vllm-gr release;
 compatibility is enforced structurally at discovery (a `GRPlatform` subclass,
 a zero-argument probe, and the declared `native_platform_type`), not by a
-version number. Plugins implementing the retired plan/binding API must
-migrate to the direct-method interface.
+version number.
+
+Plugins override `get_v1_prefill_graph_runner_cls()` to select their ModelRunner
+V1 Prefill implementation. The same hook applies to direct `GRPlatform`
+subclasses and platforms that inherit a built-in implementation. ModelRunner V2
+uses its native graph integration.
+
+Plugins import the `get_beam_limits()` return type from its owning module:
+
+```python
+from vllm_gr.v1.beam.admission import BeamLimits
+```
+
+[v1/beam/admission.py](../../../vllm_gr/v1/beam/admission.py) defines this
+dataclass, portable admission checks, and limit serialization.
 
 Install the vendor's native vLLM platform and GR platform package in each engine
-and worker environment. GR's packaging continues to support its existing CUDA
-and NPU targets; this design does not add an `external` packaging target.
-See the [runtime patch inventory](../runtime_patch_inventory.md#activation-and-maintenance)
-for the remaining compatibility hooks.
+and worker environment. See the
+[installation guide](../../getting_started/installation.md) for runtime setup.
+
+## Runtime compatibility
+
+[platforms/ascend/config_compat.py](../../../vllm_gr/platforms/ascend/config_compat.py)
+owns Ascend configuration filtering and the EngineCore entry wrapper.
+`install_ascend_config_filter()` excludes GR configuration and transport keys
+only during native Ascend validation. It preserves the `VllmConfig` identity
+and restores the original `additional_config` mapping on success or failure.
+
+`apply_engine_core_config_sanitizer()` installs `_sanitize_engine_core_entry`
+on `EngineCoreProc.run_engine_core`. Ascend engine preparation and config
+finalization assert this wrapper after native plugin initialization. In the
+child process, it installs the config filter and initializes GR EngineCore
+patches before delegating to the native Ascend entrypoint.
+
+[platforms/ascend/spawn_patch.py](../../../vllm_gr/platforms/ascend/spawn_patch.py)
+extends vLLM's multiprocessing check to force `spawn` when the parent has
+already initialized NPU. The hook updates both the native helper and its
+executor binding. See the
+[runtime patch inventory](../runtime_patch_inventory.md#activation-and-maintenance)
+for hook activation, ownership, and runtime compatibility constraints.
 
 ## Attention implementation families
 
@@ -207,7 +247,7 @@ versus ordinary attention routing. Its hooks delegate cache views, cache
 writes, row selection, and attention calls to the concrete implementation.
 Concrete Impls import their own kernels. Ascend resolves cascade/xllm once from
 the engine configuration, sharing that resolved choice with its context and KV
-layout policy. No second platform execution factory or runner rebinding occurs.
+layout policy.
 
 - CUDA owns native strided KV views, FlashAttention capabilities and versions,
   FP8 cache views and scales, dense prefill, and graph-safe suffix KV writes.
@@ -217,6 +257,13 @@ layout policy. No second platform execution factory or runner rebinding occurs.
   identity-row proofs, and tensor construction. Concrete builders select
   buffer/upload policies. CUDA owns FlashAttention scheduling and asynchronous
   Decode metadata; Ascend owns the causal mask and identity block-row views.
+
+CUDA dense-prefill selection lives in
+[attention/backends/cuda/beam_attn.py](../../../vllm_gr/v1/attention/backends/cuda/beam_attn.py).
+Ascend decode selection lives in
+[attention/backends/ascend/decode.py](../../../vllm_gr/v1/attention/backends/ascend/decode.py);
+its context factory and `AscendBeamAttentionContext` live in
+[attention/backends/ascend/context.py](../../../vllm_gr/v1/attention/backends/ascend/context.py).
 
 `BeamAttentionMetadata` contains shared batch geometry and Beam session state.
 Concrete builders construct their own metadata types on ordinary builds, graph
@@ -231,19 +278,19 @@ Neither shared initialization nor shared routing reads a hardware name or
 requires a FlashAttention version. Concrete Impls implement the cache-write and
 attention hooks directly. CUDA checks its own kernel availability and resolves
 FlashAttention versions before capture. Ascend stores its selected kernel module
-on the Impl; external implementations need no placeholder FlashAttention API.
+on the Impl.
 A vendor can extend `BeamAttentionBackend` and supply its own native Impl and
 Builder, including a shared `BeamAttentionImpl` subclass when Beam routing is
-useful. Plugins that previously supplied an execution object must move kernel
-calls into their concrete Impl. A vendor can extend shared metadata and choose
+useful. A vendor can extend shared metadata and choose
 it with its builder's `metadata_cls`, while reusing request segmentation and
 tensor construction.
 
 The Worker readiness RPC exposes `attention_implementations`, a list of
 `{backend, impl, decode_mode}` records for the Beam layers actually loaded.
-Diagnostics that consumed `attention_execution` or the top-level `decode_mode`
-must read this list. All ranks must agree, including when the engine selects
-its decode mode automatically.
+Backend names use vLLM's `AttentionBackend.full_cls_name()` contract, joined
+as `module.qualname`. Impl names identify the actual loaded implementation class.
+All ranks must agree on these records, including when the engine selects its
+decode mode automatically.
 
 GR CUSTOM requires a Beam backend for every decoder attention kind and at
 least one Beam layer. Engine creation rejects explicit native backend overrides,
@@ -255,8 +302,8 @@ a mismatched Impl. Independently selected native encoder and
 cross-attention layers do not use Beam decoder KV and are excluded from this
 post-load check. Clearing readiness does not close a module:
 contexts, graph runners, and constraints retain ownership of their resources.
-Ascend's capture-scoped graph state still uses its existing context manager;
-removing execution binding does not change that state's concurrency semantics.
+Ascend's graph capture context manager sets capture-scoped state and restores
+it when capture ends.
 
 Combination validation uses the native `supports_block_size()` capability, so
 a plugin's kernel block-size declaration also controls GR selection. Unsupported
@@ -270,8 +317,8 @@ It does not infer execution capabilities from the allocation device.
 
 - CUDA runner paths select `CudaBeamAttentionContext`. It validates short-suffix
   attention and allocates stable all-layer pointer tables before graph capture.
-- Ascend runner paths select `AscendBeamAttentionContext` through the existing
-  decode factory. The factory supplies the engine's resolved cascade/xllm mode;
+- Ascend runner paths select `AscendBeamAttentionContext` through its attention-context
+  factory. The factory supplies the engine's resolved cascade/xllm mode;
   the context owns the fixed-address 1-based step and block-table inputs.
 - A plugin can supply its own context subclass and options while reusing shared
   pool/session allocation. Selecting an allocation device alone enables no

@@ -668,7 +668,7 @@ def test_decode_capacity_is_checked_before_batch_submission(
         max_num_batched_tokens=tokens, prompt_lengths=dict.fromkeys(range(4), 16)
     )
     from vllm_gr import platforms
-    from vllm_gr.platforms.admission import BeamLimits
+    from vllm_gr.v1.beam.admission import BeamLimits
 
     native = serving.engine_client.vllm_config
     native.device_config = SimpleNamespace(device=device)

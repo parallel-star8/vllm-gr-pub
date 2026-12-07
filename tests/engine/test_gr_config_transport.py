@@ -28,7 +28,7 @@ from vllm_gr.config import (
     write_canonical_gr_config,
 )
 from vllm_gr.config.parser import COMMON_ENGINE_CONFIG, GR_CONFIG_KEY, parse_gr_config
-from vllm_gr.platforms.admission import beam_limits
+from vllm_gr.v1.beam.admission import beam_limits
 
 CATALOG_PATH_KEY = "vllm_gr_catalog_path"
 

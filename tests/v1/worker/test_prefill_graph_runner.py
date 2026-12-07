@@ -284,7 +284,7 @@ def test_platform_dispatcher(monkeypatch: pytest.MonkeyPatch) -> None:
         (CudaGRPlatform, GPUPrefillGraphRunner),
     ):
         monkeypatch.setattr(dispatcher, "get_current_gr_platform", platform_cls)
-        assert dispatcher.get_active_prefill_graph_runner_class() is runner_cls
+        assert dispatcher.get_active_v1_prefill_graph_runner_cls() is runner_cls
         assert isinstance(BeamPrefillGraphRunner(runner, buckets=[512]), runner_cls)
 
     vendor = GRPlatform()
@@ -296,7 +296,7 @@ def test_platform_dispatcher(monkeypatch: pytest.MonkeyPatch) -> None:
         def __init__(self, **kwargs: Any) -> None:
             self.model_runner = kwargs["model_runner"]
 
-    monkeypatch.setattr(vendor, "get_prefill_graph_runner_class", lambda: VendorRunner)
+    monkeypatch.setattr(vendor, "get_v1_prefill_graph_runner_cls", lambda: VendorRunner)
     custom = BeamPrefillGraphRunner(runner)
     assert isinstance(custom, VendorRunner)
     assert custom.model_runner is runner

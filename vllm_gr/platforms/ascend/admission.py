@@ -18,7 +18,7 @@ from vllm_gr.platforms.errors import GRDeviceRequestError
 
 if TYPE_CHECKING:
     from vllm_gr.config import GRConfig
-    from vllm_gr.platforms.admission import BeamLimits
+    from vllm_gr.v1.beam.admission import BeamLimits
     from vllm_gr.v1.beam.batch_contracts import BeamBatchRequest
 
 
@@ -26,6 +26,19 @@ if TYPE_CHECKING:
 # Constraint Table generation retain their independent three-stage contract.
 NPU_UNCONSTRAINED_MAX_GENERATED_TOKENS = 6
 _NPU_KV_REORDER_BUFFER_BYTES = 95 * 1024
+
+
+def local_kv_geometry(config: Any) -> tuple[int | None, int | None]:
+    """Query native KV geometry after tensor-parallel placement is known."""
+    try:
+        model = config.model_config
+        heads = model.get_num_kv_heads(getattr(config, "parallel_config", None))
+        head_size = model.get_head_size()
+    except (AttributeError, TypeError, ValueError):
+        return None, None
+    if type(heads) is not int or type(head_size) is not int:
+        raise ValueError("NPU unconstrained beam_search requires positive integer KV-head geometry")
+    return heads, head_size
 
 
 def _validate_extended_unconstrained_kv_capacity(limits: BeamLimits, capacity: int) -> None:
@@ -49,11 +62,6 @@ def _validate_extended_unconstrained_kv_capacity(limits: BeamLimits, capacity: i
             "the SelectUnsharedKV 95 KiB buffer; reduce beam.max_decode_steps "
             "or use a model with fewer KV heads or a smaller head size"
         )
-
-
-def validate_npu_unconstrained_runner(config: Any) -> None:
-    """Check the catalog-free NPU adapter before model or request allocation."""
-    _validate_runner_generation("v2" if getattr(config, "use_v2_model_runner", False) else "v1")
 
 
 def _validate_runner_generation(generation: str) -> None:

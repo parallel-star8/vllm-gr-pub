@@ -18,7 +18,6 @@ from threading import RLock
 from typing import TYPE_CHECKING, Any
 
 from .errors import AmbiguousBackendError, UnsupportedBackendError
-from .identity import qualified_class_name
 
 if TYPE_CHECKING:
     from vllm.platforms.interface import Platform
@@ -57,10 +56,8 @@ def ascend_platform_plugin() -> str | None:
     from vllm.platforms import current_platform
 
     if current_platform.device_type == "npu":
-        from .identity import qualified_class_name
-
         if any(
-            qualified_class_name(cls) == "vllm_ascend.platform.NPUPlatform"
+            (cls.__module__, cls.__qualname__) == ("vllm_ascend.platform", "NPUPlatform")
             for cls in type(current_platform).__mro__
         ):
             return "vllm_gr.platforms.ascend.platform.AscendGRPlatform"
@@ -74,7 +71,7 @@ def musa_platform_plugin() -> str | None:
         return None
 
     if any(
-        qualified_class_name(cls) == "vllm_musa.platform.MUSAPlatformBase"
+        (cls.__module__, cls.__qualname__) == ("vllm_musa.platform", "MUSAPlatformBase")
         for cls in type(current_platform).__mro__
     ):
         return "vllm_gr.platforms.musa.platform.MUSAPlatform"
@@ -146,7 +143,8 @@ def _resolve(native: Platform) -> GRPlatform:
     native_type = getattr(platform_cls, "native_platform_type", None)
     if native_type is not None and not isinstance(native, native_type):
         raise RuntimeError(
-            f"{origin} selected {path} for incompatible native platform {qualified_class_name(type(native))}"
+            f"{origin} selected {path} for incompatible native platform "
+            f"{type(native).__module__}.{type(native).__qualname__}"
         )
     try:
         platform = platform_cls()
@@ -185,7 +183,8 @@ def get_current_gr_platform(*, required: bool = True) -> GRPlatform:
                 _resolving = False
         if required and isinstance(_current_gr_platform, UnspecifiedGRPlatform):
             raise UnsupportedBackendError(
-                f"No GR integration for {qualified_class_name(type(current_platform))} "
+                f"No GR integration for "
+                f"{type(current_platform).__module__}.{type(current_platform).__qualname__} "
                 f"({current_platform._enum.name}, device_type={current_platform.device_type!r})"
             )
         return _current_gr_platform
@@ -280,8 +279,9 @@ def install_gr_platform_on_worker(vllm_config: Any) -> bool:
         return False
     if not isinstance(integration, type(current)):
         raise RuntimeError(
-            f"GR platform {qualified_class_name(type(integration))} does not extend "
-            f"this process's platform {qualified_class_name(type(current))} "
+            f"GR platform {type(integration).__module__}.{type(integration).__qualname__} "
+            f"does not extend this process's platform "
+            f"{type(current).__module__}.{type(current).__qualname__} "
             "and cannot take the platform slot"
         )
     _vendor_platform = current

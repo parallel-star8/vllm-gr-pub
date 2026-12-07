@@ -139,7 +139,7 @@ class NPUEagerBeamStageRunner:
                     plan.execution, self.attention_batch.sessions
                 )
             return
-        from vllm_gr.platforms.ascend.decode import create_beam_context
+        from vllm_gr.v1.attention.backends.ascend.context import create_beam_context
         from vllm_gr.v1.worker.gr_context import _get_gr_config
 
         execution = plan.execution

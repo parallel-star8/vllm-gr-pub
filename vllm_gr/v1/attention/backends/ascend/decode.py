@@ -23,16 +23,3 @@ def engine_mode(config: Any) -> str:
         mode = resolve_mode(GRConfig.from_vllm_config(config).npu_decode_execution)
         object.__setattr__(config, "_gr_npu_decode_execution", mode)
     return mode
-
-
-def create_beam_context(runner: Any, gr_cfg: Any, *, max_batch: int) -> Any:
-    from vllm_gr.v1.attention.backends.ascend.context import AscendBeamAttentionContext
-    from vllm_gr.v1.worker.gr_context import _create_beam_context
-
-    return _create_beam_context(
-        runner,
-        gr_cfg,
-        max_batch=max_batch,
-        context_cls=AscendBeamAttentionContext,
-        decode_mode=engine_mode(getattr(runner, "vllm_config", None)),
-    )

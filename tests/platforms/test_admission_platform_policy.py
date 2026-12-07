@@ -10,9 +10,9 @@ from typing import Any
 import pytest
 
 from vllm_gr import platforms
-from vllm_gr.platforms.admission import beam_limits
 from vllm_gr.platforms.errors import UnsupportedBackendError
 from vllm_gr.platforms.interface import GRPlatform
+from vllm_gr.v1.beam.admission import beam_limits
 
 pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
 

@@ -36,9 +36,21 @@ def _resolve_dense_prefill_mode() -> str | None:
         # The paged path pins num_splits=1; cuDNN-vs-FA2 selection by request
         # count would make results depend on batch composition.
         return None
-    from vllm_gr.platforms.cuda.config import dense_prefill_mode
+    from vllm.config import get_current_vllm_config_or_none
 
-    return dense_prefill_mode()
+    from vllm_gr.config.models import deployment_for
+
+    config = get_current_vllm_config_or_none()
+    if (
+        config is None
+        or config.cache_config.enable_prefix_caching
+        or config.scheduler_config.enable_chunked_prefill
+        # A KV connector can load earlier prompt tokens into the paged cache.
+        or getattr(config, "kv_transfer_config", None) is not None
+    ):
+        return None
+    mode = deployment_for(config).dense_prefill
+    return mode if mode != "off" else None
 
 
 def _dense_prefill_kwargs(

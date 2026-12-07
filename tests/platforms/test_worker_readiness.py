@@ -70,6 +70,84 @@ def test_reports_native_autofit_and_loaded_configuration() -> None:
 
 
 @pytest.mark.parametrize(  # type: ignore[misc]
+    "backend_path,impl_path,decode_mode",
+    [
+        (
+            "vllm_gr.v1.attention.backends.cuda.beam_attn.CudaBeamAttentionBackend",
+            "vllm_gr.v1.attention.backends.cuda.beam_attn.CudaBeamAttentionImpl",
+            "cuda.cascade",
+        ),
+        (
+            "vllm_gr.v1.attention.backends.ascend.beam_attn.AscendBeamAttentionBackend",
+            "vllm_gr.v1.attention.backends.ascend.beam_attn.AscendBeamAttentionImpl",
+            None,
+        ),
+    ],
+)
+def test_builtin_attention_report_preserves_class_paths(
+    backend_path: str, impl_path: str, decode_mode: str | None
+) -> None:
+    from vllm.utils.import_utils import resolve_obj_by_qualname
+
+    value = config()
+    instance = worker(value)
+    backend = resolve_obj_by_qualname(backend_path)
+    instance.model_runner._gr_attention_layers = (
+        SimpleNamespace(attn_backend=backend, impl=object.__new__(backend.get_impl_cls())),
+    )
+    report = readiness.worker_backend_readiness(instance)
+    assert report["attention_implementations"] == [
+        {"backend": backend_path, "impl": impl_path, "decode_mode": decode_mode}
+    ]
+    readiness.validate_worker_readiness(value, [report], expected_workers=1)
+
+
+def test_external_attention_report_uses_native_class_name_contract() -> None:
+    class VendorBackend(AscendBeamAttentionBackend):  # type: ignore[misc]
+        @classmethod
+        def full_cls_name(cls) -> tuple[str, str]:
+            return "vendor.attention", "BeamBackend"
+
+    value = config()
+    instance = worker(value)
+    instance.model_runner._gr_attention_layers[0].attn_backend = VendorBackend
+    report = readiness.worker_backend_readiness(instance)
+    assert report["attention_implementations"][0]["backend"] == "vendor.attention.BeamBackend"
+    readiness.validate_worker_readiness(value, [report], expected_workers=1)
+
+    other = deepcopy(report)
+    other["attention_implementations"][0]["backend"] = "vendor.alternate.BeamBackend"
+    with pytest.raises(RuntimeError, match="workers disagree"):
+        readiness.validate_worker_readiness(value, [report, other], expected_workers=2)
+
+
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "name",
+    [
+        "vendor.attention.BeamBackend",
+        ["vendor.attention", "BeamBackend"],
+        (),
+        ("vendor.attention",),
+        ("vendor", "attention", "BeamBackend"),
+        ("", "BeamBackend"),
+        ("vendor.attention", ""),
+        ("vendor.attention", None),
+        None,
+    ],
+)
+def test_worker_rejects_malformed_backend_class_name(name: Any) -> None:
+    class VendorBackend(AscendBeamAttentionBackend):  # type: ignore[misc]
+        @classmethod
+        def full_cls_name(cls) -> Any:
+            return name
+
+    instance = worker(config())
+    instance.model_runner._gr_attention_layers[0].attn_backend = VendorBackend
+    with pytest.raises(RuntimeError, match=r"full_cls_name\(\).*tuple.*non-empty"):
+        readiness.worker_backend_readiness(instance)
+
+
+@pytest.mark.parametrize(  # type: ignore[misc]
     "change,message",
     [
         ({"ready": False}, "not ready"),
@@ -230,7 +308,7 @@ def test_remote_limits_do_not_invoke_another_platform_on_same_device(
 
     import vllm_gr.platforms
     from tests.helpers.ascend_platform import AscendGRPlatform
-    from vllm_gr.platforms import beam_requests
+    from vllm_gr.v1.beam import admission as beam_requests
 
     native = config()
     native.scheduler_config = SimpleNamespace(max_num_batched_tokens=128)
