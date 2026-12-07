@@ -2,16 +2,21 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 """GR attention is selected per engine through vLLM's native platform seam."""
 
+import sys
 from collections.abc import Iterator
 from types import SimpleNamespace
 from typing import Any
+from unittest import mock
 
 import pytest
 import torch
 import vllm.platforms
 from vllm.config import VllmConfig, set_current_vllm_config
+from vllm.platforms.interface import DeviceCapability
 from vllm.v1.attention import selector
+from vllm.v1.attention.backend import MultipleOf
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
+from vllm.v1.kv_cache_interface import KVCacheSpec
 
 from vllm_gr import platforms
 from vllm_gr.config import GRAttentionBackend, GRConfig
@@ -24,6 +29,10 @@ _BEAM_BACKEND_PATH = "vllm_gr.v1.attention.backends.ascend.beam_attn.AscendBeamA
 
 class _VendorAnswer:
     """Stands where a vendor platform answers its own attention backend."""
+
+    @classmethod
+    def get_device_capability(cls, device_id: int = 0) -> None:
+        return None
 
     @classmethod
     def get_attn_backend_cls(
@@ -79,11 +88,17 @@ def _native_custom_config() -> VllmConfig:
     return config
 
 
-def _resolve(config: VllmConfig) -> Any:
+def _resolve(
+    config: VllmConfig,
+    *,
+    head_size: int = 64,
+    dtype: torch.dtype = torch.bfloat16,
+    **options: Any,
+) -> Any:
     """Select attention the way a model layer does: vLLM's public entry,
     which builds the cache key from the engine's own configuration."""
     with set_current_vllm_config(config):
-        return selector.get_attn_backend(64, torch.bfloat16, None)
+        return selector.get_attn_backend(head_size, dtype, None, **options)
 
 
 @pytest.fixture()  # type: ignore[misc]
@@ -128,7 +143,7 @@ def test_seam_answers_beam_only_for_the_engine_being_built() -> None:
     """CUSTOM is answered with Beam only while vLLM builds an engine whose GR
     settings select it; the same request from any other engine is left to the
     vendor platform."""
-    geometry: Any = object()
+    geometry = selector.AttentionSelectorConfig(64, torch.bfloat16, None, None)
     assert GRPlatform.get_attn_backend_cls(None, geometry) == ""
     assert GRPlatform.get_attn_backend_cls(AttentionBackendEnum.CUSTOM, geometry) == ""
 
@@ -326,4 +341,210 @@ def test_platform_requires_an_explicit_beam_backend() -> None:
         set_current_vllm_config(_beam_config()),
         pytest.raises(NotImplementedError, match="Beam attention backend"),
     ):
-        GRPlatform.get_attn_backend_cls(AttentionBackendEnum.CUSTOM, object())
+        GRPlatform.get_attn_backend_cls(
+            AttentionBackendEnum.CUSTOM,
+            selector.AttentionSelectorConfig(64, torch.bfloat16, None, None),
+        )
+
+
+@pytest.fixture(params=["cuda", "ascend-shared"])  # type: ignore[misc]
+def attention_family(
+    request: pytest.FixtureRequest, seam_host: Any, monkeypatch: pytest.MonkeyPatch
+) -> Any:
+    """Validate the shared Beam families without requiring either vendor runtime.
+
+    The active Ascend V2 backend extends the vendor class and is covered in
+    test_attention_backend_custom_npu.py with the Ascend runtime installed.
+    """
+    from vllm_gr.v1.attention.backends import beam_attn_gpu
+
+    family = request.param.split("-")[0]
+    name = "Cuda" if family == "cuda" else "Ascend"
+    path = f"vllm_gr.v1.attention.backends.{family}.beam_attn.{name}BeamAttentionBackend"
+    capability = DeviceCapability(8, 9) if family == "cuda" else None
+    monkeypatch.setattr(type(seam_host), "beam_attention_backend_cls", path)
+    monkeypatch.setattr(
+        type(seam_host), "get_device_capability", classmethod(lambda cls, device_id=0: capability)
+    )
+    monkeypatch.setattr(beam_attn_gpu, "is_available", lambda: True)
+    return seam_host
+
+
+def test_selector_accepts_supported_beam_configuration(attention_family: Any) -> None:
+    config = _beam_config()
+    platforms.install_gr_platform_on_worker(config)
+    backend = _resolve(config)
+    assert f"{backend.__module__}.{backend.__name__}" == attention_family.beam_attention_backend_cls
+
+
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "options,block_size,reason",
+    [
+        ({"head_size": 63}, None, "head_size not supported"),
+        ({"dtype": torch.float32}, None, "dtype not supported"),
+        ({}, 12, "block_size not supported"),
+        ({"use_mla": True}, None, "MLA not supported"),
+    ],
+)
+def test_selector_rejects_unsupported_beam_configuration(
+    attention_family: Any, options: dict[str, Any], block_size: int | None, reason: str
+) -> None:
+    config = _beam_config()
+    if block_size is not None:
+        config.cache_config.block_size = block_size
+        config.cache_config.user_specified_block_size = True
+    platforms.install_gr_platform_on_worker(config)
+    with pytest.raises(ValueError, match=reason) as exc:
+        _resolve(config, **options)
+    assert attention_family.beam_attention_backend_cls in str(exc.value)
+    assert str(exc.value).count(reason) == 1
+
+
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "capability,available,reason",
+    [
+        (None, True, "compute capability not supported"),
+        (DeviceCapability(7, 5), True, "compute capability not supported"),
+        (DeviceCapability(8, 9), False, "No FlashAttention varlen support"),
+    ],
+)
+def test_selector_rejects_unsupported_cuda_runtime(
+    seam_host: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    capability: DeviceCapability | None,
+    available: bool,
+    reason: str,
+) -> None:
+    from vllm_gr.v1.attention.backends import beam_attn_gpu
+
+    monkeypatch.setattr(
+        type(seam_host),
+        "beam_attention_backend_cls",
+        "vllm_gr.v1.attention.backends.cuda.beam_attn.CudaBeamAttentionBackend",
+    )
+    monkeypatch.setattr(
+        type(seam_host), "get_device_capability", classmethod(lambda cls, device_id=0: capability)
+    )
+    monkeypatch.setattr(beam_attn_gpu, "is_available", lambda: available)
+    config = _beam_config()
+    platforms.install_gr_platform_on_worker(config)
+    with pytest.raises(ValueError, match=reason):
+        _resolve(config)
+
+
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "dtype,block_size,reason",
+    [
+        (torch.float32, 16, None),
+        (torch.float64, 16, "dtype not supported"),
+        (torch.float32, 32, "vendor combination rejected"),
+        (torch.float32, 24, "block_size not supported"),
+    ],
+)
+def test_selector_honors_external_backend_overrides(
+    seam_host: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    dtype: torch.dtype,
+    block_size: int,
+    reason: str | None,
+) -> None:
+    from vllm_gr.v1.attention.backends.beam_attn import BeamAttentionBackend
+
+    class PluginBackend(BeamAttentionBackend):  # type: ignore[misc]
+        @classmethod
+        def supports_dtype(cls, dtype: torch.dtype) -> bool:
+            return bool(dtype == torch.float32)
+
+        @staticmethod
+        def get_supported_kernel_block_sizes(
+            kv_cache_spec: KVCacheSpec | None = None,
+        ) -> list[int | MultipleOf]:
+            return [16, 32]
+
+        @classmethod
+        def supports_compute_capability(cls, capability: DeviceCapability | None) -> bool:
+            # The selector must preserve a non-CUDA platform's absent capability.
+            return capability is None
+
+        @classmethod
+        def supports_combination(
+            cls,
+            head_size: int,
+            dtype: torch.dtype,
+            kv_cache_dtype: str | None,
+            block_size: int | None,
+            use_mla: bool,
+            has_sink: bool,
+            use_sparse: bool,
+            use_mm_prefix: bool,
+            device_capability: DeviceCapability | None,
+        ) -> str | None:
+            return "vendor combination rejected" if block_size == 32 else None
+
+    monkeypatch.setattr(sys.modules[__name__], "_PluginBackend", PluginBackend, raising=False)
+    monkeypatch.setattr(type(seam_host), "beam_attention_backend_cls", f"{__name__}._PluginBackend")
+    config = _beam_config()
+    config.cache_config.block_size = block_size
+    config.cache_config.user_specified_block_size = True
+    platforms.install_gr_platform_on_worker(config)
+    if reason is None:
+        assert _resolve(config, dtype=dtype) is PluginBackend
+    else:
+        with pytest.raises(ValueError, match=reason):
+            _resolve(config, dtype=dtype)
+
+
+def test_ordinary_engines_do_not_validate_gr_backend(
+    seam_host: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # An unavailable GR backend must not be imported for ordinary native engines.
+    monkeypatch.setattr(type(seam_host), "beam_attention_backend_cls", "missing_gr_plugin.Backend")
+    platforms.install_gr_platform_on_worker(_plain_config())
+    assert _resolve(_plain_config()) is dict
+    assert _resolve(_native_custom_config()) is dict
+
+
+def test_selector_reports_an_unavailable_external_backend(
+    seam_host: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = "missing_gr_plugin.Backend"
+    monkeypatch.setattr(type(seam_host), "beam_attention_backend_cls", path)
+    capability_query = mock.Mock(side_effect=AssertionError("Device must not be queried"))
+    monkeypatch.setattr(type(seam_host), "get_device_capability", capability_query)
+    config = _beam_config()
+    platforms.install_gr_platform_on_worker(config)
+    with pytest.raises(ValueError, match="ModuleNotFoundError") as exc:
+        _resolve(config)
+    assert path in str(exc.value)
+    assert isinstance(exc.value.__cause__, ModuleNotFoundError)
+    capability_query.assert_not_called()
+
+
+@pytest.mark.parametrize("error_type", [ImportError, OSError])  # type: ignore[misc]
+def test_selector_preserves_device_query_errors(
+    seam_host: Any, monkeypatch: pytest.MonkeyPatch, error_type: type[Exception]
+) -> None:
+    failure = error_type("vendor device query failed")
+    monkeypatch.setattr(type(seam_host), "get_device_capability", mock.Mock(side_effect=failure))
+    config = _beam_config()
+    platforms.install_gr_platform_on_worker(config)
+    with pytest.raises(error_type) as exc:
+        _resolve(config)
+    assert exc.value is failure
+
+
+@pytest.mark.parametrize("error_type", [ImportError, OSError])  # type: ignore[misc]
+def test_selector_reports_backend_validation_dependency_errors(
+    seam_host: Any, monkeypatch: pytest.MonkeyPatch, error_type: type[Exception]
+) -> None:
+    from vllm.utils.import_utils import resolve_obj_by_qualname
+
+    backend = resolve_obj_by_qualname(seam_host.beam_attention_backend_cls)
+    failure = error_type("backend dependency unavailable")
+    monkeypatch.setattr(backend, "validate_configuration", mock.Mock(side_effect=failure))
+    config = _beam_config()
+    platforms.install_gr_platform_on_worker(config)
+    with pytest.raises(ValueError, match="backend dependency unavailable") as exc:
+        _resolve(config)
+    assert seam_host.beam_attention_backend_cls in str(exc.value)
+    assert exc.value.__cause__ is failure

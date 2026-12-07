@@ -4,8 +4,7 @@
 
 from __future__ import annotations
 
-import sys
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 from unittest import mock
 
 import pytest
@@ -282,15 +281,12 @@ def test_npu_runtime_patches_preserve_order_and_sum_counts(monkeypatch: pytest.M
 def test_cuda_environment_check_validates_platform_and_versions(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    import vllm.platforms as platforms
+
+    from tests.helpers.native_platform import native_platform
     from vllm_gr.platforms import compat
 
-    platforms = ModuleType("vllm.platforms")
-    from tests.helpers.native_platform import native_platform
-
-    monkeypatch.setattr(
-        platforms, "current_platform", native_platform("CUDA", "cuda"), raising=False
-    )
-    monkeypatch.setitem(sys.modules, "vllm.platforms", platforms)
+    monkeypatch.setattr(platforms, "current_platform", native_platform("CUDA", "cuda"))
 
     report = {"vllm": "0.30.0"}
     check_versions = mock.Mock(return_value=report)
@@ -302,9 +298,7 @@ def test_cuda_environment_check_validates_platform_and_versions(
     }
     check_versions.assert_called_once_with()
 
-    monkeypatch.setattr(
-        platforms, "current_platform", native_platform("ROCM", "cuda"), raising=False
-    )
+    monkeypatch.setattr(platforms, "current_platform", native_platform("ROCM", "cuda"))
     with pytest.raises(RuntimeError, match="requires the native CUDA platform"):
         cuda.check_environment()
 

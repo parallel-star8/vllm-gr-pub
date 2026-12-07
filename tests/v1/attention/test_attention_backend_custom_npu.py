@@ -6,9 +6,11 @@
 
 from __future__ import annotations
 
+from typing import Any
 from unittest import mock
 
 import pytest
+import torch
 
 pytestmark = pytest.mark.npu_test
 
@@ -25,10 +27,12 @@ def test_ascend_platform_routes_gr_engines_to_beam_class() -> None:
     vllm_ascend = pytest.importorskip("vllm_ascend", reason="Ascend runtime is not installed")
     from vllm.config import VllmConfig, set_current_vllm_config
     from vllm.v1.attention.backends.registry import AttentionBackendEnum
+    from vllm.v1.attention.selector import AttentionSelectorConfig
 
     from vllm_gr.config import GRAttentionBackend, GRConfig
     from vllm_gr.platforms.ascend.platform import AscendGRPlatform
 
+    geometry = AttentionSelectorConfig(64, torch.float16, "auto", 128)
     beam_config = VllmConfig()
     GRConfig(attention_backend=GRAttentionBackend.CUSTOM).write_to_vllm_config(beam_config)
     # An ordinary engine that uses the native CUSTOM slot.
@@ -42,16 +46,64 @@ def test_ascend_platform_routes_gr_engines_to_beam_class() -> None:
     ):
         # No engine is being built.
         assert (
-            AscendGRPlatform.get_attn_backend_cls(AttentionBackendEnum.CUSTOM, object())
+            AscendGRPlatform.get_attn_backend_cls(AttentionBackendEnum.CUSTOM, geometry)
             == "vendor.answer"
         )
         with set_current_vllm_config(native_custom):
             assert (
-                AscendGRPlatform.get_attn_backend_cls(AttentionBackendEnum.CUSTOM, object())
+                AscendGRPlatform.get_attn_backend_cls(AttentionBackendEnum.CUSTOM, geometry)
                 == "vendor.answer"
             )
         with set_current_vllm_config(beam_config):
-            assert AscendGRPlatform.get_attn_backend_cls(AttentionBackendEnum.CUSTOM, object()) == (
+            assert AscendGRPlatform.get_attn_backend_cls(AttentionBackendEnum.CUSTOM, geometry) == (
                 "vllm_gr.v1.attention.backends.ascend_v2.AscendBeamAttentionBackend"
             )
-            assert AscendGRPlatform.get_attn_backend_cls(None, object()) == "vendor.answer"
+            assert AscendGRPlatform.get_attn_backend_cls(None, geometry) == "vendor.answer"
+
+
+@pytest.mark.l1
+@pytest.mark.parametrize(
+    "options,reason",
+    [
+        pytest.param({}, None, id="fp16"),
+        pytest.param({"head_size": 128, "dtype": torch.bfloat16}, None, id="bf16"),
+        pytest.param({"has_sink": True}, "attention sinks not supported", id="sinks"),
+        pytest.param({"block_size": 16}, "block_size not supported", id="block-size"),
+        pytest.param({"dtype": torch.float32}, "dtype not supported", id="dtype"),
+        pytest.param({"use_mla": True}, "MLA not supported", id="mla"),
+        pytest.param({"kv_cache_dtype": "fp8"}, "kv_cache_dtype not supported", id="fp8-kv"),
+        pytest.param(
+            {"use_batch_invariant": True}, "batch invariance not supported", id="batch-invariance"
+        ),
+    ],
+)
+def test_ascend_v2_selector_validates_the_selected_backend(
+    options: dict[str, Any], reason: str | None
+) -> None:
+    pytest.importorskip("vllm_ascend", reason="Ascend runtime is not installed")
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.utils.import_utils import resolve_obj_by_qualname
+    from vllm.v1.attention.backends.registry import AttentionBackendEnum
+    from vllm.v1.attention.selector import AttentionSelectorConfig
+    from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
+
+    from vllm_gr.config import GRAttentionBackend, GRConfig
+    from vllm_gr.platforms.ascend.platform import AscendGRPlatform
+    from vllm_gr.v1.attention.backends.ascend_v2 import AscendBeamAttentionBackend
+
+    path = AscendGRPlatform.beam_attention_backend_cls
+    assert resolve_obj_by_qualname(path) is AscendBeamAttentionBackend
+    assert issubclass(AscendBeamAttentionBackend, AscendAttentionBackend)
+    geometry = AttentionSelectorConfig(64, torch.float16, "auto", 128)._replace(**options)
+    config = VllmConfig()
+    GRConfig(attention_backend=GRAttentionBackend.CUSTOM).write_to_vllm_config(config)
+    with set_current_vllm_config(config):
+        if reason is None:
+            assert (
+                AscendGRPlatform.get_attn_backend_cls(AttentionBackendEnum.CUSTOM, geometry) == path
+            )
+        else:
+            with pytest.raises(ValueError, match=reason) as exc:
+                AscendGRPlatform.get_attn_backend_cls(AttentionBackendEnum.CUSTOM, geometry)
+            assert path in str(exc.value)
+            assert str(exc.value).count(reason) == 1

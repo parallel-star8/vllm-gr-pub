@@ -64,9 +64,11 @@ Owner: `vllm_gr/plugin.py`
 Installer: `vllm_gr.platforms.install_gr_platform_on_worker` (attention seam)
 and `vllm_gr.plugin.register` (runtime patch plan)
 
-The plugin discovers an independent `current_gr_platform`. GR Worker
-construction installs it as that worker process's `current_platform`, so
-vLLM's native selector consults `GRPlatform.get_attn_backend_cls`, and writes
+The plugin discovers an independent `current_gr_platform`. External GR
+platform entry points are filtered by native `VLLM_PLUGINS` before loading
+or probing, while selection retains distribution origins and ambiguity checks.
+GR Worker construction installs it as that worker process's `current_platform`,
+so vLLM's native selector consults `GRPlatform.get_attn_backend_cls`, and writes
 the engine's Beam intent into `attention_config.backend`. That field is part of
 the selector cache key. `CUSTOM` is also vLLM's slot for separately registered
 native backends, so the override answers `CUSTOM` with the Beam backend only

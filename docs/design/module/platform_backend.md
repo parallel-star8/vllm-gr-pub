@@ -16,7 +16,29 @@ Discovery and the built-in probe table live in
 returning a qualified platform class name or `None`. A probe can inspect the
 native vLLM platform without importing its GR kernels or Worker.
 
-| External matches | Built-in matches | Result |
+External entry points are filtered through native `vllm.envs.VLLM_PLUGINS`
+before loading their modules or calling their probes:
+
+| `VLLM_PLUGINS` | Eligible external GR plugins |
+| --- | --- |
+| Unset | All installed entry points in `vllm_gr.platform_plugins`. |
+| Empty string | None. |
+| Comma-separated names | Only entry points whose names appear in the list. |
+
+Names are entry-point names, not distribution names, module paths or
+`backend_id` values. Entries from different distributions remain separate even
+when their names are equal, so two allowed matching entries still cause an
+ambiguity. The allowlist does not directly filter the built-in probe table or
+force an allowed external plugin to match.
+
+Set the variable before process startup. It also controls native vLLM plugins:
+include any required native platform plugins and the `vllm_gr` general plugin
+when using its automatic initialization. Disabling a native vendor plugin can
+make its corresponding built-in GR integration unavailable. A selected GR
+platform remains cached; changing the variable does not switch an initialized
+process to another platform.
+
+| Allowed external matches | Built-in matches | Result |
 | --- | --- | --- |
 | One | Any | Select the external implementation, including on CUDA and Ascend. |
 | More than one | Any | Fail with the matching plugin origins. |
@@ -65,7 +87,7 @@ the `platform` operator. Algorithm selection follows platform selection.
 
 ```mermaid
 flowchart TD
-    N[vLLM native current_platform] --> P[Installed probes and built-in probes]
+    N[vLLM native current_platform] --> P[Allowed external probes and built-in probes]
     P --> G[Cached current_gr_platform]
     G --> C[GR configuration hooks]
     C --> V[VllmConfig: GR settings, worker_cls, Beam limits]
@@ -178,6 +200,10 @@ A vendor package registers a probe:
 [project.entry-points."vllm_gr.platform_plugins"]
 my_accelerator = "my_gr_backend:probe"
 ```
+
+This entry point is enabled by including `my_accelerator` in `VLLM_PLUGINS`,
+alongside other plugins required by the deployment, or by leaving the variable
+unset.
 
 ```python
 def probe():
@@ -305,10 +331,29 @@ contexts, graph runners, and constraints retain ownership of their resources.
 Ascend's graph capture context manager sets capture-scoped state and restores
 it when capture ends.
 
-Combination validation uses the native `supports_block_size()` capability, so
-a plugin's kernel block-size declaration also controls GR selection. Unsupported
-Ascend options, including attention sinks, fail before kernel imports and
-layer initialization, including under optimized Python execution.
+Beam backends inherit vLLM's `AttentionBackend.validate_configuration()` as their
+capability-validation API. It checks the concrete backend's capability methods,
+including dtype, head size, KV-cache dtype and kernel block sizes. Plugins extend
+these native capability methods and use
+`supports_combination()` for restrictions involving multiple options. CUDA also
+uses that hook to require an available FlashAttention varlen implementation.
+Before returning the selected GR CUSTOM backend, `GRPlatform.get_attn_backend_cls()`
+calls its `validate_configuration()` with the native selector configuration and
+the selected platform's device capability. Invalid configurations raise `ValueError`
+with the backend class and rejection reasons. Platforms without CUDA-style compute
+capabilities pass `None`; their backends decide whether that is supported. CUDA
+requires a known supported compute capability. The same validation applies to
+external backends, including their capability overrides and combination restrictions.
+Backend import and validation dependency failures include the selected backend in
+the error. Device capability queries run after backend import and propagate their
+own errors without being reported as an unsupported attention configuration.
+The active Ascend V2 Beam backend inherits native Ascend geometry and dtype checks
+and rejects batch-invariant mode: its Beam execution paths do not guarantee batch
+invariance. The vendor's ordinary attention backend remains unchanged.
+Ordinary vLLM engines defer to their vendor platform without loading the GR backend.
+Concrete Impls also validate their options during initialization. Unsupported Ascend options,
+including attention sinks, fail before kernel imports and layer initialization,
+including under optimized Python execution.
 
 The shared `BeamAttentionContext` owns pool geometry, the session registry,
 decision state, and common scratch buffers. `_create_beam_context` derives the

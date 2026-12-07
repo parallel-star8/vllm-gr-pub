@@ -296,50 +296,5 @@ class BeamAttentionBackend(AttentionBackend):
         return 0 < head_size <= 256 and head_size % 8 == 0
 
     @classmethod
-    def supports_batch_invariance(cls) -> bool:
-        return False
-
-    @classmethod
     def supports_kv_cache_dtype(cls, kv_cache_dtype: CacheDType | None) -> bool:
         return kv_cache_dtype in (None, "auto", "float16", "bfloat16")
-
-    @classmethod
-    def supports_sink(cls) -> bool:
-        return False
-
-    @classmethod
-    def supports_compute_capability(cls, capability) -> bool:
-        return True
-
-    @classmethod
-    def supports_combination(
-        cls,
-        head_size,
-        dtype,
-        kv_cache_dtype,
-        block_size,
-        use_mla,
-        has_sink,
-        use_sparse,
-        use_mm_prefix,
-        device_capability,
-    ) -> str | None:
-        if dtype not in cls.supported_dtypes:
-            return f"Unsupported dtype {dtype}."
-        if not cls.supports_head_size(head_size):
-            return f"Unsupported head_size={head_size}."
-        if not cls.supports_kv_cache_dtype(kv_cache_dtype):
-            return f"Unsupported kv_cache_dtype={kv_cache_dtype}."
-        if not cls.supports_block_size(block_size):
-            return f"Unsupported block_size={block_size}."
-        if not cls.supports_compute_capability(device_capability):
-            return "Unsupported device capability."
-        if has_sink and not cls.supports_sink():
-            return "No attention sink support."
-        if use_mla:
-            return "No MLA support."
-        if use_sparse:
-            return "No sparse support."
-        if use_mm_prefix:
-            return "No multimodal prefix support."
-        return None

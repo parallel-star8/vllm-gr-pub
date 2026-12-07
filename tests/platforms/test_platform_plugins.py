@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 """Discover installed GR platform plugins in fresh processes, including workers."""
 
+import json
 import os
 import subprocess
 import sys
@@ -113,6 +114,20 @@ class VendorCudaPlatform(CudaGRPlatform):
         return VendorPrefillRunner
 """
     )
+    (package / "worker.py").write_text(
+        """def discover(queue):
+    import os
+    import vllm.platforms
+    import gr_plugin_fixture as vendor
+    from tests.helpers.native_platform import native_platform
+    from vllm_gr.platforms import get_current_gr_platform
+
+    vllm.platforms.current_platform = native_platform("CUDA", "cuda")
+    selected = get_current_gr_platform()
+    assert get_current_gr_platform() is selected
+    queue.put((selected.backend_id, vendor.calls, vendor.instances, os.getpid()))
+"""
+    )
     site = root / "site-packages"
     result = subprocess.run(
         [
@@ -135,18 +150,216 @@ class VendorCudaPlatform(CudaGRPlatform):
     return site
 
 
-def _run_platform_check(platform_wheel: Path, script: str, **env: str) -> None:
+def _run_platform_check(platform_wheel: Path, script: str, **env: str | None) -> None:
     # Use the checkout from this test, including in subprocesses launched by it.
     path = os.pathsep.join((str(REPO_ROOT), str(platform_wheel), os.getenv("PYTHONPATH", "")))
+    # Enable this fixture's probes independently of the invoking shell's allowlist.
+    child_env = {**os.environ, "VLLM_PLUGINS": "vendor,alternate", "PYTHONPATH": path}
+    for key, value in env.items():
+        if value is None:
+            child_env.pop(key, None)
+        else:
+            child_env[key] = value
     result = subprocess.run(
         [sys.executable, "-c", textwrap.dedent(script)],
         cwd=REPO_ROOT,
-        env={**os.environ, **env, "PYTHONPATH": path},
+        env=child_env,
         text=True,
         capture_output=True,
         timeout=120,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "allowed,expected",
+    [
+        pytest.param(None, ["alternate", "vendor"], id="unset"),
+        pytest.param("", [], id="none-enabled"),
+        pytest.param("vendor", ["vendor"], id="vendor-only"),
+        pytest.param("alternate", ["alternate"], id="nonmatching-probe"),
+        pytest.param("unknown", [], id="unknown-name"),
+        pytest.param("vendor,alternate", ["alternate", "vendor"], id="both-enabled"),
+    ],
+)
+def test_installed_plugin_allowlist(
+    platform_wheel: Path, allowed: str | None, expected: list[str]
+) -> None:
+    _run_platform_check(
+        platform_wheel,
+        """
+        import json, os, sys
+        from importlib import metadata
+        from unittest.mock import patch
+        import vllm.platforms
+        import vllm_gr.platforms as table
+        from tests.helpers.native_platform import native_platform
+
+        vllm.platforms.current_platform = native_platform("CUDA", "cuda")
+        assert "gr_plugin_fixture" not in sys.modules
+        loaded = []
+        original_load = metadata.EntryPoint.load
+        def track_load(entry):
+            if entry.group == table.PLATFORM_PLUGINS_GROUP:
+                loaded.append(entry.name)
+            return original_load(entry)
+
+        expected = json.loads(os.environ["EXPECTED_LOADS"])
+        with patch.object(metadata.EntryPoint, "load", track_load):
+            selected = table.get_current_gr_platform()
+            assert selected.backend_id == ("vendor" if "vendor" in expected else "cuda")
+            # Environment edits do not replace an already selected platform.
+            os.environ["VLLM_PLUGINS"] = ""
+            assert table.get_current_gr_platform() is selected
+        assert sorted(loaded) == expected
+        if expected:
+            import gr_plugin_fixture as vendor
+            assert sorted(name for name, pid in vendor.calls) == expected
+        else:
+            assert "gr_plugin_fixture" not in sys.modules
+        """,
+        VLLM_PLUGINS=allowed,
+        EXPECTED_LOADS=json.dumps(expected),
+        GR_TEST_DUPLICATE="0",
+    )
+
+
+def test_allowlist_removes_an_external_conflict(platform_wheel: Path) -> None:
+    _run_platform_check(
+        platform_wheel,
+        """
+        import os
+        import vllm.platforms
+        import vllm_gr.platforms as table
+        from tests.helpers.native_platform import native_platform
+
+        vllm.platforms.current_platform = native_platform("CUDA", "cuda")
+        selected = table.get_current_gr_platform()
+        import gr_plugin_fixture as vendor
+        assert type(selected) is vendor.VendorPlatform
+        assert vendor.calls == [("vendor", os.getpid())]
+        """,
+        VLLM_PLUGINS="vendor",
+        GR_TEST_DUPLICATE="1",
+    )
+
+
+def _add_entry_point(site: Path, distribution: str, name: str, value: str) -> None:
+    dist = site / f"{distribution.replace('-', '_')}-1.0.dist-info"
+    dist.mkdir()
+    (dist / "METADATA").write_text(f"Name: {distribution}\nVersion: 1.0\n")
+    (dist / "entry_points.txt").write_text(f"[vllm_gr.platform_plugins]\n{name} = {value}\n")
+
+
+def test_disallowed_plugin_import_is_not_executed(platform_wheel: Path, tmp_path: Path) -> None:
+    _add_entry_point(tmp_path, "gr-test-blocked", "blocked", "blocked_gr_plugin:probe")
+    (tmp_path / "blocked_gr_plugin.py").write_text(
+        "import os\nfrom pathlib import Path\n"
+        "Path(os.environ['IMPORT_MARKER']).write_text('imported')\n"
+        "raise RuntimeError('blocked plugin must not be imported')\n"
+    )
+    _run_platform_check(
+        platform_wheel,
+        """
+        import os, sys
+        from pathlib import Path
+        sys.path.insert(0, os.environ["EXTRA_SITE"])
+        import vllm.platforms
+        import vllm_gr.platforms as table
+        from tests.helpers.native_platform import native_platform
+
+        vllm.platforms.current_platform = native_platform("CUDA", "cuda")
+        assert table.get_current_gr_platform().backend_id == "vendor"
+        assert not Path(os.environ["IMPORT_MARKER"]).exists()
+        """,
+        VLLM_PLUGINS="vendor",
+        EXTRA_SITE=str(tmp_path),
+        IMPORT_MARKER=str(tmp_path / "imported.txt"),
+    )
+
+
+def test_allowlist_keeps_same_name_entries_from_distinct_distributions(
+    platform_wheel: Path, tmp_path: Path
+) -> None:
+    _add_entry_point(tmp_path, "gr-test-duplicate", "vendor", "gr_plugin_fixture:probe")
+    _run_platform_check(
+        platform_wheel,
+        """
+        import os, sys
+        sys.path.insert(0, os.environ["EXTRA_SITE"])
+        import vllm.platforms
+        import vllm_gr.platforms as table
+        from vllm_gr.platforms.errors import AmbiguousBackendError
+        from tests.helpers.native_platform import native_platform
+
+        vllm.platforms.current_platform = native_platform("CUDA", "cuda")
+        try:
+            table.get_current_gr_platform()
+        except AmbiguousBackendError as exc:
+            assert "gr-test-duplicate:vendor" in str(exc)
+            assert "gr-test-vendor-platform:vendor" in str(exc)
+        else:
+            raise AssertionError("same-name entries must not hide an ambiguity")
+        import gr_plugin_fixture as vendor
+        assert vendor.calls == [("vendor", os.getpid()), ("vendor", os.getpid())]
+        assert not vendor.instances
+        """,
+        VLLM_PLUGINS="vendor",
+        EXTRA_SITE=str(tmp_path),
+    )
+
+
+def test_filtered_external_plugins_leave_builtin_ambiguity_visible(platform_wheel: Path) -> None:
+    _run_platform_check(
+        platform_wheel,
+        """
+        import sys
+        import vllm.platforms
+        import vllm_gr.platforms as table
+        from vllm_gr.platforms.errors import AmbiguousBackendError
+        from tests.helpers.native_platform import native_platform
+
+        vllm.platforms.current_platform = native_platform("CUDA", "cuda")
+        table.BUILTIN_PROBES["duplicate"] = table.cuda_platform_plugin
+        try:
+            table.get_current_gr_platform()
+        except AmbiguousBackendError as exc:
+            assert "Multiple built-in" in str(exc)
+        else:
+            raise AssertionError("filtered external plugins must not mask built-in ambiguity")
+        assert "gr_plugin_fixture" not in sys.modules
+        """,
+        VLLM_PLUGINS="",
+    )
+
+
+def test_spawned_worker_inherits_plugin_allowlist(platform_wheel: Path) -> None:
+    _run_platform_check(
+        platform_wheel,
+        """
+        import multiprocessing
+        from gr_plugin_fixture.worker import discover
+
+        context = multiprocessing.get_context("spawn")
+        queue = context.Queue()
+        worker = context.Process(target=discover, args=(queue,))
+        worker.start()
+        try:
+            backend, calls, instances, pid = queue.get(timeout=90)
+        finally:
+            worker.join(timeout=5)
+            if worker.is_alive():
+                worker.terminate()
+                worker.join()
+            queue.close()
+            queue.join_thread()
+        assert worker.exitcode == 0
+        assert backend == "vendor"
+        assert calls == [("vendor", pid)]
+        assert instances == [pid]
+        """,
+        VLLM_PLUGINS="vendor",
+    )
 
 
 @pytest.mark.parametrize(  # type: ignore[misc]

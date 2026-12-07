@@ -101,12 +101,17 @@ def _origin(entry: metadata.EntryPoint) -> str:
 
 
 def _resolve(native: Platform) -> GRPlatform:
+    from vllm import envs
     from vllm.utils.import_utils import resolve_obj_by_qualname
 
     from .interface import GRPlatform, UnspecifiedGRPlatform
 
+    allowed_plugins = envs.VLLM_PLUGINS
     matches: list[tuple[metadata.EntryPoint, str]] = []
     for entry in metadata.entry_points(group=PLATFORM_PLUGINS_GROUP):
+        if allowed_plugins is not None and entry.name not in allowed_plugins:
+            logger.debug("Skipping GR platform probe %s (not in VLLM_PLUGINS)", _origin(entry))
+            continue
         try:
             probe = entry.load()
         except Exception:

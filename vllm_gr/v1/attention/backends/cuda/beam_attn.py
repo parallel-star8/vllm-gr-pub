@@ -314,8 +314,8 @@ class CudaBeamAttentionBackend(BeamAttentionBackend):
         return beam_attn_gpu.is_available() and beam_attn_gpu.supports_sinks()
 
     @classmethod
-    def supports_compute_capability(cls, capability: DeviceCapability) -> bool:
-        return capability >= DeviceCapability(8, 0)
+    def supports_compute_capability(cls, capability: DeviceCapability | None) -> bool:
+        return capability is not None and capability >= DeviceCapability(8, 0)
 
     @classmethod
     def supports_combination(cls, *args, **kwargs):

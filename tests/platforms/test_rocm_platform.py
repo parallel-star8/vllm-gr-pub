@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+import torch
 
 from tests.helpers.native_platform import native_platform
 from tests.helpers.paths import REPO_ROOT
@@ -79,6 +80,58 @@ def test_rocm_declares_its_beam_attention() -> None:
     assert impl._ops.get_flash_attn_version.__module__ == impl._ops.__name__
     assert not rocm.supports_short_suffix_attention
     assert CudaGRPlatform().supports_short_suffix_attention
+
+
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "options,available,reason",
+    [
+        pytest.param({}, True, None, id="no-cuda-capability"),
+        pytest.param({"block_size": 16}, True, "block_size not supported", id="block-size"),
+        pytest.param({"dtype": torch.float32}, True, "dtype not supported", id="dtype"),
+        pytest.param(
+            {"kv_cache_dtype": "fp8"}, True, "kv_cache_dtype not supported", id="kv-dtype"
+        ),
+        pytest.param({"has_sink": True}, True, "attention sinks not supported", id="sinks"),
+        pytest.param(
+            {"use_batch_invariant": True},
+            True,
+            "batch invariance not supported",
+            id="batch-invariance",
+        ),
+        pytest.param({}, False, "No FlashAttention varlen support", id="missing-flash-attention"),
+    ],
+)
+def test_rocm_selected_backend_validates_its_own_capabilities(
+    monkeypatch: pytest.MonkeyPatch,
+    options: dict[str, Any],
+    available: bool,
+    reason: str | None,
+) -> None:
+    """The GR selector honors ROCm declarations instead of CUDA's inherited defaults."""
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.v1.attention.backends.registry import AttentionBackendEnum
+    from vllm.v1.attention.selector import AttentionSelectorConfig
+
+    from vllm_gr.config import GRAttentionBackend, GRConfig
+    from vllm_gr.platforms.rocm import attention
+
+    monkeypatch.setattr(
+        RocmGRPlatform, "get_device_capability", classmethod(lambda cls, device_id=0: None)
+    )
+    monkeypatch.setattr(attention, "is_available", lambda: available)
+    config = VllmConfig()
+    GRConfig(attention_backend=GRAttentionBackend.CUSTOM).write_to_vllm_config(config)
+    geometry = AttentionSelectorConfig(128, torch.bfloat16, "auto", 128)._replace(**options)
+
+    with set_current_vllm_config(config):
+        if reason is None:
+            assert (
+                RocmGRPlatform.get_attn_backend_cls(AttentionBackendEnum.CUSTOM, geometry)
+                == RocmGRPlatform.beam_attention_backend_cls
+            )
+        else:
+            with pytest.raises(ValueError, match=reason):
+                RocmGRPlatform.get_attn_backend_cls(AttentionBackendEnum.CUSTOM, geometry)
 
 
 def test_rocm_takes_the_shared_gr_defaults_that_cuda_uses() -> None:

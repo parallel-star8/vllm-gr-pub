@@ -10,6 +10,8 @@ from vllm.platforms.interface import Platform
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+    from vllm.v1.attention.backends.registry import AttentionBackendEnum
+    from vllm.v1.attention.selector import AttentionSelectorConfig
     from vllm.v1.executor.abstract import Executor
 
     from vllm_gr.v1.beam.admission import BeamLimits
@@ -99,13 +101,13 @@ class GRPlatform(Platform):
     @classmethod
     def get_attn_backend_cls(
         cls,
-        selected_backend,
-        attn_selector_config,
+        selected_backend: AttentionBackendEnum | None,
+        attn_selector_config: AttentionSelectorConfig,
         num_heads: int | None = None,
     ) -> str:
         """The single Beam attention selection seam (native Platform contract).
 
-        The Beam backend is answered for the CUSTOM backend only while vLLM is
+        The Beam backend is validated and answered for CUSTOM only while vLLM is
         building an engine whose GR settings select it; everything else defers
         to the vendor platform through ``super()``. ``CUSTOM`` is also vLLM's
         public slot for separately registered native backends, so the backend
@@ -116,11 +118,38 @@ class GRPlatform(Platform):
         The shared ``AttentionBackendEnum.CUSTOM`` registry slot is never
         claimed. Each platform supplies the backend compatible with its runner.
         """
+        from vllm.utils.import_utils import resolve_obj_by_qualname
         from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
         if selected_backend is AttentionBackendEnum.CUSTOM and _building_gr_attention_engine():
             if cls.beam_attention_backend_cls is None:
                 raise NotImplementedError(f"{cls.__name__} has no Beam attention backend")
+            try:
+                backend_class = resolve_obj_by_qualname(cls.beam_attention_backend_cls)
+            except (ImportError, OSError) as exc:
+                raise ValueError(
+                    f"Selected GR backend {cls.beam_attention_backend_cls} is not valid "
+                    f"for this configuration. Reason: [{type(exc).__name__}: {exc}]"
+                ) from exc
+            # Query only after importing the backend. Device/driver failures must
+            # propagate as such, rather than becoming backend-validation errors.
+            # Preserve None for vendors without CUDA-style capabilities.
+            device_capability = cls.get_device_capability()
+            try:
+                invalid_reasons = backend_class.validate_configuration(
+                    device_capability=device_capability,
+                    **attn_selector_config._asdict(),
+                )
+            except (ImportError, OSError) as exc:
+                raise ValueError(
+                    f"Selected GR backend {cls.beam_attention_backend_cls} is not valid "
+                    f"for this configuration. Reason: [{type(exc).__name__}: {exc}]"
+                ) from exc
+            if invalid_reasons:
+                raise ValueError(
+                    f"Selected GR backend {cls.beam_attention_backend_cls} is not valid "
+                    f"for this configuration. Reason: {invalid_reasons}"
+                )
             return cls.beam_attention_backend_cls
         return super().get_attn_backend_cls(
             selected_backend, attn_selector_config=attn_selector_config, num_heads=num_heads

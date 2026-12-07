@@ -48,6 +48,12 @@ def create_causal_mask(device: torch.device) -> torch.Tensor:
 
 
 class AscendBeamAttentionBackend(AscendAttentionBackend):
+    @classmethod
+    def supports_batch_invariance(cls) -> bool:
+        # Beam uses its own FIA/cascade or XAttention execution; the vendor's
+        # batch-invariance guarantee does not cover these paths.
+        return False
+
     @staticmethod
     def get_impl_cls() -> type[AscendBeamAttentionImpl]:
         return AscendBeamAttentionImpl
