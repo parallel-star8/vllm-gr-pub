@@ -10,11 +10,11 @@ import pytest
 from vllm.v1.attention.backend import AttentionBackend, AttentionType
 
 from vllm_gr.config import GRAttentionBackend, GRConfig
-from vllm_gr.v1.attention.backends.ascend.beam_attn import AscendBeamAttentionBackend
 from vllm_gr.v1.attention.backends.beam_attn import (
     BeamAttentionBackend,
     BeamAttentionImpl,
 )
+from vllm_gr.v1.attention.backends.cuda.beam_attn import CudaBeamAttentionBackend
 from vllm_gr.v1.worker import runner as lifecycle
 
 pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
@@ -26,8 +26,8 @@ def runner() -> tuple[Any, Any]:
         config
     )
     layer = SimpleNamespace(
-        attn_backend=AscendBeamAttentionBackend,
-        impl=object.__new__(AscendBeamAttentionBackend.get_impl_cls()),
+        attn_backend=CudaBeamAttentionBackend,
+        impl=object.__new__(CudaBeamAttentionBackend.get_impl_cls()),
     )
     return SimpleNamespace(
         vllm_config=config, model=SimpleNamespace(modules=lambda: [layer])
@@ -127,8 +127,8 @@ def test_reload_closes_runtime_before_loading_replacement() -> None:
     lifecycle.initialize_gr_attention(instance)
     events = []
     replacement = SimpleNamespace(
-        attn_backend=AscendBeamAttentionBackend,
-        impl=object.__new__(AscendBeamAttentionBackend.get_impl_cls()),
+        attn_backend=CudaBeamAttentionBackend,
+        impl=object.__new__(CudaBeamAttentionBackend.get_impl_cls()),
     )
 
     def close_runtime(owner: Any) -> None:

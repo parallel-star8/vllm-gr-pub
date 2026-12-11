@@ -45,11 +45,6 @@ core = _core_fixture
 scheduler = _scheduler_fixture
 
 
-@pytest.fixture(autouse=True)
-def npu_runner_policy(monkeypatch):
-    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "0")
-
-
 def _config(*, device="npu", budget=512, width=128, constrained=True):
     canonical = _canonical_gr_config(enabled=constrained, backend=device)
     gr = canonical["gr"]

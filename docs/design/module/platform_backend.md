@@ -272,9 +272,7 @@ Each concrete backend implements vLLM's `get_impl_cls()` and `get_builder_cls()`
 The shared `BeamAttentionImpl` owns session validation, pool lookup, and Beam
 versus ordinary attention routing. Its hooks delegate cache views, cache
 writes, row selection, and attention calls to the concrete implementation.
-Concrete Impls import their own kernels. Ascend resolves cascade/xllm once from
-the engine configuration, sharing that resolved choice with its context and KV
-layout policy.
+Concrete Impls import their own kernels.
 
 The Ascend backend extends the vendor V2 implementation. The Ascend runner
 builds GR Prefill and Decode metadata for its own eager and graph execution
@@ -285,9 +283,9 @@ vendor implementation.
 CUDA dense-prefill selection lives in
 [attention/backends/cuda/beam_attn.py](../../../vllm_gr/v1/attention/backends/cuda/beam_attn.py).
 Ascend decode selection lives in
-[attention/backends/ascend/decode.py](../../../vllm_gr/v1/attention/backends/ascend/decode.py);
-its context factory and `AscendBeamAttentionContext` live in
-[attention/backends/ascend/context.py](../../../vllm_gr/v1/attention/backends/ascend/context.py).
+[attention/backends/ascend/decode.py](../../../vllm_gr/v1/attention/backends/ascend/decode.py).
+The [Ascend V2 implementation](../../../vllm_gr/v1/attention/backends/ascend_v2.py)
+uses the selected operator for Beam Decode.
 
 `BeamAttentionMetadata` contains shared batch geometry and Beam session state.
 Concrete builders construct their own metadata types on ordinary builds, graph

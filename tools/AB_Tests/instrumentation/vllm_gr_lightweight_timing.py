@@ -379,7 +379,7 @@ def install() -> None:
         wrapped_decision = _timed("beam_worker_decision", original_decision)
         beam_decision.run_beam_decision_candidates = wrapped_decision
         stage_module = sys.modules.get("vllm_gr.v1.worker.npu.npu_beam_stage_runner")
-        if stage_module is not None:
+        if getattr(stage_module, "run_beam_decision_candidates", None) is original_decision:
             setattr(stage_module, "run_beam_decision_candidates", wrapped_decision)
     except (ImportError, AttributeError):
         pass

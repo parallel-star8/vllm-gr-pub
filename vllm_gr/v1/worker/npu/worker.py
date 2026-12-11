@@ -42,6 +42,9 @@ class AscendGRWorker(NPUWorker):
         self._gr_budget_snapshot: dict[str, object] | None = None
 
     def _make_model_runner(self):
+        from vllm_gr.platforms.npu import require_v2_model_runner
+
+        require_v2_model_runner(self.vllm_config)
         gr = GRConfig.from_vllm_config(self.vllm_config)
         runner = super()._make_model_runner()
         if gr.beam_max_width is None and gr.attention_backend is not GRAttentionBackend.CUSTOM:

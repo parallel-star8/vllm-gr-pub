@@ -569,6 +569,81 @@ def test_piecewise_capture_reserves_positions_for_short_context(
     runner._forward_hidden.assert_called_once()
 
 
+def test_partial_fia_update_blocks_only_the_failed_manager(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    torch_npu = pytest.importorskip("torch_npu")
+    pytest.importorskip("vllm_ascend")
+    from vllm_gr.v1.attention.backends.ascend_v2 import (
+        AscendAttentionMetadata,
+        BeamDecodeMetadata,
+    )
+    from vllm_gr.v1.worker.npu.v2.acl_graph import AscendGraphManager, PrefillGraph
+
+    gr = GRConfig(
+        beam_graph_enabled=False,
+        deployment=DeploymentOptions(prefill_graph_enabled=True, prefill_token_buckets=(8,)),
+    )
+    config = SimpleNamespace(
+        additional_config={},
+        model_config=SimpleNamespace(max_model_len=8),
+        scheduler_config=SimpleNamespace(max_num_seqs=1, max_num_batched_tokens=8),
+    )
+    gr.write_to_vllm_config(config)
+    runner = SimpleNamespace(
+        vllm_config=config, device=torch.device("cpu"), kv_cache=SimpleNamespace(block_size=128)
+    )
+    ids = torch.arange(8)
+    table = torch.zeros((1, 1), dtype=torch.int32)
+    prefill = AscendAttentionMetadata((0, 8), (8,), table, ids)
+    decode = BeamDecodeMetadata(table, torch.tensor([8]), {}, 0)
+
+    def manager_with_tasks() -> AscendGraphManager:
+        manager = AscendGraphManager(runner, gr, {})
+        manager.update_stream = Mock()
+        manager.prefill[("TND", 8, 0)] = PrefillGraph(
+            "TND",
+            8,
+            1,
+            ids.clone(),
+            ids.clone(),
+            ids.clone(),
+            ids.clone(),
+            table.clone(),
+            8,
+            graph=Mock(),
+            output=ids.clone(),
+            tasks=[("layer-0", {}), ("layer-1", {})],
+        )
+        return manager
+
+    failed = manager_with_tasks()
+    healthy = manager_with_tasks()
+    error = RuntimeError("second layer update failed")
+    operation = Mock(side_effect=[None, error])
+    monkeypatch.setattr(
+        torch_npu, "npu_fused_infer_attention_score_v2", SimpleNamespace(out=operation)
+    )
+    npu = Mock()
+    npu.stream.return_value = nullcontext()
+    monkeypatch.setattr(torch, "npu", npu)
+
+    with pytest.raises(RuntimeError, match="second layer") as raised:
+        failed.replay(ids, ids, prefill)
+    assert raised.value is error
+    assert operation.call_count == 2
+
+    operation.side_effect = None
+    for metadata in (prefill, decode):
+        with pytest.raises(RuntimeError, match="restart the worker") as blocked:
+            failed.replay(ids, ids, metadata)
+        assert blocked.value.__cause__ is error
+    assert operation.call_count == 2
+    failed.prefill[("TND", 8, 0)].graph.replay.assert_not_called()
+    torch.testing.assert_close(healthy.replay(ids, ids, prefill), ids)
+    healthy.prefill[("TND", 8, 0)].graph.replay.assert_called_once()
+
+
 @pytest.mark.parametrize("phase", ["group", "update"])  # type: ignore[misc]
 @pytest.mark.parametrize("end_fails", [False, True])  # type: ignore[misc]
 def test_fia_failure_still_ends_npu_graph_task(

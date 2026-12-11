@@ -73,7 +73,6 @@ import os
 import tarfile
 from email.parser import BytesParser, Parser
 from importlib import metadata
-from importlib.util import find_spec
 from pathlib import Path
 
 from packaging.requirements import Requirement
@@ -86,18 +85,18 @@ origin = Path(vllm_gr.__file__).resolve()
 if not origin.is_relative_to(install_dir):
     raise SystemExit(f"vllm_gr imported outside wheel target: {origin}")
 
-# Probe installed module locations without importing hardware implementations.
-worker_package = "vllm_gr.v1.worker"
+# Resolving dotted module specs imports parent packages, which can require PyTorch.
 for module in (
-    "model_runner_patch",
-    "cuda.gpu_stage_hooks",
-    "cuda.v2.gpu_model_runner_v2_patch",
-    "cuda.v2.gpu_model_runner_v2_resources",
-    "npu.npu_model_runner_patch",
+    "v1.worker.model_runner_patch",
+    "v1.worker.cuda.gpu_stage_hooks",
+    "v1.worker.cuda.v2.gpu_model_runner_v2_patch",
+    "v1.worker.cuda.v2.gpu_model_runner_v2_resources",
+    "v1.worker.npu.v2.runner",
+    "ops.npu.beam_ops",
+    "ops.npu.rec_constrained_topk",
 ):
-    spec = find_spec(f"{worker_package}.{module}")
-    if spec is None or not spec.origin or not Path(spec.origin).resolve().is_relative_to(install_dir):
-        raise SystemExit(f"worker module missing from installed wheel: {module}")
+    if not origin.parent.joinpath(*module.split(".")).with_suffix(".py").is_file():
+        raise SystemExit(f"module missing from installed wheel: {module}")
 
 version = metadata.version("vllm-gr")
 (sdist,) = (Path(os.environ["SOURCE_DIR"]) / "dist").glob("*.tar.gz")

@@ -123,5 +123,5 @@ and [Decode graph requirements](../feature/npu_decode_execution.md#decode-graph-
 | [Session facade](../../../vllm_gr/v1/beam/session.py) | Per-request view of the worker context. |
 | [Execution batch](../../../vllm_gr/v1/beam/execution_batch.py) | Fixed and dynamic width schedules and cross-stage validation. |
 | [CUDA runner](../../../vllm_gr/v1/worker/cuda/beam_search_runner.py) | Device updates and session reset. |
-| [Ascend Beam runner](../../../vllm_gr/v1/worker/npu/v2/beam_runner.py) | Stage execution, candidate selection, terminal output and retirement. |
-| [Ascend Beam state](../../../vllm_gr/v1/worker/npu/v2/beam_state.py) | Request-major Beam state with ranked terminal results; suffix KV reorder. |
+| [Ascend Beam runner](../../../vllm_gr/v1/worker/npu/v2/beam_runner.py) | `_xllm_result_width` checks eligibility. `_advance` dispatches to the xLLM or standard Beam decision path. |
+| [Ascend Beam state](../../../vllm_gr/v1/worker/npu/v2/beam_state.py) | `advance_beams_xllm` selects ranked terminal results or groups intermediate beams and reorders suffix KV. |

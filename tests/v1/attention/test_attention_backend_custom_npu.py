@@ -61,6 +61,26 @@ def test_ascend_platform_routes_gr_engines_to_beam_class() -> None:
             assert AscendGRPlatform.get_attn_backend_cls(None, geometry) == "vendor.answer"
 
 
+@pytest.mark.l2
+def test_ascend_v2_attention_report_preserves_class_paths() -> None:
+    pytest.importorskip("vllm_ascend", reason="Ascend runtime is not installed")
+    from tests.helpers.worker_readiness import config, worker_with_attention
+    from vllm_gr.v1.attention.backends.ascend_v2 import AscendBeamAttentionBackend
+    from vllm_gr.v1.engine import worker_readiness as readiness
+
+    value = config()
+    instance = worker_with_attention(value, AscendBeamAttentionBackend)
+    report = readiness.worker_backend_readiness(instance)
+    assert report["attention_implementations"] == [
+        {
+            "backend": "vllm_gr.v1.attention.backends.ascend_v2.AscendBeamAttentionBackend",
+            "impl": "vllm_gr.v1.attention.backends.ascend_v2.AscendBeamAttentionImpl",
+            "decode_mode": None,
+        }
+    ]
+    readiness.validate_worker_readiness(value, [report], expected_workers=1)
+
+
 @pytest.mark.l1
 @pytest.mark.parametrize(
     "options,reason",
@@ -107,3 +127,18 @@ def test_ascend_v2_selector_validates_the_selected_backend(
                 AscendGRPlatform.get_attn_backend_cls(AttentionBackendEnum.CUSTOM, geometry)
             assert path in str(exc.value)
             assert str(exc.value).count(reason) == 1
+
+
+@pytest.mark.l2
+@pytest.mark.parametrize("layout", [None, "NHD", "HND", "LBHNC"])
+def test_backend_pins_ascend_kv_cache_shape(
+    layout: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("vllm_ascend")
+    from vllm import envs
+
+    from vllm_gr.v1.attention.backends.ascend_v2 import AscendBeamAttentionBackend
+
+    monkeypatch.setattr(envs, "VLLM_KV_CACHE_LAYOUT", layout)
+    expected = (2, 8, 2, 128, 64) if layout in ("HND", "LBHNC") else (2, 8, 128, 2, 64)
+    assert AscendBeamAttentionBackend.get_kv_cache_shape(8, 128, 2, 64) == expected

@@ -4,11 +4,12 @@
 
 from __future__ import annotations
 
-import os
 from typing import TYPE_CHECKING
 
 import torch
 from vllm.platforms.interface import Platform, PlatformEnum
+
+from . import require_v2_model_runner
 
 if TYPE_CHECKING:
     from vllm.config import ParallelConfig, VllmConfig
@@ -26,15 +27,6 @@ def require_single_rank(config: ParallelConfig) -> None:
         or config.enable_expert_parallel
     ):
         raise ValueError("The independent Ascend backend supports single-rank execution only")
-
-
-def require_v2_model_runner(config: VllmConfig) -> None:
-    """The native Ascend worker only implements the model-runner V2 protocol."""
-    value = os.environ.get("VLLM_USE_V2_MODEL_RUNNER")
-    if getattr(config, "use_v2_model_runner", True) is False or (
-        value is not None and value.strip().lower() in ("0", "false", "no", "off", "")
-    ):
-        raise ValueError("The independent Ascend backend requires ModelRunner V2")
 
 
 class AscendPlatform(Platform):

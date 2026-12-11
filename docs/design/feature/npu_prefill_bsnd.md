@@ -95,6 +95,8 @@ replays real graphs on an NPU. It covers TND replay with padding routed to
 private scratch pages, the declined replay when a batch exceeds the KV bound
 and the safe replay that follows it, BSND replay with unequal prompt lengths
 and compaction, and the dispatch of User-history KV requests.
+The [capacity tests](../../../tests/v1/worker/test_ascend_v2_execution_capacity.py)
+cover bucket selection and cleanup after partial capture.
 
 ## Source map
 

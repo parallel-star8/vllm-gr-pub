@@ -27,9 +27,10 @@ from vllm.v1.worker.workspace import (
     reset_workspace_manager,
 )
 
+from . import require_v2_model_runner
 from .memory import npu_memory_snapshot, profile_non_kv_memory
 from .model_runner import AscendModelRunner
-from .platform import require_single_rank, require_v2_model_runner
+from .platform import require_single_rank
 from .runtime import check_device, check_runtime, install_npu_allocator_compat
 
 if TYPE_CHECKING:

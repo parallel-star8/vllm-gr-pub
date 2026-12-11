@@ -18,7 +18,6 @@ from vllm_gr.config import (
     gr_config_to_mapping,
 )
 from vllm_gr.v1.attention.backends import beam_attn_gpu
-from vllm_gr.v1.attention.backends.ascend.beam_attn import AscendBeamAttentionImpl
 from vllm_gr.v1.attention.backends.cuda.beam_attn import CudaBeamAttentionImpl
 
 
@@ -282,33 +281,6 @@ def test_omitted_prefill_policy_defaults_to_auto() -> None:
     mapping = gr_config_to_mapping(canonical)
     assert mapping["gr"]["prefill_flash_attn_version"] == "auto"
     assert gr_config_from_mapping(mapping).prefill_flash_attn_version == "auto"
-
-
-@pytest.mark.parametrize("policy", [None, "auto"])
-def test_npu_prefill_default_and_inherit_are_noops(
-    monkeypatch: pytest.MonkeyPatch, policy: Any
-) -> None:
-    import vllm.config
-    from vllm.config import ParallelConfig
-
-    config = SimpleNamespace(
-        additional_config={"vllm_gr": {"gr": {"prefill_flash_attn_version": policy}}},
-        parallel_config=ParallelConfig(),
-    )
-    monkeypatch.setattr(vllm.config, "get_current_vllm_config_or_none", lambda: config)
-    from vllm_gr.v1.attention.backends.ascend import beam_attn as ascend
-
-    monkeypatch.setattr(
-        ascend, "import_module", lambda path: SimpleNamespace(is_available=lambda: True)
-    )
-    monkeypatch.setattr(
-        beam_attn_gpu,
-        "resolve_prefill_flash_attn_version",
-        lambda *args, **kw: pytest.fail("NPU must not resolve CUDA FA"),
-    )
-    impl = AscendBeamAttentionImpl(16, 128, 128**-0.5, 8, None, None, "auto")
-    assert not hasattr(impl, "prefill_flash_attn_version")
-    assert not hasattr(impl, "vllm_flash_attn_version")
 
 
 pytestmark = pytest.mark.cpu_test

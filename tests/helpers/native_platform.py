@@ -2,15 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 """Native platform objects for host-only GR integration tests."""
 
-from importlib.util import find_spec
-
 import pytest
 from vllm.platforms.interface import Platform, PlatformEnum
-
-requires_native_v1_runner = pytest.mark.skipif(
-    find_spec("vllm.v1.cudagraph_dispatcher") is None,
-    reason="requires the native ModelRunner V1 contract used by Ascend",
-)
 
 
 class VendorNative(Platform):  # type: ignore[misc]

@@ -33,8 +33,16 @@ and the winning tokens.
 
 ### Attention backend selection
 
-The engine resolves the Decode mode once from `gr.npu_decode_execution` and
-loads the matching implementation when it builds the Beam attention layers.
+The engine caches the mode selected by `gr.npu_decode_execution` in its vLLM
+configuration. Each Beam attention layer binds the corresponding operator
+module when the engine constructs it. In the same process, one engine can
+use XAttention while another uses Cascade. Later layers reuse their own
+engine's selection.
+
+The scheduler gives an active Beam batch exclusive ownership of its stage.
+The V2 runner sends frames without a GR stage or retirement to the native
+runner. A Beam Decode frame uses the selected attention module throughout
+the batch.
 
 | Path | When it runs | What it does |
 | --- | --- | --- |
@@ -59,8 +67,9 @@ which gathers the parent rows for all layers and both K and V in one
 operation, so it does not depend on the Decode mode or on the order of the
 parent indices.
 
-On Ascend V2, `gr.npu_xllm_beam_decision` defaults to `true` and prefers
-xLLM operators where eligible. A fixed-width middle Decode step can use
+With XAttention, `gr.npu_xllm_beam_decision` defaults to `true` and enables
+xLLM selection and reorder on eligible steps. Cascade Decode uses the
+standard V2 decision and gather. A fixed-width middle XAttention step can use
 `beam_search_group` at aligned widths up to 128. It passes request-local
 parent indices and prefix sums to `select_unshared_kv` if the largest copy
 fits its 95 KiB buffer per K/V plane. The capacity check uses the full
@@ -160,7 +169,7 @@ for the configured Decode steps.
 FULL replay requires a capture for the batch's request count and input width,
 the session's suffix KV bank bound to that capture, a prompt block table no
 wider than the capture, and a Decode step inside the captured step capacity.
-Ordinary Decode falls back to eager execution when neither PIECEWISE nor
+Beam Decode falls back to eager execution when neither PIECEWISE nor
 FULL replay can serve the step. The runner's graph status counts the miss by
 reason: `graph_disabled`, `cascade`, `shape_miss` or `binding_miss`. A
 User-history KV request that needs a FULL Decode graph fails the stage
@@ -217,20 +226,18 @@ python -m pytest tests/v1/engine/test_unconstrained_beam_npu.py \
   tests/engine/test_sid_stage_config_npu.py \
   tests/ops/test_stage_logits_npu.py \
   tests/entrypoints/beam_search/test_beam_search_input_processor.py \
+  tests/v1/worker/test_sid_stage_loading_npu.py \
+  tests/v1/worker/test_ascend_v2_execution_capacity.py \
+  tests/v1/attention/test_ascend_v2_attention_capabilities.py \
   tests/kernels/test_unconstrained_topk_npu.py \
   tests/kernels/test_sid_stage_topk_npu.py
 ```
 
-The [unconstrained Top-K](../../../tests/kernels/test_unconstrained_topk_npu.py),
-[SID stage Top-K](../../../tests/kernels/test_sid_stage_topk_npu.py) and
-[Ascend attention parity](../../../tests/kernels/test_beam_attn_xllm_parity_npu.py)
-suites exercise the legacy `vllm_gr.ops.npu` selectors and the `beam_attn_npu`
-and `beam_attn_npu_xllm` backends; treat them as reference coverage. The
-standard V2 decision path selects candidates through
-`vllm_gr.ops.npu.candidate_topk` and loads attention from
-`vllm_gr.v1.attention.backends.ascend.xattention` or
-`vllm_gr.v1.attention.backends.ascend.cascade`, so those checks can pass
-while the V2 path regresses. The
+The [unconstrained Top-K](../../../tests/kernels/test_unconstrained_topk_npu.py)
+and [SID stage Top-K](../../../tests/kernels/test_sid_stage_topk_npu.py) tests
+compare Ascend V2 candidate selection with independent references. The
+[attention parity tests](../../../tests/kernels/test_beam_attn_xllm_parity_npu.py)
+compare the V2 XAttention and cascade Decode paths and check graph replay. The
 [full-vocabulary test](../../../tests/e2e/test_onerec_sessions_npu.py) covers
 eager V2 candidate selection and the
 [dynamic Beam test](../../../tests/e2e/test_dynamic_beam_npu.py) checks
