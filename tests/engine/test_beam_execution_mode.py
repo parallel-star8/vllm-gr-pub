@@ -7,7 +7,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from tests.helpers.gr_config import publish_test_limits, test_platform
+from tests.helpers.gr_config import test_platform
 from vllm_gr.config import (
     ConstraintConfig,
     GRConfig,
@@ -37,37 +37,6 @@ def test_v1_requires_native_async() -> None:
     validate_gr_execution_config(config)
     config.device_config = SimpleNamespace(device="npu")
     validate_gr_execution_config(config)
-
-
-def test_v1_npu_startup_routes_to_acl_graph_capture(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from vllm_gr.v1.worker.npu import npu_model_runner_patch
-
-    capture = Mock(return_value=True)
-    monkeypatch.setattr(
-        npu_model_runner_patch,
-        "capture_beam_decode_graph",
-        capture,
-    )
-    GRConfig(
-        beam_max_width=4, beam_worker_decision=True, constraint=ConstraintConfig()
-    ).write_to_vllm_config(
-        worker_vllm_config := SimpleNamespace(
-            additional_config={}, scheduler_config=SimpleNamespace(async_scheduling=True)
-        )
-    )
-    publish_test_limits(worker_vllm_config, "npu")
-    worker = SimpleNamespace(
-        device="npu",
-        model_config=SimpleNamespace(enforce_eager=False),
-        vllm_config=worker_vllm_config,
-    )
-
-    from vllm_gr.v1.worker.npu.npu_beam_stage_runner import capture_ascend_forward
-
-    assert capture_ascend_forward(worker, False)
-    capture.assert_called_once_with(worker)
 
 
 def test_wrong_mode_rejected_before_core_preprocessing() -> None:

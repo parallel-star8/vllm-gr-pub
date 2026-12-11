@@ -78,12 +78,8 @@ for module_name in (
     "vllm_ascend",
     "vllm_musa",
     "vllm_gr.platforms.musa.platform",
-    "vllm_gr.v1.worker.npu.npu_model_runner_patch",
     "vllm_gr.v1.attention.backends.beam_attn_gpu",
-    "vllm_gr.v1.attention.backends.beam_attn_npu",
     "vllm_gr.platforms.ascend.config_compat",
-    "vllm_gr.v1.worker.npu.startup_patch",
-    "vllm_gr.v1.worker.npu.kv_layout_patch",
     "vllm_gr.v1.worker.npu.v2.kv_cache",
     "vllm_gr.v1.worker.npu.v2.runner",
 ):
@@ -211,8 +207,6 @@ import sys
 blocked = (
     "vllm_gr.platforms.ascend.config_compat",
     "vllm_gr.platforms.ascend.spawn_patch",
-    "vllm_gr.v1.worker.npu.startup_patch",
-    "vllm_gr.v1.worker.npu.kv_layout_patch",
     "vllm_gr.v1.worker.npu.v2.kv_cache",
     "vllm_gr.v1.worker.npu.v2.runner",
 )

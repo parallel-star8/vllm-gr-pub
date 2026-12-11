@@ -9,12 +9,6 @@ import pytest
 import torch
 
 from vllm_gr.config import GRConfig
-from vllm_gr.v1.attention.backends.ascend.context import (
-    AscendBeamAttentionContext,
-)
-from vllm_gr.v1.attention.backends.ascend.context import (
-    create_beam_context as create_ascend_context,
-)
 from vllm_gr.v1.attention.backends.cuda.context import CudaBeamAttentionContext
 from vllm_gr.v1.beam.attention_context import BeamAttentionContext
 from vllm_gr.v1.worker.gr_context import (
@@ -67,24 +61,6 @@ def test_cuda_context_owns_stable_all_layer_pointer_tables() -> None:
     assert not hasattr(context, "xllm_block_table_buf")
 
 
-@pytest.mark.parametrize("mode", ["cascade", "xllm"])  # type: ignore[misc]
-def test_ascend_factory_owns_decode_mode_and_fixed_buffers(mode: str) -> None:
-    context = create_ascend_context(runner(mode), GRConfig(beam_max_width=4), max_batch=2)
-    assert isinstance(context, AscendBeamAttentionContext)
-    assert context.decode_mode == mode
-    assert not context.enable_short_suffix_attention
-    assert context.pool_key_ptrs is None
-    pointers = (context.decode_step_1based_buf.data_ptr(), context.xllm_block_table_buf.data_ptr())
-    context.decode_step_1based_buf.fill_(3)
-    context.xllm_block_table_buf.copy_(torch.tensor([1, 0], dtype=torch.int32))
-    assert context.decode_step_1based_buf.tolist() == [3]
-    assert context.xllm_block_table_buf.tolist() == [1, 0]
-    assert pointers == (
-        context.decode_step_1based_buf.data_ptr(),
-        context.xllm_block_table_buf.data_ptr(),
-    )
-
-
 def test_third_context_receives_geometry_and_owns_policy_on_the_same_device() -> None:
     token = object()
 
@@ -114,17 +90,3 @@ def test_graph_diagnostics_delegate_to_the_runner_without_device_selection() -> 
     instance.gr_graph_runtime_stats = lambda: {"vendor_replays": 7}
     stats = get_beam_graph_runtime_stats(SimpleNamespace(model_runner=instance))
     assert stats["vendor_replays"] == 7
-
-
-def test_ascend_diagnostics_keep_existing_report_fields() -> None:
-    from vllm_gr.v1.worker.npu.npu_model_runner_patch import graph_runtime_stats
-
-    instance = runner()
-    instance._gr_npu_beam_graph_shapes = {(2, 4), (1, 4)}
-    instance._beam_graph_fallback_count = 2
-    instance._beam_graph_fallback_reasons = {"unsupported_shape": 2}
-    instance.gr_graph_runtime_stats = lambda: graph_runtime_stats(instance)
-    stats = get_beam_graph_runtime_stats(SimpleNamespace(model_runner=instance))
-    assert stats["captured_shapes"] == [(1, 4), (2, 4)]
-    assert stats["fallbacks"] == 2
-    assert stats["fallback_reasons"] == {"unsupported_shape": 2}

@@ -346,6 +346,7 @@ retired_patches:
   - tests/v1/core/test_gr_plain_hash_chain.py::test_native_prefix_hashes_match_frontend_and_incremental_paths
 - id: GR-PATCH-023
   historical_target: vllm_ascend.worker.model_runner_v1.NPUModelRunner._may_reorder_batch
-  reason: Ascend V2 builds Beam logits and Decode prefix tables in logical session order.
+  reason: Ascend V2 owns Beam input ordering and retires native request slots only after validating the control frame.
   replacement_coverage:
   - tests/v1/worker/test_ascend_v2_execution_capacity.py::test_mixed_prefix_hits_keep_v2_beam_rows_in_session_order
+  - tests/v1/worker/test_ascend_v2_retirement_npu.py

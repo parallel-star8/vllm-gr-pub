@@ -107,3 +107,18 @@ def test_ascend_v2_selector_validates_the_selected_backend(
                 AscendGRPlatform.get_attn_backend_cls(AttentionBackendEnum.CUSTOM, geometry)
             assert path in str(exc.value)
             assert str(exc.value).count(reason) == 1
+
+
+@pytest.mark.l2
+@pytest.mark.parametrize("layout", [None, "NHD", "HND", "LBHNC"])
+def test_backend_pins_ascend_kv_cache_shape(
+    layout: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("vllm_ascend")
+    from vllm import envs
+
+    from vllm_gr.v1.attention.backends.ascend_v2 import AscendBeamAttentionBackend
+
+    monkeypatch.setattr(envs, "VLLM_KV_CACHE_LAYOUT", layout)
+    expected = (2, 8, 2, 128, 64) if layout in ("HND", "LBHNC") else (2, 8, 128, 2, 64)
+    assert AscendBeamAttentionBackend.get_kv_cache_shape(8, 128, 2, 64) == expected

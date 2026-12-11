@@ -21,10 +21,25 @@ from vllm.v1.kv_cache_interface import KVCacheSpec
 from vllm_gr import platforms
 from vllm_gr.config import GRAttentionBackend, GRConfig
 from vllm_gr.platforms.interface import GRPlatform
+from vllm_gr.v1.attention.backends.beam_attn import (
+    BeamAttentionBackend,
+    BeamAttentionImpl,
+)
 
 pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
 
-_BEAM_BACKEND_PATH = "vllm_gr.v1.attention.backends.ascend.beam_attn.AscendBeamAttentionBackend"
+
+class _SeamImpl(BeamAttentionImpl):  # type: ignore[misc]
+    pass
+
+
+class _SeamBackend(BeamAttentionBackend):  # type: ignore[misc]
+    @staticmethod
+    def get_impl_cls() -> type[BeamAttentionImpl]:
+        return _SeamImpl
+
+
+_BEAM_BACKEND_PATH = f"{__name__}._SeamBackend"
 
 
 class _VendorAnswer:
@@ -121,16 +136,12 @@ def test_gr_attention_resolves_under_its_own_cache_key(seam_host: Any) -> None:
     """Three engines share one process and one selector cache. The plain
     engines run no GR code at all; the GR engine differs only in the native
     backend field its Worker wrote."""
-    from vllm_gr.v1.attention.backends.ascend.beam_attn import (
-        AscendBeamAttentionBackend,
-    )
-
     plain, beam = _plain_config(), _beam_config()
     assert _resolve(plain) is dict  # plain engine first
 
     assert platforms.install_gr_platform_on_worker(beam) is True  # GR Worker starts
     assert beam.attention_config.backend is AttentionBackendEnum.CUSTOM
-    assert _resolve(beam) is AscendBeamAttentionBackend
+    assert _resolve(beam) is _SeamBackend
     assert _resolve(plain) is dict  # plain engine after the GR engine
 
     # A GR engine that does not select Beam attention leaves the field alone.
@@ -347,10 +358,8 @@ def test_platform_requires_an_explicit_beam_backend() -> None:
         )
 
 
-@pytest.fixture(params=["cuda", "ascend-shared"])  # type: ignore[misc]
-def attention_family(
-    request: pytest.FixtureRequest, seam_host: Any, monkeypatch: pytest.MonkeyPatch
-) -> Any:
+@pytest.fixture  # type: ignore[misc]
+def attention_family(seam_host: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
     """Validate the shared Beam families without requiring either vendor runtime.
 
     The active Ascend V2 backend extends the vendor class and is covered in
@@ -358,10 +367,8 @@ def attention_family(
     """
     from vllm_gr.v1.attention.backends import beam_attn_gpu
 
-    family = request.param.split("-")[0]
-    name = "Cuda" if family == "cuda" else "Ascend"
-    path = f"vllm_gr.v1.attention.backends.{family}.beam_attn.{name}BeamAttentionBackend"
-    capability = DeviceCapability(8, 9) if family == "cuda" else None
+    path = "vllm_gr.v1.attention.backends.cuda.beam_attn.CudaBeamAttentionBackend"
+    capability = DeviceCapability(8, 9)
     monkeypatch.setattr(type(seam_host), "beam_attention_backend_cls", path)
     monkeypatch.setattr(
         type(seam_host), "get_device_capability", classmethod(lambda cls, device_id=0: capability)

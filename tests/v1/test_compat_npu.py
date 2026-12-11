@@ -21,7 +21,6 @@ def test_import_does_not_load_npu_worker() -> None:
     code = """
 import sys
 import vllm_gr.platforms.ascend.config_compat
-import vllm_gr.v1.worker.npu.startup_patch
 
 for module_name in ("torch_npu", "vllm_ascend", "vllm_ascend.worker.worker"):
     assert module_name not in sys.modules, module_name

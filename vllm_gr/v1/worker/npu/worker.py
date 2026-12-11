@@ -39,6 +39,9 @@ class AscendGRWorker(NPUWorker):
         install_gr_platform_on_worker(self.vllm_config)
 
     def _make_model_runner(self):
+        from vllm_gr.platforms.npu import require_v2_model_runner
+
+        require_v2_model_runner(self.vllm_config)
         gr = GRConfig.from_vllm_config(self.vllm_config)
         if (
             gr.beam_max_width is not None

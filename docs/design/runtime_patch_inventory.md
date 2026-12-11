@@ -325,4 +325,4 @@ installer and no entry in the checked list above.
 | `GR-PATCH-012` | Ascend stage projection weight hooks | Ascend V2 owns graph teardown and projection refresh around native weight updates |
 | `GR-PATCH-018` | `penalties_triton_warmup` | Ascend V2 skips native sampler warmup for Beam-only deployments and keeps it for mixed serving |
 | `GR-PATCH-022` | Prefix-cache hash memoization | Native 0.34 hash chains keep frontend and EngineCore consistent |
-| `GR-PATCH-023` | Ascend V1 `NPUModelRunner._may_reorder_batch` | Ascend V2 selects Prefill logits and assembles Decode prefix tables in Beam session order |
+| `GR-PATCH-023` | Ascend V1 `NPUModelRunner._may_reorder_batch` | Ascend V2 selects Prefill logits and assembles Decode prefix tables in Beam session order. It validates retirement frames before releasing native request slots |

@@ -125,3 +125,4 @@ and [Decode graph requirements](../feature/npu_decode_execution.md#decode-graph-
 | [CUDA runner](../../../vllm_gr/v1/worker/cuda/beam_search_runner.py) | Device updates and session reset. |
 | [Ascend Beam runner](../../../vllm_gr/v1/worker/npu/v2/beam_runner.py) | Stage execution, candidate selection, terminal output and retirement. |
 | [Ascend Beam state](../../../vllm_gr/v1/worker/npu/v2/beam_state.py) | Request-major Beam state with ranked terminal results; suffix KV reorder. |
+| [Ascend Beam decision](../../../vllm_gr/v1/worker/npu/beam_decision.py) | Selects candidates for eligible fixed-width xLLM steps. |

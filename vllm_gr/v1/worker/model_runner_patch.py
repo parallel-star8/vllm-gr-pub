@@ -35,19 +35,14 @@ def close_constraint_backend(runner: object) -> None:
         errors.append(exc)
     backend = getattr(runner, "constraint_backend", None)
     setattr(runner, "constraint_backend", None)
-    projection = getattr(runner, "_gr_npu_stage_projection", None)
-    if projection is not None:
-        cast(Any, runner)._gr_npu_stage_projection = None
     for processor in getattr(runner, "_gr_vocab_slice_processors", ()):
         processor._gr_vocab_slice = None
     setattr(runner, "_gr_vocab_slice_processors", ())
-    # One failing vendor close must not keep the other resources reachable.
-    for resource in (projection, backend):
-        if resource is not None:
-            try:
-                resource.close()
-            except Exception as exc:
-                errors.append(exc)
+    if backend is not None:
+        try:
+            backend.close()
+        except Exception as exc:
+            errors.append(exc)
     if errors:
         raise errors[0]
 
@@ -144,28 +139,12 @@ def make_load_model_with_constraint_backend(
 
             from vllm_gr.constraints.loader import load_constraint_backend
 
-            stage_options = {}
-            if (
-                table_config.backend is ConstraintBackendKind.NPU
-                and gr_config.beam_max_width is not None
-                and gr_config.beam_max_decode_steps <= 3
-            ):
-                from vllm_gr.v1.worker.npu.stage_projection import (
-                    can_install_npu_stage_projection,
-                )
-
-                # Check the loaded model before allocating compact tables.
-                if can_install_npu_stage_projection(self):
-                    stage_options["enable_npu_stage_vocab"] = True
-                    stage_options["stage_lm_head"] = gr_config.deployment.npu_stage_lm_head
             backend = load_constraint_backend(
                 config=table_config,
                 device=getattr(self, "device", None),
                 vocab_size=_runner_vocab_size(self),
                 dtype=getattr(getattr(self, "model_config", None), "dtype", None),
-                # NPU V1 and CUDA V2 opt into batched sampling.
                 max_rows=max_batch * max_rows,
-                **stage_options,
             )
             if backend is None:
                 raise RuntimeError("enabled canonical constraint table loader returned no Backend")
@@ -196,19 +175,6 @@ def make_load_model_with_constraint_backend(
                     # Explicit None also overrides unrelated legacy global settings.
                     processor._gr_vocab_slice = window
                 self._gr_vocab_slice_processors = processors
-            elif (
-                getattr(backend.info, "backend", None) is ConstraintBackendKind.NPU
-                and getattr(backend, "stage_vocab", None) is not None
-            ):
-                # Keep NPU projection imports isolated from CPU/CUDA startup.
-                from vllm_gr.v1.worker.npu.stage_projection import (
-                    install_npu_stage_projection,
-                )
-
-                projection = install_npu_stage_projection(self, backend)
-                if projection is not None:
-                    self._gr_npu_stage_projection = projection
-                    self.model_memory_usage += projection.device_memory_bytes
             from vllm_gr.v1.worker.hot_update import versioned_constraint_table
 
             # Publish only after readiness and runner-specific kernel warmup.
@@ -217,10 +183,6 @@ def make_load_model_with_constraint_backend(
             )
             return result
         except BaseException:
-            projection = getattr(self, "_gr_npu_stage_projection", None)
-            if projection is not None:
-                self._gr_npu_stage_projection = None
-                projection.close()
             if backend is not None:
                 backend.close()
             self.constraint_backend = None

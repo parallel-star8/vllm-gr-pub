@@ -10,9 +10,9 @@ from unittest.mock import Mock
 import pytest
 
 from vllm_gr.config import GRAttentionBackend, GRConfig
-from vllm_gr.v1.attention.backends.ascend.beam_attn import (
-    AscendBeamAttentionBackend,
-    AscendBeamAttentionImpl,
+from vllm_gr.v1.attention.backends.beam_attn import (
+    BeamAttentionBackend,
+    BeamAttentionImpl,
 )
 from vllm_gr.v1.engine import worker_readiness as readiness
 
@@ -35,7 +35,7 @@ def config() -> Any:
 
 
 def _impl() -> Any:
-    impl = object.__new__(AscendBeamAttentionImpl)
+    impl = object.__new__(BeamAttentionImpl)
     impl.decode_mode = "cascade"
     return impl
 
@@ -48,7 +48,7 @@ def worker(value: Any) -> Any:
             _gr_loaded_config=GRConfig.from_vllm_config(value),
             _gr_attention_layers=(
                 SimpleNamespace(
-                    attn_backend=AscendBeamAttentionBackend,
+                    attn_backend=BeamAttentionBackend,
                     impl=_impl(),
                 ),
             ),
@@ -65,7 +65,7 @@ def test_reports_native_autofit_and_loaded_configuration() -> None:
     readiness.validate_worker_readiness(host, [report], expected_workers=1)
     assert report["max_model_len"] == 2048
     assert report["runner"] == "types.SimpleNamespace"
-    assert report["attention_implementations"][0]["impl"].endswith(".AscendBeamAttentionImpl")
+    assert report["attention_implementations"][0]["impl"].endswith(".BeamAttentionImpl")
     assert report["versions"] == readiness._runtime_versions()
 
 
@@ -78,8 +78,8 @@ def test_reports_native_autofit_and_loaded_configuration() -> None:
             "cuda.cascade",
         ),
         (
-            "vllm_gr.v1.attention.backends.ascend.beam_attn.AscendBeamAttentionBackend",
-            "vllm_gr.v1.attention.backends.ascend.beam_attn.AscendBeamAttentionImpl",
+            "vllm_gr.v1.attention.backends.ascend_v2.AscendBeamAttentionBackend",
+            "vllm_gr.v1.attention.backends.ascend_v2.AscendBeamAttentionImpl",
             None,
         ),
     ],
@@ -91,6 +91,8 @@ def test_builtin_attention_report_preserves_class_paths(
 
     value = config()
     instance = worker(value)
+    if ".ascend_v2." in backend_path:
+        pytest.importorskip("vllm_ascend")
     backend = resolve_obj_by_qualname(backend_path)
     instance.model_runner._gr_attention_layers = (
         SimpleNamespace(attn_backend=backend, impl=object.__new__(backend.get_impl_cls())),
@@ -103,7 +105,7 @@ def test_builtin_attention_report_preserves_class_paths(
 
 
 def test_external_attention_report_uses_native_class_name_contract() -> None:
-    class VendorBackend(AscendBeamAttentionBackend):  # type: ignore[misc]
+    class VendorBackend(BeamAttentionBackend):  # type: ignore[misc]
         @classmethod
         def full_cls_name(cls) -> tuple[str, str]:
             return "vendor.attention", "BeamBackend"
@@ -136,7 +138,7 @@ def test_external_attention_report_uses_native_class_name_contract() -> None:
     ],
 )
 def test_worker_rejects_malformed_backend_class_name(name: Any) -> None:
-    class VendorBackend(AscendBeamAttentionBackend):  # type: ignore[misc]
+    class VendorBackend(BeamAttentionBackend):  # type: ignore[misc]
         @classmethod
         def full_cls_name(cls) -> Any:
             return name

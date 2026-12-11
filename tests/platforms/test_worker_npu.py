@@ -84,6 +84,14 @@ with patch("vllm_gr.platforms.ascend.config_compat.install_ascend_config_filter"
            side_effect=lambda cfg: events.append("install_platform")), \\
      patch.object(worker_module.GRConfig, "from_vllm_config", return_value=beam) as config:
     worker = worker_module.AscendGRWorker()
+    worker.vllm_config.use_v2_model_runner = False
+    try:
+        worker._make_model_runner()
+    except ValueError as error:
+        assert "ModelRunner V2" in str(error)
+    else:
+        raise AssertionError("Obsolete runner reached the vendor factory")
+    worker.vllm_config.use_v2_model_runner = True
     worker.init_device()
     assert worker.get_gr_worker_readiness() is worker.model_runner
     assert type(worker).init_device is NativeWorker.init_device

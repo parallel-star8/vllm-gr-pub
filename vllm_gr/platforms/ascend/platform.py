@@ -16,7 +16,6 @@ if TYPE_CHECKING:
     from vllm.v1.executor.abstract import Executor
 
     from vllm_gr.v1.core.user_kv_cache import UserKVGraphPolicy
-    from vllm_gr.v1.worker.prefill_graph_common import BasePrefillGraphRunner
 
 
 class AscendGRPlatform(GRPlatform, NPUPlatform):
@@ -102,11 +101,6 @@ class AscendGRPlatform(GRPlatform, NPUPlatform):
         from .admission import validate_npu_device_config
 
         validate_npu_device_config(GRConfig.from_vllm_config(config), request)
-
-    def get_v1_prefill_graph_runner_cls(self) -> type[BasePrefillGraphRunner]:
-        from vllm_gr.v1.worker.npu.npu_prefill_graph_runner import NPUPrefillGraphRunner
-
-        return NPUPrefillGraphRunner
 
     def validate_user_kv_startup(self, config: VllmConfig) -> None:
         from .user_kv import validate_ascend_user_kv_startup

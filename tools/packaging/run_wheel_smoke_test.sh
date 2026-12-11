@@ -87,15 +87,16 @@ if not origin.is_relative_to(install_dir):
     raise SystemExit(f"vllm_gr imported outside wheel target: {origin}")
 
 # Probe installed module locations without importing hardware implementations.
-worker_package = "vllm_gr.v1.worker"
 for module in (
-    "model_runner_patch",
-    "cuda.gpu_stage_hooks",
-    "cuda.v2.gpu_model_runner_v2_patch",
-    "cuda.v2.gpu_model_runner_v2_resources",
-    "npu.npu_model_runner_patch",
+    "v1.worker.model_runner_patch",
+    "v1.worker.cuda.gpu_stage_hooks",
+    "v1.worker.cuda.v2.gpu_model_runner_v2_patch",
+    "v1.worker.cuda.v2.gpu_model_runner_v2_resources",
+    "v1.worker.npu.v2.runner",
+    "ops.npu.beam_ops",
+    "ops.npu.rec_constrained_topk",
 ):
-    spec = find_spec(f"{worker_package}.{module}")
+    spec = find_spec(f"vllm_gr.{module}")
     if spec is None or not spec.origin or not Path(spec.origin).resolve().is_relative_to(install_dir):
         raise SystemExit(f"worker module missing from installed wheel: {module}")
 

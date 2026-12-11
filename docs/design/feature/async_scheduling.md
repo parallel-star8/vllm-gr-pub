@@ -106,12 +106,13 @@ host preparation overlaps the previous GPU stage.
 ## Validation
 
 The [OneRec scheduler system test](../../../tests/e2e/test_onerec_scheduler_gpu.py)
-covers offline and online execution on the CUDA ModelRunner V2, including retirement
-at result delivery; on Ascend, the
+covers offline and online execution on CUDA ModelRunner V2, including retirement
+at result delivery. On Ascend, the
 [V2 worker tests](../../../tests/v1/worker/test_ascend_v2_execution_capacity.py)
-cover session row order, request-slot release and the rejection of stages that
-miss a required graph, and the
-[dynamic-width](../../../tests/e2e/test_dynamic_beam_npu.py) test covers eager
+check session row order and graph requirements. The
+[retirement tests](../../../tests/v1/worker/test_ascend_v2_retirement_npu.py)
+exercise native slot release and retry after failed cleanup. The
+[dynamic-width test](../../../tests/e2e/test_dynamic_beam_npu.py) covers eager
 and graph execution.
 
 ## Source map
