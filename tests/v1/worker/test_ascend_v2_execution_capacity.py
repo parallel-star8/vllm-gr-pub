@@ -402,6 +402,30 @@ def test_failed_profiling_synchronization_retains_temporary_kv(
     assert layer.kv_cache is original_kv
 
 
+def test_tnd_prefill_buckets_use_the_batched_token_budget() -> None:
+    pytest.importorskip("vllm_ascend")
+    from vllm_gr.v1.worker.npu.v2.acl_graph import AscendGraphManager
+
+    gr = GRConfig(
+        beam_graph_enabled=False,
+        deployment=DeploymentOptions(
+            prefill_graph_enabled=True,
+            prefill_token_buckets=(4, 8, 12, 24, 32),
+            beam_batch_sizes=(4,),
+        ),
+    )
+    config = SimpleNamespace(
+        additional_config={},
+        model_config=SimpleNamespace(max_model_len=8),
+        scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=24),
+    )
+    gr.write_to_vllm_config(config)
+    graph = AscendGraphManager(
+        SimpleNamespace(vllm_config=config, device=torch.device("cpu")), gr, {}
+    )
+    assert graph.buckets == (4, 8, 12, 24)
+
+
 def test_prefill_graph_preserves_legacy_bsnd_bucket() -> None:
     pytest.importorskip("vllm_ascend")
     from vllm_gr.v1.worker.npu.v2.acl_graph import AscendGraphManager
