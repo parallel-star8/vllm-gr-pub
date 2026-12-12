@@ -13,15 +13,14 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from tests.helpers.gr_config import worker_config
-from vllm_gr.config import ConstraintConfig, GRConfig
-from vllm_gr.ops.npu.sid_stage_vocab import (
-    NPUSIDStageVocab,
+from vllm_gr.v1.worker.npu.v2.candidates import (
+    StageVocabulary,
     build_sid_stage_vocab,
     select_sid_stage_candidates,
+    select_unconstrained_candidates,
 )
-from vllm_gr.ops.npu.unconstrained_topk import select_unconstrained_candidates
-from vllm_gr.v1.worker.npu.npu_beam_stage_runner import NPUEagerBeamStageRunner
+
+pytestmark = pytest.mark.cpu_test
 
 
 def _tokenizer(vocabulary: Any) -> Any:
@@ -29,7 +28,7 @@ def _tokenizer(vocabulary: Any) -> Any:
 
 
 @pytest.fixture
-def stage_vocab() -> NPUSIDStageVocab:
+def stage_vocab() -> StageVocabulary:
     # Name order, numeric SID order, and global tokenizer-ID order differ.
     return build_sid_stage_vocab(
         _tokenizer(
@@ -60,8 +59,8 @@ def test_tokenizer_maps_accept_unequal_sizes_and_noncontiguous_ids(
     }
     vocab = build_sid_stage_vocab(_tokenizer(entries), 31, "cpu")
     assert vocab.full_vocab_size == 31 and vocab.vocab_size == max(counts)
-    assert vocab.stage_token_counts == counts
-    assert vocab.device_memory_bytes == 8 * sum(counts)
+    assert tuple(t.numel() for t in vocab.stage_token_ids) == counts
+    assert sum(t.nbytes for t in vocab.stage_token_ids) == 8 * sum(counts)
     for actual, candidates, count in zip(vocab.stage_token_ids, ids_by_stage, counts, strict=True):
         assert actual.dtype == torch.int64 and actual.device.type == "cpu"
         assert actual.tolist() == sorted(candidates[:count])
@@ -87,13 +86,13 @@ def test_sid_matching_is_exact_and_uses_tokenizer_ids() -> None:
 @pytest.mark.parametrize(
     "mutation,match",
     [
-        ({"<s_a_1>": 3}, "share ID"),
-        ({"<s_a_2>": 9}, "share ID"),
-        ({"<s_a_01>": 8}, "duplicate numeric index"),
-        ({"<s_a_2>": -1}, "invalid model vocabulary ID"),
-        ({"<s_a_2>": 11}, "invalid model vocabulary ID"),
-        ({"<s_a_2>": True}, "invalid model vocabulary ID"),
-        ({"<s_a_2>": 2.0}, "invalid model vocabulary ID"),
+        ({"<s_a_1>": 3}, "duplicate SID"),
+        ({"<s_a_2>": 9}, "duplicate SID"),
+        ({"<s_a_01>": 8}, "duplicate SID"),
+        ({"<s_a_2>": -1}, "invalid token ID"),
+        ({"<s_a_2>": 11}, "invalid token ID"),
+        ({"<s_a_2>": True}, "invalid token ID"),
+        ({"<s_a_2>": 2.0}, "invalid token ID"),
     ],
 )
 def test_invalid_sid_maps_fail_before_device_allocation(
@@ -110,7 +109,7 @@ def test_invalid_sid_maps_fail_before_device_allocation(
 @pytest.mark.parametrize("missing", ["a", "b", "c"])
 def test_all_three_sid_families_are_required(missing: str) -> None:
     entries = {f"<s_{family}_0>": index for index, family in enumerate("abc") if family != missing}
-    with pytest.raises(ValueError, match="no tokens for families"):
+    with pytest.raises(ValueError, match="all three families"):
         build_sid_stage_vocab(_tokenizer(entries), 8, "cpu")
 
 
@@ -127,7 +126,7 @@ def test_invalid_tokenizer_interfaces_are_rejected(tokenizer: Any) -> None:
 
 
 def test_stage_topk_uses_global_id_ties_and_all_stage_tokens_in_denominator(
-    stage_vocab: NPUSIDStageVocab,
+    stage_vocab: StageVocabulary,
 ) -> None:
     logits = torch.full((1, 19), 1000.0)
     logits[:, [2, 6, 9]] = torch.tensor([1.0, 2.0, 2.0])
@@ -146,7 +145,7 @@ def test_stage_topk_uses_global_id_ties_and_all_stage_tokens_in_denominator(
 @pytest.mark.parametrize("stage", [0, 1, 2])
 @pytest.mark.parametrize("top_k", [1, 3, 8])
 def test_compact_and_full_head_stage_mask_are_equivalent_and_padding_is_excluded(
-    stage_vocab: NPUSIDStageVocab,
+    stage_vocab: StageVocabulary,
     stage: int,
     top_k: int,
 ) -> None:
@@ -169,7 +168,7 @@ def test_compact_and_full_head_stage_mask_are_equivalent_and_padding_is_excluded
 
 
 def test_stage_normalization_is_explicitly_different_from_full_vocabulary(
-    stage_vocab: NPUSIDStageVocab,
+    stage_vocab: StageVocabulary,
 ) -> None:
     # SB has only token 11, so its stage probability is one. Generic Beam
     # normalizes across all 19 equal logits and assigns probability 1/19.
@@ -183,7 +182,7 @@ def test_stage_normalization_is_explicitly_different_from_full_vocabulary(
 
 @pytest.mark.parametrize("compact", [False, True])
 def test_nonfinite_stage_logits_and_missing_candidates_are_explicit(
-    stage_vocab: NPUSIDStageVocab,
+    stage_vocab: StageVocabulary,
     compact: bool,
 ) -> None:
     full = torch.ones(3, 19)
@@ -211,7 +210,7 @@ def test_nonfinite_stage_logits_and_missing_candidates_are_explicit(
 
 @pytest.mark.parametrize("compact", [False, True])
 def test_tiny_temperature_preserves_stage_maxima_ties_and_padding(
-    stage_vocab: NPUSIDStageVocab, compact: bool
+    stage_vocab: StageVocabulary, compact: bool
 ) -> None:
     full = torch.full((3, 19), 1e9)
     full[:, [3, 15]] = torch.tensor([[2.0, 1.0], [2.0, 2.0], [float("nan"), float("inf")]])
@@ -238,7 +237,7 @@ def test_tiny_temperature_preserves_stage_maxima_ties_and_padding(
 
 
 def test_sid_selection_never_reads_device_values_on_host(
-    stage_vocab: NPUSIDStageVocab, monkeypatch: pytest.MonkeyPatch
+    stage_vocab: StageVocabulary, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     logits = torch.zeros(2, 19)
     temperature = torch.ones(1)
@@ -254,90 +253,16 @@ def test_sid_selection_never_reads_device_values_on_host(
 
 
 @pytest.mark.parametrize("stage", [-1, 3, True, None])
-def test_invalid_sid_stage_indices_fail(stage_vocab: NPUSIDStageVocab, stage: Any) -> None:
-    with pytest.raises(ValueError, match="SID stage_index"):
+def test_invalid_sid_stage_indices_fail(stage_vocab: StageVocabulary, stage: Any) -> None:
+    with pytest.raises(ValueError, match="SID stage index"):
         select_sid_stage_candidates(torch.zeros(1, 19), torch.ones(1), 2, stage, stage_vocab)
 
 
 @pytest.mark.parametrize("shape,compact", [((1, 2), False), ((1, 19), True), ((19,), False)])
 def test_unexpected_sid_logits_shapes_fail(
-    stage_vocab: NPUSIDStageVocab, shape: tuple[int, ...], compact: bool
+    stage_vocab: StageVocabulary, shape: tuple[int, ...], compact: bool
 ) -> None:
     with pytest.raises(ValueError):
         select_sid_stage_candidates(
             torch.zeros(shape), torch.ones(1), 2, 0, stage_vocab, compact_logits=compact
         )
-
-
-def _runner(
-    stage_vocab: NPUSIDStageVocab | None, *, enabled: bool = True, projection: Any = None
-) -> Any:
-    runner = object.__new__(NPUEagerBeamStageRunner)
-    runner.worker = SimpleNamespace(
-        vllm_config=worker_config(
-            GRConfig(
-                beam_sid_stage_vocab=enabled,
-                constraint=ConstraintConfig(),
-                beam_worker_decision=True,
-            )
-        ),
-        _gr_npu_sid_stage_vocab=stage_vocab,
-        _gr_npu_stage_projection=projection,
-    )
-    runner.pending_plan = SimpleNamespace(
-        execution=SimpleNamespace(num_execution_rows=1, candidate_top_k=3, stage_index=1)
-    )
-    return runner
-
-
-def test_runner_applies_sid_semantics_with_full_head_when_projection_is_disabled(
-    stage_vocab: NPUSIDStageVocab,
-) -> None:
-    runner = _runner(stage_vocab)
-    logits = torch.zeros(1, 19)
-    logits[:, 0] = 1000  # Unrelated text token must never enter SID selection.
-    result = runner._select_unconstrained_candidates(
-        logits, SimpleNamespace(beam_params=SimpleNamespace(temperature=0.0))
-    )
-    assert result.token_ids.tolist() == [[11, 0, 0]]
-    assert result.valid_mask.tolist() == [[True, False, False]]
-    assert result.logprobs[0, 0] == 0
-
-
-def test_runner_requires_loaded_sid_maps() -> None:
-    with pytest.raises(RuntimeError, match="loaded tokenizer stage maps"):
-        _runner(None)._select_unconstrained_candidates(
-            torch.zeros(1, 19), SimpleNamespace(beam_params=SimpleNamespace(temperature=0.0))
-        )
-
-
-@pytest.mark.parametrize("projection", [None, SimpleNamespace(closed=True)])
-def test_runner_rejects_narrow_logits_without_active_projection(
-    stage_vocab: NPUSIDStageVocab, projection: Any
-) -> None:
-    with pytest.raises(RuntimeError, match="unsupported compact logits"):
-        _runner(stage_vocab, projection=projection)._select_unconstrained_candidates(
-            torch.zeros(1, 3), SimpleNamespace(beam_params=SimpleNamespace(temperature=0.0))
-        )
-
-
-def test_runner_accepts_known_compact_projection(stage_vocab: NPUSIDStageVocab) -> None:
-    runner = _runner(stage_vocab, projection=SimpleNamespace(closed=False))
-    result = runner._select_unconstrained_candidates(
-        torch.tensor([[1.0, 9999.0, 9999.0]]),
-        SimpleNamespace(beam_params=SimpleNamespace(temperature=0.0)),
-    )
-    assert result.token_ids.tolist() == [[11, 0, 0]]
-    assert result.logprobs[0, 0] == 0
-
-
-def test_sid_maps_do_not_change_generic_unconstrained_mode(stage_vocab: NPUSIDStageVocab) -> None:
-    logits = torch.zeros(1, 19)
-    logits[:, 0] = 1000
-    result = _runner(stage_vocab, enabled=False)._select_unconstrained_candidates(
-        logits, SimpleNamespace(beam_params=SimpleNamespace(temperature=0.0))
-    )
-    assert result.token_ids[0, 0] == 0 and result.valid_mask[0, 0]
-
-
-pytestmark = pytest.mark.cpu_test

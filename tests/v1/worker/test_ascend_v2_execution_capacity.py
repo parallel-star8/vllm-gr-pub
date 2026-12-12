@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 
 from contextlib import nullcontext
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import Mock
@@ -64,6 +65,7 @@ def test_mixed_prefix_hits_keep_v2_beam_rows_in_session_order(
     assert output.req_ids == ("cold", "warm")
     assert output.logits is logits
     assert forward.call_args.args[:3] == ((12, 13, 20, 21, 22), (2, 3, 0, 1, 2), (4, 1))
+    assert forward.call_args.args[3].slot_mapping.tolist() == [24, 25, 42, 43, 44]
     assert beam._prompt_block_rows == ((21, 22), (11, 12))
     assert beam._decode_block_table is not None
     assert beam._decode_block_table.tolist() == [[21, 22], [11, 12]]
@@ -699,7 +701,10 @@ def test_native_finished_ids_leave_inflight_beam_for_retirement(
     beam.pending = None
     runner._gr_pending_stage_sample = False
     retirement = SimpleNamespace(
-        total_num_scheduled_tokens=0, **{GR_RETIRE_OUTPUT_ATTR: GRRetireMetadata("beam", 4, 1)}
+        total_num_scheduled_tokens=0,
+        num_scheduled_tokens={},
+        finished_req_ids={"beam"},
+        **{GR_RETIRE_OUTPUT_ATTR: GRRetireMetadata("beam", 4, 1)},
     )
     output = runner.execute_model(retirement)
     assert getattr(output, GR_RETIRE_RESULT_ATTR).released
@@ -802,7 +807,7 @@ def test_ascend_projection_keeps_model_compute_logits_overrides(
     from vllm import config as vllm_config
     from vllm.model_executor.models.qwen2 import Qwen2ForCausalLM
 
-    from vllm_gr.v1.worker.npu import stage_projection
+    from vllm_gr.v1.worker.npu.v2 import stage_projection
     from vllm_gr.v1.worker.npu.v2.execution import AscendBeamRuntime
 
     class NormalizedModel(Qwen2ForCausalLM):  # type: ignore[misc]
@@ -1026,9 +1031,229 @@ def test_ascend_user_kv_rejection_drains_already_issued_stages() -> None:
     runner.execute_step.assert_called_once()
     runner.synchronize.assert_not_called()
 
-    retirement = SimpleNamespace(total_num_scheduled_tokens=0)
+    retirement = SimpleNamespace(
+        total_num_scheduled_tokens=0, num_scheduled_tokens={}, finished_req_ids={session}
+    )
     setattr(retirement, GR_RETIRE_OUTPUT_ATTR, GRRetireMetadata(session, 1, 0))
     output = execution.retire(retirement)
     assert getattr(output, GR_RETIRE_RESULT_ATTR).released
     runner.synchronize.assert_called_once()
     execution.assert_drained()
+
+
+@pytest.mark.parametrize("budget", [7, 8, 16])  # type: ignore[misc]
+def test_constraint_capacity_survives_reload_and_covers_admitted_widths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, budget: int
+) -> None:
+    from tests.helpers.npu import require_npu
+
+    require_npu()
+    import msgspec
+
+    from tests.helpers.beam_requests import make_multi_batch_request
+    from tests.helpers.gr_config import table_constraint, worker_config
+    from vllm_gr.v1.beam.admission import validate_beam_batch
+    from vllm_gr.v1.worker.npu.v2.execution import AscendBeamRuntime
+
+    gr = GRConfig(beam_max_width=4, constraint=table_constraint(max_top_k=4))
+    config = worker_config(gr)
+    config.model_config = SimpleNamespace(
+        get_vocab_size=lambda: 16,
+        enforce_eager=True,
+        dtype=torch.float16,
+    )
+    config.scheduler_config = SimpleNamespace(
+        max_num_seqs=4, max_num_active_seqs=4, max_num_batched_tokens=budget
+    )
+    native = SimpleNamespace(vllm_config=config, device=torch.device("npu"))
+    runtime = AscendBeamRuntime(native, gr)
+    capacities = []
+
+    def load(table: Any, *, max_rows: int, **kwargs: Any) -> SimpleNamespace:
+        capacities.append(max_rows)
+        return SimpleNamespace(
+            info=SimpleNamespace(max_rows=max_rows, table_metadata=SimpleNamespace(trie_count=1)),
+            close=Mock(),
+        )
+
+    monkeypatch.setattr(runtime, "_load_constraint_backend", load)
+    monkeypatch.setattr(runtime, "_can_project_stage_logits", lambda: False)
+    runtime.initialize()
+    try:
+        table = tmp_path / "new-table"
+        table.write_bytes(b"replacement")
+        runtime.constraint_backend.reload(str(table), "next")
+        assert capacities == [budget, budget]
+        request = make_multi_batch_request()
+        limits = SimpleNamespace(max_decode_rows=budget, device_type="npu")
+        for widths in ((4, 2, 1), (1, 2, 4)):
+            request = msgspec.structs.replace(
+                request,
+                beam_params=msgspec.structs.replace(
+                    request.beam_params, dynamic_beam_widths=widths
+                ),
+            )
+            rows = len(request.items) * max(widths[:-1])
+            if rows <= capacities[-1]:
+                validate_beam_batch(request, limits)
+            else:
+                with pytest.raises(ValueError, match="physical tokens"):
+                    validate_beam_batch(request, limits)
+    finally:
+        runtime.close()
+
+
+@pytest.mark.npu_test  # type: ignore[misc]
+@pytest.mark.l2  # type: ignore[misc]
+def test_npu_worker_reports_v2_graph_stats() -> None:
+    pytest.importorskip("vllm_ascend")
+    from vllm_gr.v1.worker.npu.worker import AscendGRWorker
+
+    beam = SimpleNamespace(graph_statistics=lambda: {"full_dispatches": 3})
+    worker = SimpleNamespace(model_runner=SimpleNamespace(_gr_ascend_beam=beam))
+    assert AscendGRWorker.get_gr_beam_graph_runtime_stats(worker) == {"full_dispatches": 3}
+
+
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "computed,blocks,count,error",
+    [
+        (-1, [0, 1], 4, "complete uncached"),
+        (4, [0, 1], 1, "complete uncached"),
+        (2, [0, 1], 1, "complete uncached"),
+        (2, [0], 2, "Insufficient reserved"),
+        (2, [0, 32], 2, "Invalid KV block"),
+        (2, [-1, 1], 2, "Invalid KV block"),
+    ],
+)
+def test_invalid_prefill_rejects_before_cache_update(
+    computed: int, blocks: list[int], count: int, error: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("vllm_ascend")
+    from vllm_gr.v1.worker.npu.v2.execution import AscendBeamRuntime
+
+    ids = [1, 2, 3, 4]
+    new = SimpleNamespace(
+        req_id="bad",
+        prefill_token_ids=ids,
+        prompt_token_ids=ids,
+        replay_start=0,
+        num_computed_tokens=computed,
+        block_ids=(blocks,),
+    )
+    frame = SimpleNamespace(
+        finished_req_ids={"ordinary"},
+        scheduled_new_reqs=[new],
+        scheduled_cached_reqs=SimpleNamespace(req_ids=()),
+        num_scheduled_tokens={"bad": count},
+        total_num_scheduled_tokens=count,
+    )
+    runtime = AscendBeamRuntime(
+        SimpleNamespace(vllm_config=object(), device=torch.device("cpu")), None
+    )
+    owner = object()
+    runtime.requests["ordinary"] = owner
+    cache = SimpleNamespace(block_size=2, num_blocks=32, apply_scheduler_updates=Mock())
+    monkeypatch.setattr(runtime, "kv_cache", cache)
+    forward = Mock()
+    monkeypatch.setattr(runtime, "_forward", forward)
+    with pytest.raises(ValueError, match=error):
+        runtime.execute_step(frame, decode_token_ids={})
+    assert runtime.requests == {"ordinary": owner}
+    cache.apply_scheduler_updates.assert_not_called()
+    forward.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", ["tokenizer", "mapping", "projection"])  # type: ignore[misc]
+def test_sid_load_failure_does_not_publish_partial_runtime(
+    failure: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pytest.importorskip("vllm_ascend")
+    import vllm.tokenizers
+
+    from vllm_gr.config import ConstraintConfig
+    from vllm_gr.v1.worker.npu.v2.execution import AscendBeamRuntime
+
+    gr = GRConfig(
+        constraint=ConstraintConfig(),
+        beam_max_width=2,
+        beam_max_decode_steps=3,
+        beam_worker_decision=True,
+        beam_sid_stage_vocab=True,
+    )
+    vocab = {"<s_a_0>": 1, "<s_b_0>": 2, "<s_c_0>": 3}
+    if failure == "mapping":
+        del vocab["<s_a_0>"]
+    tokenizer = None if failure == "tokenizer" else SimpleNamespace(get_vocab=lambda: vocab)
+    model = SimpleNamespace(hf_config=SimpleNamespace(vocab_size=4))
+    config = SimpleNamespace(
+        model_config=model,
+        scheduler_config=SimpleNamespace(
+            max_num_seqs=2, max_num_active_seqs=2, max_num_batched_tokens=16
+        ),
+    )
+
+    def get_model() -> Any:
+        raise RuntimeError("projection model unavailable")
+
+    runtime = AscendBeamRuntime(
+        SimpleNamespace(vllm_config=config, get_model=get_model, device=torch.device("npu")), gr
+    )
+    monkeypatch.setattr(vllm.tokenizers, "cached_tokenizer_from_config", lambda _: tokenizer)
+    monkeypatch.setattr(runtime, "_can_project_stage_logits", lambda: True)
+    error = {
+        "tokenizer": "requires the model tokenizer",
+        "mapping": "all three families",
+        "projection": "projection model unavailable",
+    }[failure]
+    with pytest.raises((ValueError, RuntimeError), match=error):
+        runtime.initialize()
+    assert (
+        runtime.beam_execution is runtime.constraint_backend is runtime.candidate_workspace is None
+    )
+    assert runtime.beam_workspace is None
+    runtime.close()
+
+
+def test_kernel_weight_reload_refreshes_serving_projection() -> None:
+    pytest.importorskip("vllm_ascend")
+    from tests.helpers.npu import require_npu
+    from vllm_gr.v1.worker.npu.v2.beam_runner import AscendBeamExecution
+    from vllm_gr.v1.worker.npu.v2.candidates import ProjectedConstraintBackend
+    from vllm_gr.v1.worker.npu.v2.runner import AscendGRModelRunner
+
+    require_npu()
+    runner = cast(Any, object.__new__(AscendGRModelRunner))
+    head = torch.nn.Linear(2, 8, device="npu").requires_grad_(False)
+    head.weight.zero_()
+    head.bias.zero_()
+    runner.model = torch.nn.Module()
+    runner.model.lm_head = head
+    runner.model.logits_processor = SimpleNamespace(scale=1.0, soft_cap=None)
+    runner.vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(quantization=None), load_config=object(), lora_config=None
+    )
+    runner.pooling_runner = runner.encoder_cache = runner.speculator = runner.lora_config = None
+    ids = tuple(torch.tensor(pair, device="npu") for pair in ((1, 5), (0, 4), (3, 7)))
+    catalog = SimpleNamespace(
+        stage_vocab=SimpleNamespace(vocab_size=2, stage_token_ids=ids),
+        info=SimpleNamespace(table_metadata=SimpleNamespace(vocab_size=8)),
+    )
+    backend = ProjectedConstraintBackend(catalog, runner.model, project=False)
+    beam = AscendBeamExecution(runner, GRConfig(), {"stage_lm_head": True}, backend)
+    runner._gr_ascend_beam = SimpleNamespace(beam_execution=beam, graph_manager=None)
+    runner._gr_ready = True
+    hidden = torch.eye(2, device="npu")
+    before = backend.stage_projection
+    assert before is not None
+    torch.testing.assert_close(before.compute_logits(hidden, 0), torch.zeros_like(hidden))
+
+    weights = torch.arange(16, device="npu", dtype=torch.float32).view(8, 2)
+    bias = torch.arange(8, device="npu", dtype=torch.float32) + 1
+    runner.reload_weights(iter([("lm_head.weight", weights), ("lm_head.bias", bias)]), None, False)
+
+    assert runner._gr_ready
+    expected = torch.nn.functional.linear(hidden, weights, bias)
+    for stage, token_ids in enumerate(ids):
+        actual = backend.stage_projection.compute_logits(hidden, stage)
+        torch.testing.assert_close(actual, expected.index_select(1, token_ids))

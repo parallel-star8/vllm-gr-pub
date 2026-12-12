@@ -36,11 +36,12 @@ def select_unconstrained_candidates(
     rows, vocab_size = logits.shape
     if type(top_k) is not int or top_k < 1:
         raise ValueError("top_k must be positive")
+    if temperatures.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+        raise TypeError("temperatures must be float16, bfloat16, or float32")
     if (
         temperatures.device != logits.device
         or temperatures.ndim != 1
         or temperatures.numel() not in (1, rows)
-        or temperatures.dtype not in (torch.float16, torch.bfloat16, torch.float32)
     ):
         raise ValueError("temperatures must be one or one per row on logits.device")
 
@@ -95,6 +96,10 @@ def build_sid_stage_vocab(
     tokenizer: Any, vocab_size: int, device: torch.device | str
 ) -> StageVocabulary:
     """Build independent SA, SB, SC maps from the model tokenizer."""
+    if type(vocab_size) is not int or vocab_size <= 0:
+        raise ValueError("SID stage vocabulary requires a positive model vocab_size")
+    if not callable(getattr(tokenizer, "get_vocab", None)):
+        raise TypeError("SID stage vocabulary requires tokenizer.get_vocab()")
     vocabulary = tokenizer.get_vocab()
     if not isinstance(vocabulary, Mapping):
         raise TypeError("tokenizer.get_vocab() must return a mapping")
@@ -132,7 +137,7 @@ def select_sid_stage_candidates(
     workspace: CandidateWorkspace | None = None,
 ) -> ConstraintOutput:
     """Normalize over the entire current SID family, excluding projection padding."""
-    if stage_index not in (0, 1, 2):
+    if type(stage_index) is not int or stage_index not in (0, 1, 2):
         raise ValueError("SID stage index must be 0, 1, or 2")
     ids = stage_vocab.stage_token_ids[stage_index]
     width = stage_vocab.vocab_size if compact_logits else stage_vocab.full_vocab_size

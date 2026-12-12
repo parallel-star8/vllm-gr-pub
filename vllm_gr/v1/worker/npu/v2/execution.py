@@ -216,7 +216,7 @@ class AscendBeamRuntime:
     def _can_project_stage_logits(self) -> bool:
         from vllm_gr.ops.sliced_logits import uses_direct_qwen_logits
 
-        from ..stage_projection import supported_projection_parts
+        from .stage_projection import supported_projection_parts
 
         parts = supported_projection_parts(self.native)
         if parts is None:

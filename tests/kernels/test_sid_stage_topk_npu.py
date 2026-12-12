@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from vllm_gr.ops.npu.sid_stage_vocab import (
+from vllm_gr.v1.worker.npu.v2.candidates import (
     build_sid_stage_vocab,
     select_sid_stage_candidates,
 )
@@ -157,3 +157,57 @@ def test_npu_tiny_temperature_preserves_sid_ties_and_excludes_projection_padding
     torch.testing.assert_close(scores[1, :2], torch.full((2,), -math.log(2)))
     assert torch.isneginf(scores[~valid]).all()
     assert not torch.isnan(scores).any()
+
+
+@pytest.mark.l2
+def test_candidate_workspace_reuse_across_full_vocab_and_sid(npu_device: torch.device) -> None:
+    from tests.helpers.npu_candidate_reference import (
+        select_unconstrained_candidates as reference,
+    )
+    from vllm_gr.ops.npu.candidate_topk import CandidateWorkspace
+    from vllm_gr.v1.worker.npu.v2.candidates import select_unconstrained_candidates
+
+    vocab_size = 4101  # Exercise two full-vocabulary tiles and single-tile SID selections.
+    workspace = CandidateWorkspace(4, vocab_size, 8, npu_device)
+    entries = {"<s_a_0>": 2, "<s_a_1>": 4099, "<s_b_0>": 4, "<s_c_0>": 7, "<s_c_1>": 30}
+    maps = build_sid_stage_vocab(SimpleNamespace(get_vocab=lambda: entries), vocab_size, npu_device)
+    generator = torch.Generator().manual_seed(37)
+    for stage, rows, top_k, compact in (
+        (None, 4, 8, False),
+        (0, 1, 3, False),
+        (1, 3, 1, True),
+        (2, 2, 4, True),
+        (None, 4, 5, False),
+    ):
+        logits = torch.randn(rows, vocab_size, generator=generator)
+        if rows > 1:
+            logits[-1].fill_(-torch.inf)
+        temperatures = torch.arange(1, rows + 1, dtype=torch.float32)
+        if stage is None:
+            expected = reference(logits, temperatures, top_k)
+            actual = select_unconstrained_candidates(
+                logits.to(npu_device), temperatures.to(npu_device), top_k, workspace=workspace
+            )
+            expected_ids = expected.token_ids
+        else:
+            ids = maps.stage_token_ids[stage].cpu()
+            selected = logits.index_select(1, ids)
+            expected = reference(selected, temperatures, top_k)
+            expected_ids = torch.where(expected.valid_mask, ids[expected.token_ids.long()], 0).int()
+            if compact:
+                logits = torch.nn.functional.pad(
+                    selected, (0, maps.vocab_size - ids.numel()), value=1e4
+                )
+            actual = select_sid_stage_candidates(
+                logits.to(npu_device),
+                temperatures.to(npu_device),
+                top_k,
+                stage,
+                maps,
+                compact_logits=compact,
+                workspace=workspace,
+            )
+        assert actual.logprobs.data_ptr() == workspace.probs.data_ptr()
+        torch.testing.assert_close(actual.token_ids.cpu(), expected_ids)
+        torch.testing.assert_close(actual.valid_mask.cpu(), expected.valid_mask)
+        torch.testing.assert_close(actual.logprobs.cpu(), expected.logprobs, rtol=1e-5, atol=2e-5)
