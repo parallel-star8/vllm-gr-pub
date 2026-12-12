@@ -10,7 +10,10 @@ import math
 import pytest
 import torch
 
-from vllm_gr.ops.npu.unconstrained_topk import select_unconstrained_candidates
+from tests.helpers.npu_candidate_reference import (
+    select_unconstrained_candidates as reference_select,
+)
+from vllm_gr.v1.worker.npu.v2.candidates import select_unconstrained_candidates
 
 pytestmark = pytest.mark.npu_test
 
@@ -44,6 +47,10 @@ def test_npu_topk_matches_independent_host_enumeration(
     logits = storage[:, :vocab]
     logits.copy_(host)
     actual = select_unconstrained_candidates(logits, temperatures.to(npu_device), top_k)
+    reference = reference_select(logits, temperatures.to(npu_device), top_k)
+    torch.testing.assert_close(actual.token_ids, reference.token_ids)
+    torch.testing.assert_close(actual.valid_mask, reference.valid_mask)
+    torch.testing.assert_close(actual.logprobs, reference.logprobs, rtol=1e-5, atol=2e-5)
     ids, scores, masks = (
         actual.token_ids.cpu(),
         actual.logprobs.cpu(),

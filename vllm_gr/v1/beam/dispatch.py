@@ -278,7 +278,9 @@ class GRDispatchSession:
     capacity: GRExecutionCapacity
 
 
-def validate_dispatch_session(scheduler_output: Any) -> GRDispatchSession:
+def validate_dispatch_session(
+    scheduler_output: Any, *, trie_count: int | None = None
+) -> GRDispatchSession:
     """Validate the stage-invariant half of a GR dispatch.
 
     These facts cannot change between the Prefill and Decode stages of one
@@ -325,7 +327,7 @@ def validate_dispatch_session(scheduler_output: Any) -> GRDispatchSession:
         raise ValueError(f"GR requires W in [1, {MAX_BEAM_WIDTH}] and valid generation params")
     if m.session_init is not None:
         request = m.session_init
-        validate_dispatch_request(request)
+        validate_dispatch_request(request, trie_count=trie_count)
         if (
             m.kind is not GRStageKind.PREFILL
             or request.protocol_version != BEAM_BATCH_PROTOCOL_VERSION

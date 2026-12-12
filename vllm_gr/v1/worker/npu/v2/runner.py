@@ -16,6 +16,7 @@ from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 from vllm_gr.v1.beam.dispatch import (
     GR_RETIRE_OUTPUT_ATTR,
     GR_STAGE_OUTPUT_ATTR,
+    GRRetireMetadata,
     GRStageMetadata,
 )
 from vllm_gr.v1.worker import gr_gc
@@ -36,6 +37,7 @@ class AscendGRModelRunner(NPUModelRunner):
     _gr_ascend_beam: AscendBeamRuntime
     _gr_pending_stage_sample: bool | Exception
     _gr_failed_stage_owner: tuple[str, int | None] | None = None
+    _gr_last_native_retirement: GRRetireMetadata | None = None
     _gr_ready: bool
 
     def load_model(self, *args: Any, **kwargs: Any) -> None:
@@ -96,8 +98,11 @@ class AscendGRModelRunner(NPUModelRunner):
         if retirement is not None:
             require_gr_runner(self)
             assert beam is not None
-            self.finish_requests(scheduler_output)
             result = beam.retire(scheduler_output)
+            if self._gr_last_native_retirement != retirement:
+                # Record success only after native cleanup, so failures can retry.
+                self.finish_requests(scheduler_output)
+                self._gr_last_native_retirement = retirement
             if isinstance(self._gr_pending_stage_sample, Exception) and (
                 self._gr_failed_stage_owner == (retirement.session_id, retirement.owner_generation)
             ):

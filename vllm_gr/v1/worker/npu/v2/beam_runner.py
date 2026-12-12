@@ -9,7 +9,6 @@ from vllm.v1.outputs import ModelRunnerOutput
 
 from vllm_gr.constraints.backend import ConstraintMetadata
 from vllm_gr.v1.attention.backends.ascend.decode import engine_mode
-from vllm_gr.v1.attention.backends.ascend_v2 import BeamDecodeMetadata
 from vllm_gr.v1.beam.batch_contracts import (
     BEAM_BATCH_PROTOCOL_VERSION,
     BeamBatchFailure,
@@ -19,6 +18,7 @@ from vllm_gr.v1.beam.dispatch import (
     GR_RETIRE_OUTPUT_ATTR,
     GR_RETIRE_RESULT_ATTR,
     GR_STAGE_OUTPUT_ATTR,
+    GRRetireMetadata,
     GRRetireResult,
     GRStageKind,
     validate_dispatch_session,
@@ -151,7 +151,10 @@ class AscendBeamExecution:
         )
 
     def execute(self, frame):
-        from vllm_gr.constraints.versioned_table import VersionedConstraintTable
+        from vllm_gr.constraints.versioned_table import (
+            VersionedConstraintTable,
+            current_backend,
+        )
 
         if self._failed:
             raise RuntimeError("Failed GR stage requires retirement")
@@ -159,7 +162,11 @@ class AscendBeamExecution:
             raise RuntimeError("GR terminal output must be consumed before a new stage")
         if self.pending is not None:
             raise RuntimeError("GR sample must consume the previous stage")
-        session = self.session or validate_dispatch_session(frame)
+        session = self.session
+        if session is None:
+            backend = current_backend(self.constraint_backend)
+            trie_count = backend.info.table_metadata.trie_count if backend is not None else 1
+            session = validate_dispatch_session(frame, trie_count=trie_count)
         (metadata,) = validate_dispatch_step(frame, session, previous=self.previous)
         view = BeamBatchExecutionView.from_stage_metadata(metadata)
         if self.session is None:
@@ -172,7 +179,7 @@ class AscendBeamExecution:
             # EngineCore can have already issued work for the same owner.
             # Acknowledge its stages in order without submitting device work.
             self.pending = metadata, view, None
-            return None
+            return
         try:
             if metadata.kind is GRStageKind.PREFILL:
                 if metadata.session_init is None:
@@ -202,7 +209,7 @@ class AscendBeamExecution:
             else:
                 logits = self._decode(frame, metadata, view)
             self.pending = metadata, view, logits
-            return None
+            return
         except UserKVGraphReplayRejected as error:
             self._rejected_stage = (
                 metadata.dispatch_id,
@@ -214,7 +221,7 @@ class AscendBeamExecution:
                 ),
             )
             self.pending = metadata, view, None
-            return None
+            return
         except BaseException:
             self._failed = True
             raise
@@ -330,6 +337,8 @@ class AscendBeamExecution:
             step_tensor = self._decode_step_tensor
             assert self._beam_slots is not None
             beam_slots = self._beam_slots[:batch]
+        from vllm_gr.v1.attention.backends.ascend_v2 import BeamDecodeMetadata
+
         attn = BeamDecodeMetadata(
             table,
             self._prefix_lens,
@@ -599,8 +608,14 @@ class AscendBeamExecution:
 
     def retire(self, frame):
         metadata = getattr(frame, GR_RETIRE_OUTPUT_ATTR)
-        if frame.total_num_scheduled_tokens or getattr(frame, GR_STAGE_OUTPUT_ATTR, None):
-            raise ValueError("Retirement must not contain model work")
+        if (
+            not isinstance(metadata, GRRetireMetadata)
+            or frame.total_num_scheduled_tokens
+            or frame.num_scheduled_tokens
+            or getattr(frame, GR_STAGE_OUTPUT_ATTR, None)
+            or metadata.session_id not in frame.finished_req_ids
+        ):
+            raise ValueError("Invalid Ascend retirement control frame")
         if metadata != self.last_retirement:
             terminal = self._terminal_pending
             if terminal is not None:
@@ -639,6 +654,7 @@ class AscendBeamExecution:
     def close(self):
         if self.session is not None or self._terminal_pending is not None:
             self._release()
+        self.sid_vocab = None
         self._terminal_host_buffer = None
         self._terminal_copy_stream = None
         if self.projection is not None:
