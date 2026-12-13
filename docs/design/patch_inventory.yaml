@@ -132,38 +132,20 @@ patches:
   risk: critical
   contract: null
   removal_condition: vLLM exposes stable grouped request, control-message, and routing hooks
-- id: GR-PATCH-008
-  scope: core
-  backend_id: null
-  owner: vllm_gr/v1/engine/wire.py
-  installer: vllm_gr.v1.engine.wire.register_engine_core_request_types
-  activation: frontend and EngineCore installers require the GR wire values
-  validator_or_test:
-  - vllm_gr.v1.engine.wire.validate_request_types_patch
-  - tests/contract/test_engine_core_protocol_contracts.py
-  process_roles:
-  - api_server
-  - engine_core
-  target: vllm.v1.engine.EngineCoreRequestType
-  risk: critical
-  contract: engine-wire-values
-  removal_condition: stable upstream messages carry grouped Beam operations without Enum mutation
 - id: GR-PATCH-009
   scope: core
   backend_id: null
-  owner: vllm_gr/v1/engine/core.py, core_socket.py, engine_core_patch.py, and hot_update.py
+  owner: vllm_gr/v1/engine/factory.py, process.py, gr_engine_core.py, and requests.py
   shared_helpers: vllm_gr/v1/engine/user_kv_init.py
-  installer: vllm_gr.v1.engine.engine_core_patch.apply_engine_core_request_patches
-  activation: the shared EngineCore plan, including the sanitized NPU child entrypoint, detects incomplete request
-    dispatch or Trie-capacity initialization. The constructor checks opt-in User KV settings before native startup.
-    Before accepting requests it verifies actual Worker readiness, including the concrete Backend/Impl classes and
-    resolved decode modes without an execution binding. After readiness and native KV validation, it binds Ascend
-    B=1 history with the live Ascend V2 TND Prefill bounds and xllm Beam Decode FULL shapes.
-    Hot-update utilities remain independent of the optional management listener.
-    Native pause rejects clearing the KV cache while keeping active GR sessions, before changing pause state.
+  installer: vllm_gr.v1.engine.factory.install_gr_core_factories
+  activation: Native client factories and the native manager construction binding select owned GR Core classes
+    for Beam or CUSTOM attention. Ordinary engines retain native Core classes. The GR child owns a typed
+    independent submission decoder and socket adapter; native output waiting remains inherited.
+    Static config and Worker readiness checks precede READY. User KV binds only after native KV validation.
   validator_or_test:
-  - vllm_gr.v1.engine.engine_core_patch.validate_engine_core_request_group
-  - vllm_gr.v1.engine.engine_core_patch.validate_engine_core_entrypoint_patch
+  - vllm_gr.v1.engine.factory.validate_gr_core_factories
+  - tests/v1/engine/test_gr_core_construction.py
+  - tests/contract/test_engine_core_protocol_contracts.py
   - tests/v1/engine/test_gr_async_scheduler.py
   - tests/v1/engine/test_gr_pause_resume.py
   - tests/v1/engine/test_async_scheduling_scheduler.py
@@ -176,39 +158,14 @@ patches:
   - tests/sidecar/test_management.py
   - tests/platforms/test_worker_readiness.py
   process_roles:
+  - main
+  - api_server
   - engine_core
-  target: vllm.v1.engine.core.EngineCoreProc and EngineCore.service_status/pause/resume/reload_trie,
-    with pause_scheduler on EngineCore and EngineCoreProc
+  target: EngineCoreClient.make_client/make_async_mp_client and engine.utils.CoreEngineProcManager
   risk: critical
   contract: engine-core-signatures
   removal_condition: vLLM exposes stable control-message, request-dispatch, and named management utility extension
     points
-- id: GR-PATCH-010
-  scope: core
-  backend_id: null
-  owner: vllm_gr/v1/core/sched/scheduler_patch.py and beam_async_scheduler.py
-  shared_helpers: vllm_gr/v1/core/sched/beam_session.py, vllm_gr/v1/beam/dispatch.py, vllm_gr/v1/core/user_kv_cache.py
-  installer: vllm_gr.v1.core.sched.scheduler_patch.apply_scheduler_patch
-  activation: the EngineCore patch plan detects a missing schedule or update_from_output wrapper.
-    The Beam scheduler lifecycle supplies computed blocks and reclaims idle history during native allocation.
-    If unused pages of the warm hit prevent a first Prefill allocation, it can replan once for cold Prefill.
-    It publishes history after Worker retirement and preserves directory pins on failed native resets.
-  validator_or_test:
-  - vllm_gr.v1.core.sched.scheduler_patch.validate_scheduler_patch
-  - tests/v1/engine/test_gr_async_scheduler.py
-  - tests/patch/test_patch_initialization.py::test_scheduler_plan_repairs_partial_install
-  - tests/v1/core/test_user_kv_cache.py
-  - tests/v1/engine/test_gr_async_scheduler.py::test_user_kv_native_prefill_admission_restores_methods_on_failure
-  - tests/v1/engine/test_gr_async_scheduler.py::test_user_kv_idle_eviction_retries_native_allocation_without_owner
-  - tests/v1/engine/test_gr_async_scheduler.py::test_user_kv_full_history_pressure_retries_once_or_releases_owner
-  - tests/v1/engine/test_gr_async_scheduler.py::test_user_kv_reset_waits_for_managed_session_retirement
-  process_roles:
-  - engine_core
-  target: Scheduler.schedule, Scheduler.update_from_output and Scheduler.reset_prefix_cache in vllm.v1.core.sched.scheduler,
-    with schedule-scoped KVCacheManager.allocate_slots and KVCacheManager.get_computed_blocks
-  risk: critical
-  contract: scheduler-contract
-  removal_condition: explicit upstream scheduler metadata hooks carry grouped Beam state
 - id: GR-PATCH-015
   scope: core
   backend_id: null
@@ -253,7 +210,7 @@ patches:
   installer: vllm_gr.platforms.ascend.config_compat.apply_engine_core_config_sanitizer and install_ascend_config_filter
   activation: NPU engine configuration and AscendGRWorker construction;
     repair native config caller bindings even when the sanitizer is installed; entrypoint re-asserted on every create_engine_config
-    call and initializes the shared EngineCore plan before native construction
+    call. The owned GR process entry initializes vendor configuration directly before native construction
   validator_or_test:
   - tests/v1/test_compat_npu.py::test_ascend_config_filter_preserves_engine_identity_and_gr_config
   - tests/v1/test_compat_npu.py::test_ascend_config_filter_restores_mapping_on_native_failure
@@ -349,3 +306,20 @@ retired_patches:
   reason: Ascend V2 builds Beam logits and Decode prefix tables in logical session order.
   replacement_coverage:
   - tests/v1/worker/test_ascend_v2_execution_capacity.py::test_mixed_prefix_hits_keep_v2_beam_rows_in_session_order
+- id: GR-PATCH-010
+  historical_target: native Scheduler lifecycle methods and per-step queue/KV method replacements
+  reason: Select importable GR scheduler subclasses through scheduler_cls; keep native classes and queue objects intact
+  replacement_coverage:
+  - tests/config/test_scheduler_selection.py
+  - tests/v1/core/test_gr_waiting_queues.py
+  - tests/v1/core/test_gr_policy_queue.py
+  - tests/v1/core/test_gr_kv_cache_manager.py
+  - tests/v1/engine/test_gr_async_scheduler.py
+  - tests/v1/engine/test_async_scheduling_scheduler.py
+  - tests/patch/test_patch_initialization.py::test_engine_patch_plan_keeps_native_scheduler_classes_unchanged
+- id: GR-PATCH-008
+  historical_target: vllm.v1.engine.EngineCoreRequestType
+  reason: A separate GR Enum owns the independent submission kind; native Enum members are not mutated
+  replacement_coverage:
+  - tests/contract/test_engine_core_protocol_contracts.py
+  - tests/v1/engine/test_engine_core_codec.py

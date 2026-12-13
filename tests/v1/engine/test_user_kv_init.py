@@ -4,10 +4,12 @@
 """User KV validation before Worker startup and binding after readiness."""
 
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import Mock, call
 
 import pytest
 import torch
+from vllm.v1.engine.core import EngineCore as NativeEngineCore
 from vllm.v1.kv_cache_interface import FullAttentionSpec
 
 from tests.helpers.ascend_platform import AscendGRPlatform
@@ -18,7 +20,7 @@ from vllm_gr.engine import arg_utils
 from vllm_gr.platforms.interface import GRPlatform, UnspecifiedGRPlatform
 from vllm_gr.v1.engine import worker_readiness
 from vllm_gr.v1.engine.core import loaded_constraint_trie_count
-from vllm_gr.v1.engine.engine_core_patch import make_patched_engine_init
+from vllm_gr.v1.engine.gr_engine_core import GREngineCore
 from vllm_gr.v1.engine.user_kv_init import init_user_kv_cache
 
 pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
@@ -59,7 +61,7 @@ def _invalid_runtime(reason: str) -> tuple[SimpleNamespace, GRPlatform]:
 
 
 @pytest.fixture
-def engine() -> SimpleNamespace:
+def engine() -> Any:
     spec = FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=32, dtype=torch.float16)
     scheduler = SimpleNamespace(
         cache_config=SimpleNamespace(block_size=16),
@@ -69,11 +71,13 @@ def engine() -> SimpleNamespace:
             kv_cache_config=SimpleNamespace(kv_cache_groups=[SimpleNamespace(kv_cache_spec=spec)]),
         ),
     )
-    return SimpleNamespace(
+    core = object.__new__(GREngineCore)
+    core.__dict__.update(
         vllm_config=_runtime(),
         scheduler=scheduler,
         model_executor=SimpleNamespace(collective_rpc=Mock(), shutdown=Mock()),
     )
+    return core
 
 
 def _native_init(engine: SimpleNamespace, vllm_config: SimpleNamespace) -> None:
@@ -106,8 +110,9 @@ def test_user_kv_engine_rejects_static_config_before_native_init(
     def native_init(_owner: SimpleNamespace, vllm_config: SimpleNamespace) -> None:
         pytest.fail("invalid User KV settings reached native Worker startup")
 
+    monkeypatch.setattr(NativeEngineCore, "__init__", native_init)
     with pytest.raises(ValueError, match=message):
-        make_patched_engine_init(native_init)(SimpleNamespace(), vllm_config=runtime)
+        GREngineCore(vllm_config=runtime)
 
 
 def test_user_kv_init_accepts_ascend_normalized_config(
@@ -122,7 +127,8 @@ def test_user_kv_init_accepts_ascend_normalized_config(
         return [_CAPTURES] if method == _GRAPH_RPC else [1]
 
     engine.model_executor.collective_rpc.side_effect = rpc
-    make_patched_engine_init(_native_init)(engine, engine.vllm_config)
+    monkeypatch.setattr(NativeEngineCore, "__init__", _native_init)
+    GREngineCore.__init__(engine, engine.vllm_config)
 
     assert engine.model_executor.collective_rpc.call_args_list == [
         call(_GRAPH_RPC),
@@ -185,8 +191,9 @@ def test_user_kv_engine_shutdown_after_graph_probe_failure(
     monkeypatch.setattr(worker_readiness, "verify_engine_backend_readiness", ready)
     engine.model_executor.collective_rpc.return_value = reports
 
+    monkeypatch.setattr(NativeEngineCore, "__init__", _native_init)
     with pytest.raises(ValueError, match=message):
-        make_patched_engine_init(_native_init)(engine, engine.vllm_config)
+        GREngineCore.__init__(engine, engine.vllm_config)
 
     ready.assert_called_once_with(engine)
     engine.model_executor.collective_rpc.assert_called_once_with(_GRAPH_RPC)
@@ -204,7 +211,8 @@ def test_disabled_user_kv_keeps_standard_engine_startup(
     monkeypatch.setattr(worker_readiness, "verify_engine_backend_readiness", ready)
     engine.model_executor.collective_rpc.return_value = [1]
 
-    make_patched_engine_init(_native_init)(engine, engine.vllm_config)
+    monkeypatch.setattr(NativeEngineCore, "__init__", _native_init)
+    GREngineCore.__init__(engine, engine.vllm_config)
 
     discover.assert_not_called()
     ready.assert_called_once_with(engine)

@@ -37,7 +37,7 @@ def _guard(call: Any, *args: Any) -> Any:
         return call(*args)
     except ValueError as error:
         return {"ok": False, "error": str(error), "error_type": "invalid"}
-    except Exception as error:
+    except Exception as error:  # noqa: BLE001 - utility errors are an explicit response
         return {"ok": False, "error": str(error), "error_type": "reload_failed"}
 
 
@@ -104,14 +104,3 @@ def _reload_trie(core: Any, path: str, version: str) -> dict[str, Any]:
 
 def reload_trie(core: Any, path: str, version: str) -> Any:
     return _guard(_reload_trie, core, path, version)
-
-
-def install_core_hot_update_hooks(core_cls: type) -> None:
-    """Expose individual utility methods without changing the Core execution loop."""
-    for name, method in {
-        "service_status": service_status,
-        "pause": pause,
-        "resume": resume,
-        "reload_trie": reload_trie,
-    }.items():
-        setattr(core_cls, name, method)

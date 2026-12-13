@@ -11,7 +11,7 @@ def is_npu_platform() -> bool:
     """Return whether the active vLLM platform is NPU."""
     try:
         from vllm.platforms import current_platform
-    except Exception:
+    except Exception:  # noqa: BLE001 - platform discovery may be unavailable during imports
         return False
     return getattr(current_platform, "device_type", None) == "npu"
 
@@ -90,12 +90,6 @@ def _sanitize_engine_core_entry(
         _run_engine_core_patch_func as ascend_entry,
     )
 
-    # This NPU entry replaces the generic GR process wrapper. Repair the
-    # child's Core capabilities before native initialization begins; applying
-    # them from NPUWorker.init_device is too late for this Core's __init__.
-    from vllm_gr.patch import initialize_engine_core_beam_patches
-
-    initialize_engine_core_beam_patches()
     return ascend_entry(*args, dp_rank=dp_rank, local_dp_rank=local_dp_rank, **kwargs)
 
 
@@ -103,8 +97,8 @@ def apply_engine_core_config_sanitizer(engine_core_proc_cls: Any) -> int:
     """Wrap the EngineCore entrypoint to strip GR keys before Ascend init.
 
     Re-asserted on every create_engine_config: each EngineArgs round-trip
-    re-runs load_general_plugins, which reinstalls vllm-gr's generic
-    run_engine_core wrapper (and vllm-ascend's) over this sanitizer. Checking
+    re-runs load_general_plugins, which reinstalls the vendor entrypoint
+    over this configuration sanitizer. Checking
     identity rather than a one-shot flag keeps the sanitizer outermost across
     multiple engines in one process.
     """

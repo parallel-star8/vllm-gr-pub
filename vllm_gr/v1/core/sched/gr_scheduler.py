@@ -1,21 +1,33 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
-
-"""Install the GR session lifecycle on the native vLLM scheduler."""
+"""GR session lifecycle on explicit native asynchronous scheduler subclasses."""
 
 from __future__ import annotations
 
-from functools import wraps
+from collections.abc import Iterable
+from typing import TYPE_CHECKING, Any
 
-from vllm.logger import init_logger
+from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 
-logger = init_logger(__name__)
-_SCHEDULER_PATCH_MARKER = "_vllm_gr_beam_scheduler_patch"
-_SCHEDULER_UPDATE_PATCH_MARKER = "_vllm_gr_update_from_output_patch"
+from vllm_gr.config import GRConfig
+from vllm_gr.config.execution import validate_gr_execution_config
+from vllm_gr.v1.beam.batch_contracts import GRAdmissionError
+from vllm_gr.v1.beam.dispatch import GR_STAGE_OUTPUT_ATTR
+from vllm_gr.v1.core.gr_kv_cache_manager import GRKVCacheManager
+from vllm_gr.v1.core.sched import beam_async_scheduler as gr_sessions
+
+if TYPE_CHECKING:
+    from vllm.config import VllmConfig
+    from vllm.v1.core.sched.output import SchedulerOutput
+    from vllm.v1.core.sched.scheduler import Scheduler as _SchedulerBase
+    from vllm.v1.engine import EngineCoreOutputs
+    from vllm.v1.outputs import ModelRunnerOutput
+    from vllm.v1.request import Request, RequestStatus
+else:
+    _SchedulerBase = object
+
 _GR_FINALIZING_IDS_ATTR = "_gr_v1_finalizing_request_ids"
 _GR_NATIVE_UPDATE_IDS_ATTR = "_gr_v1_native_update_request_ids"
-_GR_RESET_PREFIX_CACHE_PATCH_MARKER = "_vllm_gr_v1_reset_prefix_cache"
-_GR_SCHEDULE_PATCH_DEPTH_ATTR = "_vllm_gr_schedule_patch_depth"
 
 
 def _expand_gr_abort_request_ids(scheduler, request_ids, finished_status):
@@ -78,206 +90,6 @@ def _sync_gr_sessions_after_native_finish(scheduler, finished_requests, finished
         from vllm_gr.v1.core.sched.beam_async_scheduler import _drain_resources
 
         _drain_resources(scheduler, session)
-
-
-def _patch_scheduler_reset_prefix_cache(scheduler_cls) -> None:
-    original_reset = scheduler_cls.reset_prefix_cache
-    if getattr(original_reset, _GR_RESET_PREFIX_CACHE_PATCH_MARKER, False):
-        return
-
-    @wraps(original_reset)
-    def patched_reset_prefix_cache(self, *args, **kwargs):
-        from vllm_gr.v1.core.sched.beam_async_scheduler import reset_gr_prefix_cache
-
-        reset_running_requests = kwargs.get("reset_running_requests", args[0] if args else False)
-        return reset_gr_prefix_cache(
-            self,
-            lambda: original_reset(self, *args, **kwargs),
-            reset_running_requests=reset_running_requests,
-        )
-
-    setattr(patched_reset_prefix_cache, _GR_RESET_PREFIX_CACHE_PATCH_MARKER, True)
-    scheduler_cls.reset_prefix_cache = patched_reset_prefix_cache
-
-
-def apply_scheduler_patch():
-    """Install the native scheduler hooks for Beam dispatch and completion."""
-    from vllm.v1.core.sched.scheduler import Scheduler
-
-    from vllm_gr.config import GRConfig
-    from vllm_gr.v1.beam.batch_contracts import GRAdmissionError
-    from vllm_gr.v1.beam.dispatch import GR_STAGE_OUTPUT_ATTR
-    from vllm_gr.v1.core.sched.beam_async_scheduler import (
-        _prepare_gr_session,
-        _register_gr_session,
-        has_gr_cleanup_work,
-        install_gr_scheduler_methods,
-    )
-
-    install_gr_scheduler_methods(Scheduler)
-
-    if not getattr(Scheduler.has_requests, "_gr_retirement_work", False):
-        original_has_requests = Scheduler.has_requests
-
-        @wraps(original_has_requests)
-        def has_requests(self):
-            return original_has_requests(self) or has_gr_cleanup_work(self)
-
-        setattr(has_requests, "_gr_retirement_work", True)
-        Scheduler.has_requests = has_requests
-
-    if not getattr(Scheduler.add_request, "_vllm_gr_v1_add_request", False):
-        original_add_request = Scheduler.add_request
-
-        @wraps(original_add_request)
-        def patched_add_request(self, request):
-            batch_request = getattr(request, "gr_batch_request", None)
-            if (
-                batch_request is None
-                and GRConfig.from_vllm_config(self.vllm_config).deployment.beam_only
-            ):
-                raise GRAdmissionError("gr.beam_only accepts only GR Beam requests")
-            sessions = getattr(self, "_gr_v1_sessions", {})
-            if (batch_request is None and sessions) or (
-                batch_request is not None
-                and any(
-                    getattr(r, "gr_batch_request", None) is None for r in self.requests.values()
-                )
-            ):
-                raise GRAdmissionError(
-                    "Asynchronous scheduling requests cannot mix with ordinary or legacy Beam requests"
-                )
-            if batch_request is not None:
-                member_index = getattr(request, "gr_batch_member_index", None)
-                matching_indices = tuple(
-                    index
-                    for index, item in enumerate(batch_request.items)
-                    if item.request.request_id == request.request_id
-                )
-                if len(matching_indices) != 1 or (
-                    member_index is not None
-                    and (type(member_index) is not int or member_index != matching_indices[0])
-                ):
-                    raise GRAdmissionError("native request does not match its GR batch member")
-                if request.request_id in self.requests:
-                    raise GRAdmissionError(f"GR request already exists: {request.request_id}")
-                session = sessions.get(batch_request.batch_id)
-                if session is not None:
-                    if session.request is not batch_request:
-                        raise GRAdmissionError(
-                            f"GR session already exists: {batch_request.batch_id}"
-                        )
-                    return original_add_request(self, request)
-                # The caller supplied the complete immutable batch. Validate
-                # it once before publishing the first native member; the core
-                # handles every member synchronously before it can schedule.
-                duplicate_id = next(
-                    (
-                        item.request.request_id
-                        for item in batch_request.items
-                        if item.request.request_id in self.requests
-                    ),
-                    None,
-                )
-                if duplicate_id is not None:
-                    raise GRAdmissionError(f"GR request already exists: {duplicate_id}")
-                session = _prepare_gr_session(self, batch_request)
-                result = original_add_request(self, request)
-                _register_gr_session(self, session)
-                return result
-            return original_add_request(self, request)
-
-        setattr(patched_add_request, "_vllm_gr_v1_add_request", True)
-        Scheduler.add_request = patched_add_request
-
-    if not getattr(Scheduler.finish_requests, "_vllm_gr_v1_finish_requests", False):
-        original_finish_requests = Scheduler.finish_requests
-
-        @wraps(original_finish_requests)
-        def patched_finish_requests(self, request_ids, finished_status):
-            request_ids = _expand_gr_abort_request_ids(self, request_ids, finished_status)
-            result = original_finish_requests(self, request_ids, finished_status)
-            _sync_gr_sessions_after_native_finish(self, result, finished_status)
-            return result
-
-        setattr(patched_finish_requests, "_vllm_gr_v1_finish_requests", True)
-        Scheduler.finish_requests = patched_finish_requests
-
-    _patch_scheduler_reset_prefix_cache(Scheduler)
-    _patch_scheduler_update_from_output(Scheduler)
-
-    if getattr(Scheduler.schedule, _SCHEDULER_PATCH_MARKER, False):
-        return
-
-    _original_schedule = Scheduler.schedule
-
-    @wraps(_original_schedule)
-    def patched_schedule(self, throttle_prefills: bool = False):
-        # Some platform plugins replace Scheduler with a subclass whose
-        # schedule() delegates to super().schedule(). If both implementations
-        # were patched, that produces nested GR wrappers around one native
-        # scheduling pass. Only the outermost wrapper may apply admission and
-        # annotate the SchedulerOutput; the inner wrapper must preserve the
-        # subclass' normal super() chain without processing the output twice.
-        schedule_patch_depth = getattr(self, _GR_SCHEDULE_PATCH_DEPTH_ATTR, 0)
-        if schedule_patch_depth:
-            return _original_schedule(self, throttle_prefills=throttle_prefills)
-
-        # Cache only real prompt KV for V1: generated tokens are device-owned
-        # placeholders. Ordinary requests retain native cache semantics.
-        original_cache_blocks = self.kv_cache_manager.coordinator.cache_blocks
-        cached_patch = getattr(self, "_gr_cache_blocks_patch", None)
-        if cached_patch is None or cached_patch[0] is not original_cache_blocks:
-
-            def cache_prompt_blocks(request, num_computed_tokens):
-                if getattr(request, "gr_batch_request", None) is not None:
-                    num_computed_tokens = min(num_computed_tokens, request.num_prompt_tokens)
-                return original_cache_blocks(request, num_computed_tokens)
-
-            cached_patch = (original_cache_blocks, cache_prompt_blocks)
-            self._gr_cache_blocks_patch = cached_patch
-        self.kv_cache_manager.coordinator.cache_blocks = cached_patch[1]
-        from vllm_gr.v1.core.sched.beam_async_scheduler import (
-            attach_gr_retirement,
-            gr_admission,
-        )
-
-        setattr(self, _GR_SCHEDULE_PATCH_DEPTH_ATTR, schedule_patch_depth + 1)
-        try:
-            with gr_admission(self):
-                output = _original_schedule(self, throttle_prefills=throttle_prefills)
-
-            gr_stages = {}
-            sessions = getattr(self, "_gr_v1_sessions", {})
-            request_sessions = getattr(self, "_gr_v1_request_sessions", {})
-            scheduled_session_ids = dict.fromkeys(
-                request_sessions[req_id]
-                for req_id in output.num_scheduled_tokens
-                if req_id in request_sessions
-            )
-            for session_id in scheduled_session_ids:
-                session = sessions.get(session_id)
-                if session is None:
-                    continue
-                metadata = self.attach_gr_stage_metadata(output, session)
-                if metadata is not None:
-                    gr_stages[session_id] = metadata
-            setattr(output, GR_STAGE_OUTPUT_ATTR, gr_stages)
-            attach_gr_retirement(self, output)
-            return output
-        finally:
-            try:
-                self.kv_cache_manager.coordinator.cache_blocks = original_cache_blocks
-            finally:
-                if schedule_patch_depth:
-                    setattr(self, _GR_SCHEDULE_PATCH_DEPTH_ATTR, schedule_patch_depth)
-                else:
-                    delattr(self, _GR_SCHEDULE_PATCH_DEPTH_ATTR)
-
-    Scheduler.schedule = patched_schedule
-    setattr(Scheduler.schedule, _SCHEDULER_PATCH_MARKER, True)
-    Scheduler._patched_for_beam_requests = True
-    logger.debug("Scheduler.schedule patched for beam-requests propagation.")
 
 
 def _find_gr_output(result, request_id):
@@ -470,15 +282,132 @@ def _finalize_ready_gr_session(scheduler, result, session) -> None:
     _close_gr_session(scheduler, session)
 
 
-def _patch_scheduler_update_from_output(scheduler_cls) -> None:
-    """Consume V1 stage/retirement receipts and publish the terminal batch result."""
-    if getattr(scheduler_cls.update_from_output, _SCHEDULER_UPDATE_PATCH_MARKER, False):
-        return
+class GRSchedulerMixin(_SchedulerBase):
+    """Own GR admission and completion without mutating native scheduler classes."""
 
-    _original_update = scheduler_cls.update_from_output
+    vllm_config: VllmConfig
+    kv_cache_manager: GRKVCacheManager
+    requests: dict[str, Request]
+    _gr_trie_count: int
 
-    @wraps(_original_update)
-    def patched_update_from_output(self, scheduler_output, model_runner_output, *args, **kwargs):
+    add_gr_session = gr_sessions.add_gr_session
+    can_issue_gr_stage = gr_sessions.can_issue_gr_stage
+    attach_gr_stage_metadata = gr_sessions.attach_gr_stage_metadata
+    update_gr_from_output = gr_sessions.update_gr_from_output
+    finish_gr_session = gr_sessions.finish_gr_session
+    abort_gr_session = gr_sessions.abort_gr_session
+    release_gr_session = gr_sessions.release_gr_session
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        config = args[0] if args else kwargs.get("vllm_config")
+        if config is not None:
+            validate_gr_execution_config(config)
+        super().__init__(*args, **kwargs)
+        self.kv_cache_manager = GRKVCacheManager.wrap(self.kv_cache_manager)
+
+    def has_requests(self) -> bool:
+        return super().has_requests() or gr_sessions.has_gr_cleanup_work(self)
+
+    def add_request(self, request: Request) -> None:
+        batch_request = getattr(request, "gr_batch_request", None)
+        if (
+            batch_request is None
+            and GRConfig.from_vllm_config(self.vllm_config).deployment.beam_only
+        ):
+            raise GRAdmissionError("gr.beam_only accepts only GR Beam requests")
+        sessions = getattr(self, "_gr_v1_sessions", {})
+        if (batch_request is None and sessions) or (
+            batch_request is not None
+            and any(getattr(r, "gr_batch_request", None) is None for r in self.requests.values())
+        ):
+            raise GRAdmissionError(
+                "Asynchronous scheduling requests cannot mix with ordinary or legacy Beam requests"
+            )
+        if batch_request is not None:
+            member_index = getattr(request, "gr_batch_member_index", None)
+            matching_indices = tuple(
+                index
+                for index, item in enumerate(batch_request.items)
+                if item.request.request_id == request.request_id
+            )
+            if len(matching_indices) != 1 or (
+                member_index is not None
+                and (type(member_index) is not int or member_index != matching_indices[0])
+            ):
+                raise GRAdmissionError("native request does not match its GR batch member")
+            if request.request_id in self.requests:
+                raise GRAdmissionError(f"GR request already exists: {request.request_id}")
+            session = sessions.get(batch_request.batch_id)
+            if session is not None:
+                if session.request is not batch_request:
+                    raise GRAdmissionError(f"GR session already exists: {batch_request.batch_id}")
+                return super().add_request(request)
+            # The caller supplied the complete immutable batch. Validate
+            # it once before publishing the first native member; the core
+            # handles every member synchronously before it can schedule.
+            duplicate_id = next(
+                (
+                    item.request.request_id
+                    for item in batch_request.items
+                    if item.request.request_id in self.requests
+                ),
+                None,
+            )
+            if duplicate_id is not None:
+                raise GRAdmissionError(f"GR request already exists: {duplicate_id}")
+            session = gr_sessions._prepare_gr_session(self, batch_request)
+            super().add_request(request)
+            gr_sessions._register_gr_session(self, session)
+            return
+        return super().add_request(request)
+
+    def finish_requests(
+        self, request_ids: str | Iterable[str] | None, finished_status: RequestStatus
+    ) -> list[Request]:
+        request_ids = _expand_gr_abort_request_ids(self, request_ids, finished_status)
+        result = super().finish_requests(request_ids, finished_status)
+        _sync_gr_sessions_after_native_finish(self, result, finished_status)
+        return result
+
+    def reset_prefix_cache(
+        self, reset_running_requests: bool = False, reset_connector: bool = False
+    ) -> bool:
+        native_reset = super().reset_prefix_cache
+        return gr_sessions.reset_gr_prefix_cache(
+            self,
+            lambda: native_reset(
+                reset_running_requests=reset_running_requests, reset_connector=reset_connector
+            ),
+            reset_running_requests=reset_running_requests,
+        )
+
+    def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
+        manager = self.kv_cache_manager
+        with manager.prompt_cache_scope():
+            with gr_sessions.gr_admission(self):
+                output = super().schedule(throttle_prefills=throttle_prefills)
+            gr_stages = {}
+            sessions = getattr(self, "_gr_v1_sessions", {})
+            request_sessions = getattr(self, "_gr_v1_request_sessions", {})
+            scheduled_session_ids = dict.fromkeys(
+                request_sessions[req_id]
+                for req_id in output.num_scheduled_tokens
+                if req_id in request_sessions
+            )
+            for session_id in scheduled_session_ids:
+                session = sessions.get(session_id)
+                if session is None:
+                    continue
+                metadata = self.attach_gr_stage_metadata(output, session)
+                if metadata is not None:
+                    gr_stages[session_id] = metadata
+            setattr(output, GR_STAGE_OUTPUT_ATTR, gr_stages)
+            gr_sessions.attach_gr_retirement(self, output)
+            return output
+
+    def update_from_output(
+        self, scheduler_output: SchedulerOutput, model_runner_output: ModelRunnerOutput
+    ) -> dict[int, EngineCoreOutputs]:
         from vllm_gr.v1.beam.dispatch import GR_STAGE_OUTPUT_ATTR
         from vllm_gr.v1.core.sched.beam_async_scheduler import consume_gr_retirement
 
@@ -522,9 +451,7 @@ def _patch_scheduler_update_from_output(scheduler_cls) -> None:
                         request.num_in_flight_tokens -= num_tokens
                 result = {}
             else:
-                result = _original_update(
-                    self, scheduler_output, model_runner_output, *args, **kwargs
-                )
+                result = super().update_from_output(scheduler_output, model_runner_output)
         finally:
             native_update_ids.difference_update(added_update_ids)
             if not native_update_ids:
@@ -556,15 +483,6 @@ def _patch_scheduler_update_from_output(scheduler_cls) -> None:
 
         return result
 
-    setattr(patched_update_from_output, _SCHEDULER_UPDATE_PATCH_MARKER, True)
-    scheduler_cls.update_from_output = patched_update_from_output
 
-
-def validate_scheduler_patch() -> str | None:
-    from vllm.v1.core.sched.scheduler import Scheduler
-
-    if getattr(Scheduler.schedule, _SCHEDULER_PATCH_MARKER, False) and getattr(
-        Scheduler.update_from_output, _SCHEDULER_UPDATE_PATCH_MARKER, False
-    ):
-        return None
-    return "Scheduler Beam dispatch or completion hook is missing"
+class GRAsyncScheduler(GRSchedulerMixin, AsyncScheduler):
+    """Importable GR scheduler for native asynchronous execution."""

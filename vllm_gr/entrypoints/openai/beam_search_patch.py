@@ -69,7 +69,7 @@ def patch_beam_search():
 
     from vllm_gr.entrypoints.openai.completion_batch_patch import patch_completion_batch
 
-    GenerateBaseServing.beam_search = beam_search_dispatch
+    GenerateBaseServing.beam_search = beam_search_dispatch  # type: ignore[method-assign]
     patch_admission_rejection_reporting()
     patch_completion_batch()
     patch_beam_render_admission()
@@ -94,7 +94,7 @@ def patch_beam_render_admission() -> None:
             return preflight(self, n if count is None else count)
 
         setattr(preflight_with_beam_count, _BEAM_PREFLIGHT_PATCH_MARKER, True)
-        GenerateBaseServing._preflight = preflight_with_beam_count
+        GenerateBaseServing._preflight = preflight_with_beam_count  # type: ignore[method-assign]
 
     def wrap(render, count_prompts):
         if getattr(render, _BEAM_PREFLIGHT_PATCH_MARKER, False):
@@ -117,8 +117,8 @@ def patch_beam_render_admission() -> None:
         setattr(render_with_beam_count, _BEAM_PREFLIGHT_PATCH_MARKER, True)
         return render_with_beam_count
 
-    OpenAIServingChat.render_chat_request = wrap(OpenAIServingChat.render_chat_request, lambda _: 1)
-    OpenAIServingCompletion.render_completion_request = wrap(
+    OpenAIServingChat.render_chat_request = wrap(OpenAIServingChat.render_chat_request, lambda _: 1)  # type: ignore[method-assign]
+    OpenAIServingCompletion.render_completion_request = wrap(  # type: ignore[method-assign]
         OpenAIServingCompletion.render_completion_request,
         lambda request: len(prompt_to_seq(request.prompt)) if request.prompt is not None else 1,
     )
@@ -165,7 +165,7 @@ def patch_admission_rejection_reporting():
         return original(self, finish_reason, request_id)
 
     setattr(patched_raise_if_error, _ADMISSION_REJECTION_PATCH_MARKER, True)
-    GenerateBaseServing._raise_if_error = patched_raise_if_error
+    GenerateBaseServing._raise_if_error = patched_raise_if_error  # type: ignore[method-assign]
 
 
 def patch_client_request_id():
@@ -205,7 +205,7 @@ def patch_client_request_id():
             return request_id
 
         setattr(patched_base_request_id, _CLIENT_REQUEST_ID_PATCH_MARKER, True)
-        BaseServing._base_request_id = staticmethod(patched_base_request_id)
+        BaseServing._base_request_id = staticmethod(patched_base_request_id)  # type: ignore[method-assign]
 
     original_add_request = OutputProcessor.add_request
     if getattr(original_add_request, _SUBMIT_REQUEST_ID_PATCH_MARKER, False):
@@ -219,7 +219,7 @@ def patch_client_request_id():
         return original_add_request(self, request, prompt, parent_req, request_index, queue)
 
     setattr(patched_add_request, _SUBMIT_REQUEST_ID_PATCH_MARKER, True)
-    OutputProcessor.add_request = patched_add_request
+    OutputProcessor.add_request = patched_add_request  # type: ignore[method-assign]
 
 
 def _completion_xargs_annotation():
@@ -234,8 +234,8 @@ def patch_sampling() -> None:
 
     from vllm_gr.entrypoints.openai.protocol import to_beam_search_params
 
-    ChatCompletionRequest.to_beam_search_params = to_beam_search_params
-    CompletionRequest.to_beam_search_params = to_beam_search_params
+    ChatCompletionRequest.to_beam_search_params = to_beam_search_params  # type: ignore[method-assign]
+    CompletionRequest.to_beam_search_params = to_beam_search_params  # type: ignore[method-assign,assignment]
     # Upstream xargs only accepts scalars; the GR completion extension also
     # carries per-input selectors and per-stage widths as integer lists.
     CompletionRequest.model_fields["vllm_xargs"].annotation = _completion_xargs_annotation()
@@ -262,15 +262,6 @@ def patch_batch_and_fork() -> None:
     from vllm_gr.patch import install_engine_session_hooks
 
     install_engine_session_hooks()
-
-
-def patch_engine_core_process_entrypoint() -> None:
-    """Compatibility entry point for installing the spawned EngineCore wrapper."""
-    from vllm_gr.v1.engine.engine_core_patch import (
-        patch_engine_core_process_entrypoint as install_core_entrypoint,
-    )
-
-    install_core_entrypoint()
 
 
 def _validate_beam_search_dispatch_patch() -> str | None:

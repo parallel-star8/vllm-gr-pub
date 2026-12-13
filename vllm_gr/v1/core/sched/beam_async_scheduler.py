@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 
@@ -12,6 +12,7 @@ from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.sched.interface import PauseState
+from vllm.v1.core.sched.request_queue import FCFSRequestQueue
 
 from vllm_gr.config.execution import validate_gr_execution_config
 from vllm_gr.user_kv import USER_KV_EXTRA_ARG
@@ -153,32 +154,33 @@ def _admit_owner(scheduler: Any) -> GRSessionState | None:
     return session
 
 
-class _AdmissionQueue:
-    """Filtered native queue: hidden requests retain their objects and FIFO positions."""
+@contextmanager
+def _scoped_waiting_queues(queues: tuple[Any, ...], owner_ids: Collection[str]) -> Iterator[None]:
+    """Limit native admission while retaining the queue objects themselves.
 
-    def __init__(self, queue: Any, owner_ids: tuple[str, ...]):
-        self.queue = queue
-        self.owner_ids = frozenset(owner_ids)
-
-    def __iter__(self):
-        return (r for r in self.queue if r.request_id in self.owner_ids)
-
-    def __len__(self):
-        return sum(1 for _ in self)
-
-    def __bool__(self):
-        return any(True for _ in self)
-
-    def peek_request(self):
-        return next(iter(self))
-
-    def pop_request(self):
-        request = self.peek_request()
-        self.queue.remove_request(request)
-        return request
-
-    def __getattr__(self, name):
-        return getattr(self.queue, name)
+    GR admits each complete batch synchronously, and the owner remains selected
+    until its native KV and Worker resources drain. FCFS therefore retains the
+    owner ahead of later batches; priority queues restore their native total
+    order on insertion. Hidden requests keep their relative FCFS order.
+    """
+    members = frozenset(owner_ids)
+    suspended = []
+    try:
+        for queue in queues:
+            hidden = [request for request in queue if request.request_id not in members]
+            if hidden:
+                queue.remove_requests(hidden)
+                suspended.append((queue, hidden))
+        yield
+    finally:
+        for queue, hidden in suspended:
+            if type(queue) is FCFSRequestQueue:
+                # Native FCFS adds only append to its deque. Restore the batch
+                # together without bypassing policies of subclasses or vendors.
+                queue.extend(hidden)
+            else:
+                for request in hidden:
+                    queue.add_request(request)
 
 
 def _prefill_token_budget(scheduler: Any) -> int:
@@ -274,64 +276,6 @@ def _retry_user_kv_prefill(scheduler: Any, owner: GRSessionState, cache: UserKVC
 
 
 @contextmanager
-def _user_kv_allocation(
-    scheduler: Any,
-    owner: GRSessionState | None,
-    cache: UserKVCache | None,
-    *,
-    planned_prefill: bool = False,
-) -> Iterator[None]:
-    """Supply cached blocks and reclaim idle history only during native scheduling."""
-    user_kv = owner.user_kv if owner is not None else None
-    if cache is None:
-        assert user_kv is None
-        yield
-        return
-    manager = scheduler.kv_cache_manager
-    allocate = manager.allocate_slots
-
-    managed_request_id = owner.request_ids[0] if owner is not None and user_kv is not None else None
-    lookup = manager.get_computed_blocks if planned_prefill else None
-    failed_prefill = False
-
-    def computed_blocks(request, max_cache_hit_length=None):
-        assert user_kv is not None and lookup is not None
-        if request.request_id == managed_request_id:
-            return cache.computed_blocks(user_kv)
-        return lookup(request, max_cache_hit_length)
-
-    def allocate_with_history(request, num_new_tokens, *args, **kwargs):
-        nonlocal failed_prefill
-        managed = managed_request_id is not None and request.request_id == managed_request_id
-        if managed:
-            # The async output path caches the prompt after successful sampling.
-            # A pre-replay rejection produces no tokens and must leave no new APC entries.
-            kwargs["delay_cache_blocks"] = True
-        result = allocate(request, num_new_tokens, *args, **kwargs)
-        source = user_kv.source if user_kv is not None else None
-        while result is None and cache.evict_idle(source):
-            result = allocate(request, num_new_tokens, *args, **kwargs)
-        if managed and lookup is not None:
-            failed_prefill = result is None
-        return result
-
-    try:
-        if lookup is not None:
-            manager.get_computed_blocks = computed_blocks
-        manager.allocate_slots = allocate_with_history
-        yield
-    finally:
-        manager.allocate_slots = allocate
-        if lookup is not None:
-            manager.get_computed_blocks = lookup
-
-    if failed_prefill:
-        assert owner is not None
-        # Native scheduling has already counted tokens using the previous hit.
-        _retry_user_kv_prefill(scheduler, owner, cache)
-
-
-@contextmanager
 def gr_admission(scheduler: Any) -> Iterator[None]:
     """Gate native selection and reserve the full logical KV extent on first allocation."""
     # A paused step can drain an owner, but only an unpaused step admits one.
@@ -342,13 +286,13 @@ def gr_admission(scheduler: Any) -> Iterator[None]:
         owner = None if owner_id is None else _sessions(scheduler).get(owner_id)
     cache = get_user_kv_cache(scheduler)
     if owner is None:
-        with _user_kv_allocation(scheduler, None, cache):
+        if cache is None:
             yield
+        else:
+            with scheduler.kv_cache_manager.allocation_scope(None, cache):
+                yield
         return
-    queues = {
-        name: getattr(scheduler, name)
-        for name in ("waiting", "kv_holding_waiting", "async_kv_waiting")
-    }
+    queues = (scheduler.waiting, scheduler.kv_holding_waiting, scheduler.async_kv_waiting)
     budget = scheduler.max_num_scheduled_tokens
     manager = scheduler.kv_cache_manager
     pins: tuple[KVCacheBlock, ...] = ()
@@ -397,39 +341,23 @@ def gr_admission(scheduler: Any) -> Iterator[None]:
             ):
                 _retry_user_kv_prefill(scheduler, owner, cache)
 
-    owner_ids = owner.request_ids
-    owner_id_set = frozenset(owner_ids)
-    with _user_kv_allocation(scheduler, owner, cache, planned_prefill=issue and planned_user_kv):
-        allocate = manager.allocate_slots
-
-        def reserve(request, num_new_tokens, *args, **kwargs):
-            if request.request_id not in owner_id_set:
-                raise RuntimeError("Asynchronous scheduling allocation escaped the execution owner")
-            computed = request.num_computed_tokens + kwargs.get("num_new_computed_tokens", 0)
-            extent = request.num_prompt_tokens + owner.max_decode_steps
-            kwargs["num_lookahead_tokens"] = max(0, extent - computed - num_new_tokens)
-            result = allocate(request, num_new_tokens, *args, **kwargs)
-            if result is None and owner.issued_stages:
-                raise RuntimeError(
-                    "Asynchronous scheduling lost reserved KV capacity after Beam generation"
-                )
-            return result
-
+    with manager.allocation_scope(owner, cache, planned_prefill=issue and planned_user_kv) as scope:
         pool = manager.block_pool
         pool.touch(pins)
         try:
-            for name, queue in queues.items():
-                setattr(scheduler, name, _AdmissionQueue(queue, owner_ids))
-            manager.allocate_slots = reserve
-            if not issue:
-                scheduler.max_num_scheduled_tokens = 0
-            yield
+            queue_scope = getattr(scheduler, "_gr_waiting_scope", _scoped_waiting_queues)
+            with queue_scope(queues, scope.owner_ids):
+                if not issue:
+                    scheduler.max_num_scheduled_tokens = 0
+                yield
         finally:
-            for name, queue in queues.items():
-                setattr(scheduler, name, queue)
             scheduler.max_num_scheduled_tokens = budget
-            manager.allocate_slots = allocate
             pool.free_blocks(reversed(pins))
+
+    if scope.failed_prefill:
+        assert cache is not None
+        # Native scheduling has already counted tokens using the previous hit.
+        _retry_user_kv_prefill(scheduler, owner, cache)
 
 
 def has_active_gr_sessions(scheduler: Any) -> bool:
@@ -543,26 +471,6 @@ def consume_gr_retirement(scheduler: Any, output: Any, model_output: Any) -> GRS
     return session
 
 
-def _install_gr_prompt_cache_guard(scheduler: Any) -> None:
-    """Cap native async output caching as well as schedule-time caching."""
-    manager = getattr(scheduler, "kv_cache_manager", None)
-    original = getattr(manager, "cache_blocks", None)
-    if (
-        manager is None
-        or not callable(original)
-        or getattr(manager, "_gr_prompt_cache_guard", False)
-    ):
-        return
-
-    def cache_prompt(request: Any, num_computed_tokens: int) -> Any:
-        if getattr(request, "gr_batch_request", None) is not None:
-            num_computed_tokens = min(num_computed_tokens, request.num_prompt_tokens)
-        return original(request, num_computed_tokens)
-
-    manager.cache_blocks = cache_prompt
-    manager._gr_prompt_cache_guard = True
-
-
 def _prepare_gr_session(scheduler: Any, request: BeamBatchRequest) -> GRSessionState:
     """Validate admission without mutating session, owner or capacity state."""
     if not scheduler.scheduler_config.async_scheduling:
@@ -663,7 +571,6 @@ def _prepare_gr_session(scheduler: Any, request: BeamBatchRequest) -> GRSessionS
 
 def _register_gr_session(scheduler: Any, session: GRSessionState) -> None:
     """Publish validated state after the native ADD succeeds on the core thread."""
-    _install_gr_prompt_cache_guard(scheduler)
     if getattr(scheduler, "_gr_execution_capacity", None) is None:
         scheduler._gr_execution_capacity = GRExecutionCapacity(
             session.request.beam_params.beam_width
@@ -1148,13 +1055,3 @@ def release_gr_session(scheduler: Any, session_id: str) -> None:
             "Asynchronous scheduling release requires a matching Worker retirement proof"
         )
     _release_owner(scheduler, session)
-
-
-def install_gr_scheduler_methods(scheduler_cls: type[Any]) -> None:
-    scheduler_cls.add_gr_session = add_gr_session
-    scheduler_cls.can_issue_gr_stage = can_issue_gr_stage
-    scheduler_cls.attach_gr_stage_metadata = attach_gr_stage_metadata
-    scheduler_cls.update_gr_from_output = update_gr_from_output
-    scheduler_cls.finish_gr_session = finish_gr_session
-    scheduler_cls.abort_gr_session = abort_gr_session
-    scheduler_cls.release_gr_session = release_gr_session

@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 # Copyright contributors to the vLLM project
 # Adapted from https://github.com/vllm-project/vllm
-"""Atomic GR session admission and EngineCore socket transport."""
+"""Atomic GR session admission on the EngineCore thread."""
 
 from __future__ import annotations
 
@@ -16,7 +16,6 @@ from vllm.outputs import RequestError
 from vllm.v1.engine import (
     EngineCoreOutput,
     EngineCoreOutputs,
-    EngineCoreRequestType,
     FinishReason,
 )
 
@@ -28,8 +27,8 @@ from vllm_gr.v1.beam.batch_contracts import (
     GRAdmissionError,
     admission_rejected,
 )
-from vllm_gr.v1.engine.core_socket import process_input_sockets as process_input_sockets
 from vllm_gr.v1.engine.prompt_hash_memo import preprocess_gr_prompt
+from vllm_gr.v1.engine.requests import GRRequestType
 
 logger = init_logger(__name__)
 
@@ -69,7 +68,12 @@ def send_gr_rejection(
     engine.output_queue.put_nowait(
         (
             engine_request.client_index,
-            EngineCoreOutputs(outputs=[output], finished_requests=[request_id]),
+            # Native _send_finish_outputs_to_client also supplies a list here.
+            # Preserve that error-output contract despite its set annotation.
+            EngineCoreOutputs(
+                outputs=[output],
+                finished_requests=[request_id],  # type: ignore[arg-type]
+            ),
         )
     )
 
@@ -100,7 +104,7 @@ def _handle_submit_gr_session(self, batch_request) -> None:
         handler(batch_request.items[0].request)
         return
     if hasattr(self, "input_queue"):
-        self.input_queue.put_nowait((EngineCoreRequestType.SUBMIT_GR_SESSION, batch_request))
+        self.input_queue.put_nowait((GRRequestType.SUBMIT_GR_SESSION, batch_request))
         return
     _admit_gr_session(self, batch_request)
 
@@ -198,27 +202,6 @@ def _admit_gr_session(self, batch_request) -> None:
         native_request.sampling_params.stop_token_ids = []
         native_request.gr_batch_request = batch_request
         native_request.gr_batch_member_index = member_index
-        # SUBMIT_GR_SESSION reaches this handler as one busy-loop message, so
+        # The independent GR message is admitted as one Core-thread call, so
         # native scheduling cannot observe a partially inserted batch.
         self.add_request(*preprocessed)
-
-
-# ---------------------------------------------------------------------------
-# Narrow GR input dispatch (socket adapter + busy-loop fallback)
-# ---------------------------------------------------------------------------
-
-
-def dispatch_gr_engine_core_input(self, request_type, payload) -> bool:
-    """Handle vLLM-GR EngineCore request types.
-
-    Returns True when the type is owned by GR and has been consumed, so
-    callers skip upstream ADD/ABORT/generic enqueue.  Used by the socket
-    adapter and by the ``_handle_client_request`` wrap so GR messages are
-    never logged as unrecognized.
-    """
-    from vllm.v1.engine import EngineCoreRequestType
-
-    if request_type == EngineCoreRequestType.SUBMIT_GR_SESSION:
-        _admit_gr_session(self, payload)
-        return True
-    return False

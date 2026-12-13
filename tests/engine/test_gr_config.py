@@ -224,7 +224,10 @@ def test_default_capture_sizes_preserve_smaller_engine_capacity(
 
     host = SimpleNamespace(
         additional_config={},
-        scheduler_config=SimpleNamespace(max_num_seqs=max_num_seqs, async_scheduling=True),
+        scheduler_config=SimpleNamespace(
+            max_num_seqs=max_num_seqs, async_scheduling=True, scheduler_cls=None
+        ),
+        parallel_config=SimpleNamespace(data_parallel_size=1, use_ray=False),
     )
     monkeypatch.setattr(arg_utils_gr, "origin_create_engine_config", lambda *args: host)
     monkeypatch.setattr(arg_utils_gr, "get_current_gr_platform", lambda: test_platform(None))
@@ -241,7 +244,10 @@ def test_engine_creation_preserves_beam_batch_sizes(
 
     host = SimpleNamespace(
         additional_config={},
-        scheduler_config=SimpleNamespace(max_num_seqs=max_num_seqs, async_scheduling=True),
+        scheduler_config=SimpleNamespace(
+            max_num_seqs=max_num_seqs, async_scheduling=True, scheduler_cls=None
+        ),
+        parallel_config=SimpleNamespace(data_parallel_size=1, use_ray=False),
     )
     args = engine_args_from_file(tmp_path, {"gr": {"beam_batch_sizes": [1, 3, 7]}})
     monkeypatch.setattr(arg_utils_gr, "origin_create_engine_config", lambda *args: host)
@@ -290,8 +296,9 @@ def test_canonical_inputs_produce_identical_worker_configuration(
     for from_file in (False, True):
         host = SimpleNamespace(
             additional_config={"unrelated": 1},
-            scheduler_config=SimpleNamespace(async_scheduling=True),
+            scheduler_config=SimpleNamespace(async_scheduling=True, scheduler_cls=None),
             use_v2_model_runner=use_v2,
+            parallel_config=SimpleNamespace(data_parallel_size=1, use_ray=False),
         )
         monkeypatch.setattr(
             arg_utils_gr, "origin_create_engine_config", mock.Mock(return_value=host)
@@ -455,10 +462,12 @@ def test_benchmark_server_command_uses_canonical_attention_backend(
             async_scheduling=args.async_scheduling,
             enable_chunked_prefill=args.enable_chunked_prefill,
             max_num_batched_tokens=8192,
+            scheduler_cls=None,
         ),
         cache_config=SimpleNamespace(block_size=16, user_specified_block_size=False),
         model_config=SimpleNamespace(is_hybrid=False, dtype=torch.float16, enforce_eager=False),
         compilation_config=CompilationConfig(cudagraph_mode=CUDAGraphMode.NONE),
+        parallel_config=SimpleNamespace(data_parallel_size=1, use_ray=False),
     )
     monkeypatch.setattr(arg_utils_gr, "origin_create_engine_config", lambda *a: config)
     monkeypatch.setattr(arg_utils_gr, "get_current_gr_platform", lambda: test_platform(device))

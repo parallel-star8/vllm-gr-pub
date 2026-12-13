@@ -32,9 +32,7 @@ CORE_PATCH_IDS = (
     "GR-PATCH-004",
     "GR-PATCH-005",
     "GR-PATCH-007",
-    "GR-PATCH-008",
     "GR-PATCH-009",
-    "GR-PATCH-010",
     "GR-PATCH-015",
 )
 
@@ -105,35 +103,23 @@ def _module_patch(name: str, module_name: str, installer: str, validator: str) -
 def install_engine_session_hooks() -> None:
     """Install session transport for the frontend, in-process Core, and spawned Core."""
     from vllm_gr.v1.engine.core_client_patch import apply_gr_session_patches
-    from vllm_gr.v1.engine.engine_core_patch import patch_engine_core_process_entrypoint
 
     apply_gr_session_patches()
-    patch_engine_core_process_entrypoint()
 
 
 def _validate_engine_session_hooks() -> str | None:
     """Verify every target mutated by the grouped Beam engine installer."""
 
-    from vllm_gr.v1.core.sched.scheduler_patch import validate_scheduler_patch
     from vllm_gr.v1.engine.core_client_patch import (
         validate_async_llm_patch,
         validate_engine_clients_patch,
     )
-    from vllm_gr.v1.engine.engine_core_patch import (
-        validate_engine_core_entrypoint_patch,
-        validate_engine_core_request_patch,
-    )
-    from vllm_gr.v1.engine.wire import validate_request_types_patch
 
     failures = tuple(
         detail
         for detail in (
-            validate_request_types_patch(),
             validate_engine_clients_patch(),
             validate_async_llm_patch(),
-            validate_engine_core_entrypoint_patch(),
-            validate_engine_core_request_patch(),
-            validate_scheduler_patch(),
         )
         if detail is not None
     )
@@ -176,25 +162,6 @@ def _required_beam_patches() -> tuple[BeamPatch, ...]:
     )
 
 
-def _engine_core_beam_patches() -> tuple[BeamPatch, ...]:
-    """Return only responsibilities required inside an EngineCore process."""
-
-    return (
-        _module_patch(
-            "engine_core_requests",
-            "vllm_gr.v1.engine.engine_core_patch",
-            "apply_engine_core_request_patches",
-            "validate_engine_core_request_group",
-        ),
-        _module_patch(
-            "scheduler",
-            "vllm_gr.v1.core.sched.scheduler_patch",
-            "apply_scheduler_patch",
-            "validate_scheduler_patch",
-        ),
-    )
-
-
 def get_last_beam_patch_report() -> BeamPatchReport | None:
     """Return the most recent per-patch initialization report."""
     return _LAST_BEAM_PATCH_REPORT
@@ -210,7 +177,7 @@ def _initialize_beam_patch_plan(patches: tuple[BeamPatch, ...]) -> BeamPatchRepo
         try:
             try:
                 already_applied = patch.verify() is None
-            except Exception:
+            except Exception:  # noqa: BLE001 - repair a failed partial-install verifier
                 already_applied = False
 
             if already_applied:
@@ -242,11 +209,6 @@ def _initialize_beam_patch_plan(patches: tuple[BeamPatch, ...]) -> BeamPatchRepo
 def initialize_required_beam_patches() -> BeamPatchReport:
     """Install the complete frontend/plugin Beam plan."""
     return _initialize_beam_patch_plan(_required_beam_patches())
-
-
-def initialize_engine_core_beam_patches() -> BeamPatchReport:
-    """Install only capabilities required by an EngineCore process."""
-    return _initialize_beam_patch_plan(_engine_core_beam_patches())
 
 
 def _apply_gr_beam_patches() -> int:
@@ -283,9 +245,6 @@ def _apply_patches(force: bool = False, *, integration: "GRPlatform | None" = No
             f"Runtime patches for backend {integration.backend_id!r} failed; "
             "initialization may be partial, restart the process"
         ) from exc
-    from vllm_gr.v1.worker.gr_async_output import install_async_output_guard
-
-    install_async_output_guard()
     beam_count = _apply_gr_beam_patches()
     return backend_count + beam_count
 

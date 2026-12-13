@@ -14,6 +14,7 @@ from vllm.v1.engine.core import EngineCoreProc
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import RequestStatus
 
+from tests.helpers.core_requests import submit_gr_batch
 from tests.v1.engine.test_gr_admission_queue import batch
 from tests.v1.engine.test_gr_admission_queue import core as _core_fixture
 from tests.v1.engine.test_gr_admission_queue import scheduler as _scheduler_fixture
@@ -86,7 +87,7 @@ def core(admission_core):
 def submit(core, name, *, priority=0, **kwargs):
     request = batch(name, **kwargs)
     request.items[0].request.priority = priority
-    core._handle_submit_gr_session(request)
+    submit_gr_batch(core, request)
     core._process_input_queue()
     return core.scheduler._gr_v1_sessions[name]
 

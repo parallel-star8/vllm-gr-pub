@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 # mypy: disable-error-code="no-untyped-def,no-untyped-call,misc"
-"""GR rejection through native EngineCore ADD queues, without a model/GPU."""
+"""GR rejection through owned EngineCore input queues, without a model/GPU."""
 
 from collections import deque
 from queue import Queue
@@ -16,11 +16,12 @@ from vllm.utils.hashing import sha256
 from vllm.v1.core import kv_cache_utils
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher
 from vllm.v1.engine import EngineCoreOutput, EngineCoreRequestType, FinishReason
-from vllm.v1.engine.core import EngineCore, EngineCoreProc, EngineShutdownState
+from vllm.v1.engine.core import EngineShutdownState
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 
 from tests.helpers.beam_requests import make_batch_request, make_multi_batch_request
+from tests.helpers.core_requests import submit_gr_batch
 from tests.v1.engine.test_async_scheduling_scheduler import (
     packed_request,
     receipt,
@@ -47,11 +48,9 @@ from vllm_gr.v1.core.sched.beam_async_scheduler import (
     consume_gr_retirement,
 )
 from vllm_gr.v1.core.sched.beam_session import GRResourceStatus, GRSessionStatus
-from vllm_gr.v1.engine.core import _handle_submit_gr_session
-from vllm_gr.v1.engine.engine_core_patch import (
-    apply_engine_core_request_patches,
-    make_patched_engine_init,
-)
+from vllm_gr.v1.engine.gr_engine_core import GREngineCore as EngineCore
+from vllm_gr.v1.engine.gr_engine_core import GREngineCoreProc as EngineCoreProc
+from vllm_gr.v1.engine.requests import GRRequestType
 
 scheduler = _scheduler_fixture
 
@@ -84,7 +83,6 @@ def bare_core(scheduler, cls):
 
 @pytest.fixture
 def core(scheduler):
-    apply_engine_core_request_patches()
     core = bare_core(scheduler, EngineCoreProc)
     core.input_queue = Queue()
     core.output_queue = Queue()
@@ -121,7 +119,7 @@ def assert_one_error(core, name, client=3):
 def test_int32_overflow_in_second_member_rejects_whole_batch(core):
     request = make_multi_batch_request()
     request.items[1].request.prompt_token_ids = np.array([2**31], dtype=np.int64)
-    core._handle_submit_gr_session(request)
+    submit_gr_batch(core, request)
     core._process_input_queue()
 
     assert_one_error(core, request.batch_id, client=0)
@@ -133,7 +131,7 @@ def test_int32_overflow_in_second_member_rejects_whole_batch(core):
 def test_public_pause_rejects_new_batch_without_registering_members(core):
     request = make_multi_batch_request()
     core.reject_new_requests = True
-    core._handle_submit_gr_session(request)
+    submit_gr_batch(core, request)
     core._process_input_queue()
 
     client_index, outputs = core.output_queue.get_nowait()
@@ -152,13 +150,13 @@ def test_batch_rejects_active_limit_before_allocating(core):
     scheduler = core.scheduler
     scheduler.max_num_active_reqs = 1
     request = make_multi_batch_request()
-    core._handle_submit_gr_session(request)
+    submit_gr_batch(core, request)
     core._process_input_queue()
 
     assert_one_error(core, request.batch_id, client=0)
     assert not scheduler.requests
     assert not getattr(scheduler, "_gr_v1_sessions", {})
-    core._handle_submit_gr_session(batch("next"))
+    submit_gr_batch(core, batch("next"))
     core._process_input_queue()
     assert scheduler.schedule().num_scheduled_tokens == {"next": 7}
 
@@ -172,7 +170,7 @@ def test_batch_waits_until_all_kv_blocks_and_watermark_fit(core):
         item.request.prompt_token_ids = np.full(17, index, dtype=np.int64)
     manager.watermark_blocks = 1
     held = manager.block_pool.get_new_blocks(3)
-    core._handle_submit_gr_session(request)
+    submit_gr_batch(core, request)
     core._process_input_queue()
 
     assert scheduler.schedule().num_scheduled_tokens == {}
@@ -192,7 +190,7 @@ def test_batch_rejects_watermark_shortage_in_empty_pool(core):
     for index, item in enumerate(request.items):
         item.request.prompt_token_ids = np.full(32, index, dtype=np.int64)
     scheduler.kv_cache_manager.watermark_blocks = 2
-    core._handle_submit_gr_session(request)
+    submit_gr_batch(core, request)
     core._process_input_queue()
 
     assert_one_error(core, request.batch_id, client=0)
@@ -209,7 +207,7 @@ def test_batch_rejects_cold_prefill_over_native_input_budget(core, scheduler):
     for index, item in enumerate(request.items):
         item.request.prompt_token_ids = np.full(40, index, dtype=np.int64)
     free_blocks = scheduler.kv_cache_manager.block_pool.get_num_free_blocks()
-    core._handle_submit_gr_session(request)
+    submit_gr_batch(core, request)
     core._process_input_queue()
 
     if scheduler.kv_cache_manager.enable_caching:
@@ -235,14 +233,14 @@ def test_batch_rejects_cold_prefill_over_native_input_budget(core, scheduler):
 @pytest.mark.parametrize("evict", [False, True])
 def test_warm_batch_rechecks_prefill_budget_before_first_stage(core, evict):
     scheduler = core.scheduler
-    core._handle_submit_gr_session(batch("warm-cache", prompt=33, n=1))
+    submit_gr_batch(core, batch("warm-cache", prompt=33, n=1))
     core._process_input_queue()
     complete(core, "warm-cache")
 
     request = make_multi_batch_request()
     for item in request.items:
         item.request.prompt_token_ids = np.full(33, 1, dtype=np.int64)
-    core._handle_submit_gr_session(request)
+    submit_gr_batch(core, request)
     core._process_input_queue()
     if evict:
         assert scheduler.reset_prefix_cache()
@@ -272,10 +270,11 @@ def test_invalid_trie_rejected_before_native_add_and_engine_remains_usable(core,
         bad, items=(msgspec.structs.replace(bad.items[0], trie_id=count),)
     )
     if via_socket:
-        core._handle_submit_gr_session(bad)
+        submit_gr_batch(core, bad)
+        core._process_input_queue()
         assert core.input_queue.empty()
     else:
-        core._handle_client_request(EngineCoreRequestType.SUBMIT_GR_SESSION, bad)
+        core._handle_client_request(GRRequestType.SUBMIT_GR_SESSION, bad)
     assert_one_error(core, "bad-trie")
     assert not core.scheduler.requests
     assert not getattr(core.scheduler, "_gr_v1_sessions", {})
@@ -283,7 +282,7 @@ def test_invalid_trie_rejected_before_native_add_and_engine_remains_usable(core,
     good = msgspec.structs.replace(
         good, items=(msgspec.structs.replace(good.items[0], trie_id=count - 1),)
     )
-    core._handle_submit_gr_session(good)
+    submit_gr_batch(core, good)
     core._process_input_queue()
     complete(core, "good-trie")
 
@@ -296,9 +295,10 @@ def test_negative_tokens_rejected_before_preprocessing(core, monkeypatch, via_so
     monkeypatch.setattr(core, "preprocess_add_request", preprocess)
     free = core.scheduler.kv_cache_manager.block_pool.get_num_free_blocks()
     if via_socket:
-        core._handle_submit_gr_session(bad)
+        submit_gr_batch(core, bad)
+        core._process_input_queue()
     else:
-        core._handle_client_request(EngineCoreRequestType.SUBMIT_GR_SESSION, bad)
+        core._handle_client_request(GRRequestType.SUBMIT_GR_SESSION, bad)
     assert core.input_queue.empty()
     preprocess.assert_not_called()
     assert_one_error(core, "negative-token")
@@ -306,7 +306,7 @@ def test_negative_tokens_rejected_before_preprocessing(core, monkeypatch, via_so
     assert not getattr(core.scheduler, "_gr_v1_sessions", {})
     assert core.scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == free
 
-    core._handle_submit_gr_session(batch("valid-after-negative"))
+    submit_gr_batch(core, batch("valid-after-negative"))
     core._process_input_queue()
     complete(core, "valid-after-negative")
 
@@ -320,19 +320,26 @@ def test_engine_startup_publishes_live_trie_count(counts, monkeypatch):
     monkeypatch.setattr(
         "vllm_gr.v1.engine.worker_readiness.verify_engine_backend_readiness", readiness_gate
     )
-    engine = SimpleNamespace()
+    from vllm.v1.engine.core import EngineCore as NativeEngineCore
 
-    def original(self):
-        self.vllm_config = SimpleNamespace(
-            additional_config={
-                "vllm_gr": {"gr": {"beam_width": [4] * 3, "candidate_width": [4] * 3}}
-            }
-        )
+    from tests.helpers.gr_config import config_host
+
+    config = config_host({"vllm_gr": {"gr": {"beam_width": [4] * 3, "candidate_width": [4] * 3}}})
+    config.device_config = SimpleNamespace(device="cuda")
+    engine = object.__new__(EngineCore)
+
+    def original(self, vllm_config):
+        self.vllm_config = vllm_config
         self.scheduler = SimpleNamespace()
-        self.model_executor = SimpleNamespace(collective_rpc=Mock(return_value=counts))
+        self.model_executor = SimpleNamespace(
+            collective_rpc=Mock(return_value=counts), shutdown=Mock()
+        )
 
-    initialize = make_patched_engine_init(original)
-    assert make_patched_engine_init(initialize) is initialize
+    monkeypatch.setattr(NativeEngineCore, "__init__", original)
+
+    def initialize(engine):
+        EngineCore.__init__(engine, config)
+
     if not counts or len(set(counts)) != 1 or counts[0] < 1:
         with pytest.raises(RuntimeError, match="Trie count"):
             initialize(engine)
@@ -432,7 +439,7 @@ def test_rejected_queued_gr_add_returns_error_then_valid_request_completes(core,
         )
         bad = msgspec.structs.replace(bad, beam_params=params)
     free = core.scheduler.kv_cache_manager.block_pool.get_num_free_blocks()
-    core._handle_submit_gr_session(bad)
+    submit_gr_batch(core, bad)
     # Invalid shared semantics fail during preprocessing; capacity/owner
     # admission still runs on the Core thread without leaving ghost sessions.
     assert core.input_queue.qsize() == (0 if rejection == "budget" else 1)
@@ -448,7 +455,7 @@ def test_rejected_queued_gr_add_returns_error_then_valid_request_completes(core,
     assert getattr(core.scheduler, "_gr_owner_generation", 0) == 0
     assert getattr(core.scheduler, "_gr_execution_capacity", None) is None
     assert core.scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == free
-    core._handle_submit_gr_session(batch("good"))
+    submit_gr_batch(core, batch("good"))
     core._process_input_queue()
     complete(core, "good")
     assert core.output_queue.empty()
@@ -457,7 +464,7 @@ def test_rejected_queued_gr_add_returns_error_then_valid_request_completes(core,
 
 @pytest.mark.parametrize("rejection", ["ordinary", "duplicate", "oversized_gr"])
 def test_queued_rejection_preserves_existing_gr_owner_and_in_flight_work(core, rejection):
-    core._handle_submit_gr_session(batch("active"))
+    submit_gr_batch(core, batch("active"))
     core._process_input_queue()
     scheduler = core.scheduler
     session = scheduler._gr_v1_sessions["active"]
@@ -476,7 +483,7 @@ def test_queued_rejection_preserves_existing_gr_owner_and_in_flight_work(core, r
             )
         )
     else:
-        core._handle_submit_gr_session(rejected)
+        submit_gr_batch(core, rejected)
     core._process_input_queue()
     assert_one_error(core, name, client=9)
     assert scheduler._gr_v1_sessions == {"active": session}
@@ -496,7 +503,7 @@ def test_queued_gr_add_cannot_displace_existing_ordinary_request(core):
     core.input_queue.put_nowait((EngineCoreRequestType.ADD, core.preprocess_add_request(existing)))
     core._process_input_queue()
     native = core.scheduler.requests["ordinary"]
-    core._handle_submit_gr_session(batch("bad"))
+    submit_gr_batch(core, batch("bad"))
     core._process_input_queue()
     assert_one_error(core, "bad")
     assert core.scheduler.requests == {"ordinary": native}
@@ -505,8 +512,8 @@ def test_queued_gr_add_cannot_displace_existing_ordinary_request(core):
 
 
 def test_input_loop_consumes_valid_add_after_rejection_in_same_queue(core):
-    core._handle_submit_gr_session(batch("bad", prompt=65))
-    core._handle_submit_gr_session(batch("good"))
+    submit_gr_batch(core, batch("bad", prompt=65))
+    submit_gr_batch(core, batch("good"))
     core._process_input_queue()
     assert_one_error(core, "bad")
     assert core.input_queue.empty()
@@ -518,7 +525,7 @@ def test_public_abort_finishes_all_gr_batch_members(core):
     request = make_multi_batch_request()
     core.scheduler.scheduler_config.max_num_seqs = 2
     core.scheduler.scheduler_config.max_num_batched_tokens = 8
-    core._handle_submit_gr_session(request)
+    submit_gr_batch(core, request)
     core._process_input_queue()
 
     assert set(core.scheduler.requests) == {"session-0", "session-0:1"}
@@ -536,7 +543,7 @@ def test_native_finish_returns_entire_gr_batch_and_drains_before_release(core, s
     scheduler = core.scheduler
     pool = scheduler.kv_cache_manager.block_pool
     initial_free = pool.get_num_free_blocks()
-    core._handle_submit_gr_session(request)
+    submit_gr_batch(core, request)
     core._process_input_queue()
     members = dict(scheduler.requests)
     session = scheduler._gr_v1_sessions[request.batch_id]
@@ -597,7 +604,7 @@ def test_native_add_failure_still_escapes_without_publishing_gr_state(
 
     # Failure after GR validation, exactly where native queue insertion runs.
     monkeypatch.setattr(core.scheduler, "_enqueue_waiting_request", fail)
-    core._handle_submit_gr_session(batch("bad"))
+    submit_gr_batch(core, batch("bad"))
     with pytest.raises(error_type) as raised:
         core._process_input_queue()
     assert raised.value is failure
@@ -611,14 +618,14 @@ def test_native_add_failure_still_escapes_without_publishing_gr_state(
 def test_inprocess_admission_error_propagates_to_caller(scheduler):
     core = bare_core(scheduler, EngineCore)
     with pytest.raises(GRAdmissionError, match="total native KV capacity"):
-        _handle_submit_gr_session(core, batch("bad", prompt=65))
+        submit_gr_batch(core, batch("bad", prompt=65))
     assert not scheduler.requests
     assert not getattr(scheduler, "_gr_v1_sessions", {})
 
 
 def test_shutdown_add_keeps_native_abort_semantics(core):
     core.shutdown_state = EngineShutdownState.SHUTTING_DOWN
-    core._handle_submit_gr_session(batch("stopping", prompt=65))
+    submit_gr_batch(core, batch("stopping", prompt=65))
     core._process_input_queue()
     client, result = core.output_queue.get_nowait()
     assert client == 3
@@ -630,3 +637,45 @@ def test_shutdown_add_keeps_native_abort_semantics(core):
 
 
 pytestmark = pytest.mark.cpu_test
+
+
+@pytest.mark.l1
+@pytest.mark.parametrize("ordinary_tokens", [1, 2])
+def test_gr_arrival_waits_for_inflight_ordinary_result(core, ordinary_tokens):
+    """Keep the final-result race on native MP pollable-Future semantics."""
+    from vllm.v1.engine.core import EngineCoreProc as NativeCoreProc
+
+    assert EngineCoreProc._wait_for_output is NativeCoreProc._wait_for_output
+    ordinary = packed_request(batch("ordinary", n=ordinary_tokens, client=2).items[0].request)
+    core._handle_client_request(EngineCoreRequestType.ADD, core.preprocess_add_request(ordinary))
+    scheduled = core.scheduler.schedule()
+    receipt = worker_receipt(core.scheduler, scheduled)
+
+    class PendingOutput:
+        polls = 0
+
+        def poll(self):
+            self.polls += 1
+            return self.polls > 1
+
+        def wait_briefly(self, pending, deadline):
+            pass
+
+        def result(self):
+            return receipt
+
+    submit_gr_batch(core, batch("arriving-gr", client=3))
+    output = core._wait_for_output(PendingOutput())
+    assert sorted(core.scheduler.requests) == ["ordinary"]
+    assert len(core._deferred_inputs) == 1
+    assert core.output_queue.empty()
+    core.scheduler.update_from_output(scheduled, output)
+    core._process_input_queue()
+    if ordinary_tokens == 1:
+        assert sorted(core.scheduler.requests) == ["arriving-gr"]
+        assert list(core.scheduler._gr_v1_sessions) == ["arriving-gr"]
+        assert core.output_queue.empty()
+    else:
+        assert sorted(core.scheduler.requests) == ["ordinary"]
+        assert not getattr(core.scheduler, "_gr_v1_sessions", {})
+        assert_one_error(core, "arriving-gr", client=3)

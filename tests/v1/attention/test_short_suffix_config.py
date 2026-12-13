@@ -174,7 +174,10 @@ def _short_suffix_engine_config(
         device_config=SimpleNamespace(device="cuda" if cuda else "npu"),
         parallel_config=ParallelConfig(),
         scheduler_config=SimpleNamespace(
-            async_scheduling=True, enable_chunked_prefill=False, max_num_batched_tokens=8192
+            async_scheduling=True,
+            enable_chunked_prefill=False,
+            max_num_batched_tokens=8192,
+            scheduler_cls=None,
         ),
         model_config=SimpleNamespace(is_hybrid=False),
         use_v2_model_runner=False,

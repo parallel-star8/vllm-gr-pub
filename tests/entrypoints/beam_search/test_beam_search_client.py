@@ -539,7 +539,6 @@ def test_inproc_step_failure_reaches_the_caller_with_its_cause() -> None:
     also checks that the ``finally`` cleanup does not replace the
     EngineDeadError carrying the step failure with a new one.
     """
-    from vllm.v1.engine.core_client import InprocClient
     from vllm.v1.engine.exceptions import EngineDeadError
 
     from tests.helpers.beam_requests import make_batch_request
@@ -549,6 +548,7 @@ def test_inproc_step_failure_reaches_the_caller_with_its_cause() -> None:
         submit_gr_session_sync,
         wait_gr_session_sync,
     )
+    from vllm_gr.v1.engine.core_client import GRInprocClient as InprocClient
     from vllm_gr.v1.engine.core_client_patch import apply_engine_client_patches
 
     oom = RuntimeError("CUDA out of memory (test)")

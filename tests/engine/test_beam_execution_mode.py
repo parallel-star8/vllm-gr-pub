@@ -72,7 +72,7 @@ def test_v1_npu_startup_routes_to_acl_graph_capture(
 
 def test_wrong_mode_rejected_before_core_preprocessing() -> None:
     from tests.helpers.beam_requests import make_batch_request
-    from vllm_gr.v1.engine.core import _handle_submit_gr_session
+    from tests.helpers.core_requests import submit_gr_batch
 
     preprocess = Mock()
     error = Mock()
@@ -82,7 +82,7 @@ def test_wrong_mode_rejected_before_core_preprocessing() -> None:
         _handle_request_preproc_error=error,
     )
     request = make_batch_request(3)
-    _handle_submit_gr_session(core, request)
+    submit_gr_batch(core, request)
     preprocess.assert_not_called()
     error.assert_called_once_with(request.items[0].request)
 
@@ -109,7 +109,10 @@ def test_cuda_compilation_settings_preserve_native_cache_identity(
     original_hash = hash_config(compilation)
     config = SimpleNamespace(
         additional_config={},
-        scheduler_config=SimpleNamespace(async_scheduling=True, max_num_batched_tokens=8192),
+        scheduler_config=SimpleNamespace(
+            async_scheduling=True, max_num_batched_tokens=8192, scheduler_cls=None
+        ),
+        parallel_config=SimpleNamespace(data_parallel_size=1, use_ray=False),
         cache_config=SimpleNamespace(block_size=16, user_specified_block_size=False),
         model_config=SimpleNamespace(is_hybrid=False),
         compilation_config=compilation,

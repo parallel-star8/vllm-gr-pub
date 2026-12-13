@@ -10,6 +10,8 @@ from typing import Any
 
 from vllm.v1.engine import EngineCoreRequestType
 
+from vllm_gr.v1.engine.requests import GRRequestType, decode_request_type
+
 
 def process_input_sockets(
     self,
@@ -84,7 +86,7 @@ def process_input_sockets(
                 if type_frame.buffer == b"READY":
                     assert input_socket == coord_socket
                     continue
-                request_type = EngineCoreRequestType(bytes(type_frame.buffer))
+                request_type = decode_request_type(bytes(type_frame.buffer))
                 decoded_payload = decode_engine_core_payload(
                     decoders,
                     request_type,
@@ -102,11 +104,11 @@ def process_input_sockets(
                     except VLLMValidationError as error:
                         self._handle_request_validation_error(req, error)
                         continue
-                    except Exception:
+                    except Exception:  # noqa: BLE001 - preserve native request error isolation
                         self._handle_request_preproc_error(req)
                         continue
 
-                elif request_type == EngineCoreRequestType.SUBMIT_GR_SESSION:
+                elif request_type == GRRequestType.SUBMIT_GR_SESSION:
                     # Preserve the caller-formed batch as one queue item. The
                     # busy-loop handler preprocesses and admits every member
                     # before native scheduling can run.

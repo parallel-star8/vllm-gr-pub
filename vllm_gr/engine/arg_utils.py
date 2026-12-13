@@ -3,10 +3,11 @@
 
 import json
 import logging
-from collections.abc import Mapping
+from collections.abc import Mapping, MutableMapping
 from copy import copy
 from dataclasses import replace
 from pathlib import Path
+from typing import Any, cast
 
 from vllm.engine.arg_utils import EngineArgs
 
@@ -55,9 +56,8 @@ def _beam_worker_decision_default(
     worker_decision: bool | None,
 ) -> bool | None:
     """Resolve an omitted accelerator control while preserving explicit False."""
-    if beam_width_configured and service.default_worker_decision:
-        if worker_decision is None:
-            return True
+    if beam_width_configured and service.default_worker_decision and worker_decision is None:
+        return True
     return worker_decision
 
 
@@ -159,7 +159,7 @@ def create_engine_config(self, usage_context=None, headless=False):
     # into ``attention_config.backend`` (part of vLLM's selector cache key)
     # right before building its runner; vllm-ascend clears that field during
     # VllmConfig creation, CUDA configs keep theirs untouched.
-    config.additional_config.pop("vllm_gr_limits", None)
+    cast(MutableMapping[str, Any], config.additional_config).pop("vllm_gr_limits", None)
     if effective_gr_config.user_kv.enabled:
         from vllm_gr.config.execution import validate_user_kv_startup
 
@@ -170,9 +170,17 @@ def create_engine_config(self, usage_context=None, headless=False):
 
         validate_gr_execution_config(config)
 
+    from vllm_gr.config.core import validate_gr_core_runtime
+    from vllm_gr.config.scheduler import select_gr_scheduler
+
+    validate_gr_core_runtime(config)
+    select_gr_scheduler(config)
+
     from dataclasses import asdict
 
-    config.additional_config["vllm_gr_limits"] = asdict(service.get_beam_limits(config))
+    cast(MutableMapping[str, Any], config.additional_config)["vllm_gr_limits"] = asdict(
+        service.get_beam_limits(config)
+    )
 
     logger.info(
         "Resolved vLLM-GR configuration: %s",
@@ -182,7 +190,7 @@ def create_engine_config(self, usage_context=None, headless=False):
 
 
 def patch_create_engine_config() -> None:
-    EngineArgs.create_engine_config = create_engine_config
+    EngineArgs.create_engine_config = create_engine_config  # type: ignore[method-assign]
 
 
 def validate_engine_args_patch() -> str | None:

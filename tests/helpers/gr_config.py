@@ -59,7 +59,10 @@ def publish_test_limits(config: Any, device: str) -> None:
 def config_host(additional_config: object | None = None) -> SimpleNamespace:
     return SimpleNamespace(
         additional_config={} if additional_config is None else additional_config,
-        scheduler_config=SimpleNamespace(async_scheduling=True, max_num_batched_tokens=8192),
+        scheduler_config=SimpleNamespace(
+            async_scheduling=True, max_num_batched_tokens=8192, scheduler_cls=None
+        ),
+        parallel_config=SimpleNamespace(data_parallel_size=1, world_size=1, use_ray=False),
         cache_config=SimpleNamespace(block_size=16, user_specified_block_size=False),
         model_config=SimpleNamespace(is_hybrid=False),
         use_v2_model_runner=False,

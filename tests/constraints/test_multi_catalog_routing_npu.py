@@ -183,8 +183,11 @@ def test_catalog_free_prefill_accepts_only_trie_zero() -> None:
 def test_npu_startup_publishes_the_loaded_backend_count_not_a_config_guess(
     count: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from vllm.v1.engine.core import EngineCore as NativeEngineCore
+
+    from tests.helpers.gr_config import config_host
     from vllm_gr.v1.engine.core import loaded_constraint_trie_count
-    from vllm_gr.v1.engine.engine_core_patch import make_patched_engine_init
+    from vllm_gr.v1.engine.gr_engine_core import GREngineCore
 
     # Readiness is covered through native RPCs in test_worker_readiness.
     readiness_gate = Mock()
@@ -195,9 +198,9 @@ def test_npu_startup_publishes_the_loaded_backend_count_not_a_config_guess(
         info=SimpleNamespace(table_metadata=SimpleNamespace(trie_count=count))
     )
     worker = SimpleNamespace(model_runner=SimpleNamespace(constraint_backend=backend))
-    engine = SimpleNamespace()
+    engine = object.__new__(GREngineCore)
 
-    def initialize(owner: Any) -> None:
+    def initialize(owner: Any, vllm_config: Any) -> None:
         owner.vllm_config = SimpleNamespace(
             device_config=SimpleNamespace(device="npu"),
             additional_config={
@@ -209,7 +212,12 @@ def test_npu_startup_publishes_the_loaded_backend_count_not_a_config_guess(
             collective_rpc=Mock(side_effect=lambda function: [function(worker)])
         )
 
-    make_patched_engine_init(initialize)(engine)
+    config = config_host(
+        {"vllm_gr": {"gr": {"beam_width": [128] * 3, "candidate_width": [128] * 3}}}
+    )
+    config.device_config = SimpleNamespace(device="npu")
+    monkeypatch.setattr(NativeEngineCore, "__init__", initialize)
+    GREngineCore.__init__(engine, config)
     readiness_gate.assert_called_once_with(engine)
     assert engine._gr_trie_count == engine.scheduler._gr_trie_count == count
     engine.model_executor.collective_rpc.assert_called_once_with(loaded_constraint_trie_count)
@@ -225,12 +233,10 @@ def test_npu_core_rejects_invalid_later_member_before_queueing_and_accepts_retry
     import msgspec
 
     from tests.helpers.beam_requests import make_multi_batch_request
+    from tests.helpers.core_requests import submit_gr_batch
     from tests.helpers.gr_config import publish_test_limits
     from vllm_gr.v1.beam.batch_contracts import GRAdmissionError
-    from vllm_gr.v1.engine.core import _handle_submit_gr_session
-    from vllm_gr.v1.engine.wire import register_engine_core_request_types
 
-    register_engine_core_request_types()
     core = SimpleNamespace(
         _gr_trie_count=count,
         input_queue=Queue(),
@@ -250,7 +256,7 @@ def test_npu_core_rejects_invalid_later_member_before_queueing_and_accepts_retry
         ),
     )
     with pytest.raises(GRAdmissionError, match="trie_id"):
-        _handle_submit_gr_session(core, bad)
+        submit_gr_batch(core, bad)
     assert core.input_queue.empty()
     good = msgspec.structs.replace(
         request,
@@ -259,6 +265,6 @@ def test_npu_core_rejects_invalid_later_member_before_queueing_and_accepts_retry
             request.items[1],
         ),
     )
-    _handle_submit_gr_session(core, good)
+    submit_gr_batch(core, good)
     assert core.input_queue.get_nowait()[1] is good
     assert core.input_queue.empty()

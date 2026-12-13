@@ -13,9 +13,10 @@ from unittest.mock import Mock
 
 import pytest
 from vllm.sampling_params import SamplingParams
-from vllm.v1.engine import EngineCoreRequest, EngineCoreRequestType, FinishReason
+from vllm.v1.engine import EngineCoreRequest, FinishReason
 from vllm.v1.engine.core import EngineCoreProc
 
+from tests.helpers.core_requests import submit_gr_batch
 from vllm_gr.config import (
     ConstraintBackendKind,
     ConstraintConfig,
@@ -37,18 +38,10 @@ from vllm_gr.v1.beam.batch_contracts import (
 )
 from vllm_gr.v1.engine.core import (
     _admit_gr_session,
-    _handle_submit_gr_session,
-    dispatch_gr_engine_core_input,
 )
-from vllm_gr.v1.engine.wire import register_engine_core_request_types
+from vllm_gr.v1.engine.requests import GRRequestType
 
 REASON = "NPU unconstrained beam_search requires candidate_width to match each stage's beam width"
-
-
-@pytest.fixture(scope="module", autouse=True)
-def _register_gr_request_types() -> None:
-    # These tests bypass normal EngineCore startup, so initialize their wire ABI explicitly.
-    register_engine_core_request_types()
 
 
 def _config(
@@ -151,13 +144,12 @@ def _core(config: Any) -> Any:
 
 def _dispatch(core: Any, request: BeamBatchRequest, path: str) -> None:
     if path == "submit":
-        _handle_submit_gr_session(core, request)
+        submit_gr_batch(core, request)
         request_type, payload = core.input_queue.get_nowait()
+        assert request_type is GRRequestType.SUBMIT_GR_SESSION
     else:
-        # The input-socket loop queues this decoded batch unchanged. Exercise
-        # the production busy-loop dispatch that consumes that queue item.
-        request_type, payload = EngineCoreRequestType.SUBMIT_GR_SESSION, request
-    assert dispatch_gr_engine_core_input(core, request_type, payload)
+        payload = request
+    _admit_gr_session(core, payload)
     assert core.input_queue.empty()
 
 
@@ -221,9 +213,10 @@ def test_inproc_npu_width_refusal_raises_admission_error(path: str) -> None:
     request = _request()
     with pytest.raises(GRAdmissionError, match="candidate_width.*beam width") as caught:
         if path == "submit":
-            _handle_submit_gr_session(core, request)
+            submit_gr_batch(core, request)
             request_type, payload = core.input_queue.get_nowait()
-            dispatch_gr_engine_core_input(core, request_type, payload)
+            assert request_type is GRRequestType.SUBMIT_GR_SESSION
+            _admit_gr_session(core, payload)
         else:
             _admit_gr_session(core, request)
     assert str(caught.value) == REASON

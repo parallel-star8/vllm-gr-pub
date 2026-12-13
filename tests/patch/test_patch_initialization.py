@@ -19,10 +19,9 @@ from vllm_gr.patch import (
 
 
 def test_patch_plans_preserve_process_responsibilities() -> None:
-    from vllm_gr.patch import _engine_core_beam_patches, _required_beam_patches
+    from vllm_gr.patch import _required_beam_patches
 
     frontend_patches = [patch.name for patch in _required_beam_patches()]
-    engine_core_patches = [patch.name for patch in _engine_core_beam_patches()]
 
     assert frontend_patches == [
         "flat_logprobs",
@@ -31,11 +30,6 @@ def test_patch_plans_preserve_process_responsibilities() -> None:
         "engine_args",
         "batch_and_fork",
     ]
-    assert engine_core_patches == [
-        "engine_core_requests",
-        "scheduler",
-    ]
-    assert set(frontend_patches).isdisjoint(engine_core_patches)
 
 
 @pytest.mark.l1  # type: ignore[misc]
@@ -194,33 +188,29 @@ def test_required_failures_are_visible(
         runtime_patch.initialize_required_beam_patches()
 
 
-def test_engine_core_child_uses_minimal_authoritative_initialization_path(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    import vllm_gr.patch as runtime_patch
-    from vllm_gr.v1.engine import engine_core_patch
+def test_core_factories_do_not_replace_native_core_classes() -> None:
+    from vllm.v1.engine import core as native_core
+    from vllm.v1.engine.core_client import InprocClient
 
-    calls: list[str] = []
-
-    def initialize() -> BeamPatchReport:
-        calls.append("initialize")
-        return BeamPatchReport(())
-
-    def original_run(*args: object, **kwargs: object) -> None:
-        calls.append("run")
-
-    monkeypatch.setattr(runtime_patch, "initialize_engine_core_beam_patches", initialize)
-    monkeypatch.setattr(engine_core_patch, "_run_engine_core_active", False)
-    monkeypatch.setattr(
-        engine_core_patch.run_engine_core,
-        "_original_run_engine_core",
-        original_run,
-        raising=False,
+    from vllm_gr.v1.engine.factory import (
+        install_gr_core_factories,
+        validate_gr_core_factories,
     )
+    from vllm_gr.v1.engine.gr_engine_core import GREngineCore, GREngineCoreProc
 
-    engine_core_patch.run_engine_core()
-
-    assert calls == ["initialize", "run"]
+    classes = (native_core.EngineCore, native_core.EngineCoreProc, InprocClient)
+    methods = tuple(cls.__init__ for cls in classes)
+    install_gr_core_factories()
+    install_gr_core_factories()
+    assert validate_gr_core_factories() is None
+    assert (native_core.EngineCore, native_core.EngineCoreProc, InprocClient) == classes
+    assert tuple(cls.__init__ for cls in classes) == methods
+    assert GREngineCoreProc.__mro__[:4] == (
+        GREngineCoreProc,
+        native_core.EngineCoreProc,
+        GREngineCore,
+        native_core.EngineCore,
+    )
 
 
 def test_plugin_exposes_simple_per_patch_status(
@@ -254,40 +244,18 @@ def test_plugin_exposes_simple_per_patch_status(
 
 
 @pytest.mark.l1  # type: ignore[misc]
-@pytest.mark.parametrize(  # type: ignore[misc]
-    ("missing", "intact"),
-    [("update_from_output", "schedule"), ("schedule", "update_from_output")],
-)
-def test_scheduler_plan_repairs_partial_install(
-    monkeypatch: pytest.MonkeyPatch, missing: str, intact: str
-) -> None:
-    from inspect import unwrap
-
-    from vllm.v1.core.sched import scheduler as native
+def test_engine_patch_plan_keeps_native_scheduler_classes_unchanged() -> None:
+    from vllm.v1.core.sched.async_scheduler import AsyncScheduler
+    from vllm.v1.core.sched.scheduler import Scheduler
 
     from vllm_gr import patch
 
-    class IsolatedScheduler(native.Scheduler):  # type: ignore[misc]
-        pass
-
-    original = {name: unwrap(getattr(native.Scheduler, name)) for name in (missing, intact)}
-    for name, method in original.items():
-        monkeypatch.setattr(IsolatedScheduler, name, method)
-    monkeypatch.setattr(native, "Scheduler", IsolatedScheduler)
-    monkeypatch.setattr(patch, "_LAST_BEAM_PATCH_REPORT", None)
-    scheduler_patch = next(p for p in patch._engine_core_beam_patches() if p.name == "scheduler")
-
-    def install() -> BeamPatchStatus:
-        return patch._initialize_beam_patch_plan((scheduler_patch,)).results[0].status
-
-    assert install() is BeamPatchStatus.APPLIED
-    surviving_wrapper = getattr(IsolatedScheduler, intact)
-    monkeypatch.setattr(IsolatedScheduler, missing, original[missing])
-    assert scheduler_patch.verify() is not None
-    assert install() is BeamPatchStatus.APPLIED
-    assert getattr(IsolatedScheduler, missing).__wrapped__ is original[missing]
-    assert getattr(IsolatedScheduler, intact) is surviving_wrapper
-    assert install() is BeamPatchStatus.ALREADY_APPLIED
+    methods = ("__init__", "schedule", "update_from_output", "add_request", "finish_requests")
+    original = {
+        (cls, name): getattr(cls, name) for cls in (Scheduler, AsyncScheduler) for name in methods
+    }
+    patch.install_engine_session_hooks()
+    assert all(getattr(cls, name) is method for (cls, name), method in original.items())
 
 
 def test_npu_spawn_patch_wraps_upstream_force_spawn_and_both_bindings(
@@ -354,11 +322,6 @@ def test_npu_spawn_patch_forces_spawn_only_when_npu_initialized(
     [
         ("AsyncMPClient", "submit_gr_session_async"),
         ("SyncMPClient", "submit_gr_session"),
-        ("InprocClient", "submit_gr_session"),
-        ("InprocClient", "get_output"),
-        ("InprocClient", "add_request"),
-        ("InprocClient", "abort_requests"),
-        ("InprocClient", "shutdown"),
     ],
 )  # type: ignore[misc]
 def test_client_validator_rejects_missing_client_patch(

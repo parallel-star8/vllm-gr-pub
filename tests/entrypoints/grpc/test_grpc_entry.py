@@ -15,6 +15,7 @@ from unittest.mock import AsyncMock, Mock
 
 import numpy as np
 import pytest
+from numpy.typing import NDArray
 
 grpc = pytest.importorskip("grpc", minversion="1.84.0", reason="install vllm-gr[grpc]")
 pytest.importorskip("google.protobuf", minversion="7.35.1", reason="install vllm-gr[grpc]")
@@ -429,7 +430,7 @@ def test_dynamic_beam_default_result_width_over_grpc() -> None:
 
 def _columns_result(session_id: str, request: Any) -> BeamBatchResult:
     """Equal-length columnar terminal result for binary-response wiring."""
-    tokens = np.arange(6, dtype="<i4").reshape(2, 3)
+    tokens: NDArray[np.int32] = np.arange(6, dtype="<i4").reshape(2, 3)
     scores = np.array([-1.0, -2.0], dtype="<f4")
     parents = np.array([[0, 0, 0], [0, 1, 0]], dtype="<i4")
     parent_bytes = parents.tobytes() if request.output_options.include_parent_beam_indices else None
@@ -679,10 +680,7 @@ def test_invalid_trie_uses_core_admission_and_service_recovers(
 ) -> None:
     from queue import Queue
 
-    from vllm_gr.v1.engine.core import _handle_submit_gr_session
-    from vllm_gr.v1.engine.wire import register_engine_core_request_types
-
-    register_engine_core_request_types()
+    from tests.helpers.core_requests import submit_gr_batch
 
     async def run() -> None:
         async with connection() as (stub, backend, submitted, servicer):
@@ -695,7 +693,7 @@ def test_invalid_trie_uses_core_admission_and_service_recovers(
 
             async def submit(request: Any) -> Any:
                 # Exercise the real Core admission boundary against the loaded count.
-                _handle_submit_gr_session(core, request)
+                submit_gr_batch(core, request)
                 return await original_submit(request)
 
             backend.submit_gr_session = submit
@@ -734,6 +732,7 @@ def test_mixed_batch_queue_rejection_is_atomic_and_service_recovers(
     from vllm.v1.engine import EngineCoreOutputs
     from vllm.v1.engine.output_processor import OutputProcessor
 
+    from tests.helpers.core_requests import submit_gr_batch
     from tests.v1.engine.test_gr_admission_queue import worker_receipt
     from vllm_gr.v1.beam.dispatch import GR_BATCH_RESULT_ATTR
     from vllm_gr.v1.engine.beam_session_client import (
@@ -793,7 +792,7 @@ def test_mixed_batch_queue_rejection_is_atomic_and_service_recovers(
                 submitted.append(request)
                 for item in request.items:
                     item.request.client_index = 3
-                core._handle_submit_gr_session(request)
+                submit_gr_batch(core, request)
                 core._process_input_queue()
                 if core.scheduler.has_requests():
                     finish_batch(request)
@@ -963,7 +962,7 @@ def test_binary_prompt_length_is_inferred_per_batch_member() -> None:
     lengths = [1, 2, 3, 4096]
     requests = [message(i) for i in range(4)]
     for request, length in zip(requests, lengths, strict=True):
-        tokens = np.arange(length, dtype="<i8") % 128
+        tokens: NDArray[np.int64] = np.arange(length, dtype="<i8") % 128
         request.tokenized.input_ids_i64_le = tokens.tobytes()
     batch, _ = servicer.build_batch(requests)
     for item, length in zip(batch.items, lengths, strict=True):

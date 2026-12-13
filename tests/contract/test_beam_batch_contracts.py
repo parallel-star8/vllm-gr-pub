@@ -38,7 +38,6 @@ from vllm_gr.v1.beam.batch_contracts import (
     validate_beam_batch_result,
 )
 from vllm_gr.v1.engine.beam_session_client import _terminal_result
-from vllm_gr.v1.engine.codec import build_engine_core_decoders
 
 
 def _engine_request(
@@ -200,6 +199,7 @@ def test_to_int64_tokens_normalizes_or_fails_closed() -> None:
     assert tokens.tolist() == [1, 2, 3]
     # Canonical arrays cross the boundary without a copy.
     assert to_int64_tokens(tokens) is tokens
+    bad: object
     for bad in (
         np.array([1, 2], dtype=np.int32),
         np.array([[1, 2], [3, 4]], dtype=np.int64),
@@ -225,6 +225,7 @@ def test_batch_contract_rejects_non_canonical_token_arrays() -> None:
         values["prompt_token_ids"] = tokens
         return BeamEngineCoreRequest(**values)
 
+    bad: object
     for bad in (
         np.array([[1, 2], [3, 4]], dtype=np.int64),
         np.array([1, 2], dtype=np.int32),
@@ -654,7 +655,7 @@ def test_production_codec_round_trips_request_and_terminal_result() -> None:
     sampling.extra_args = {USER_KV_EXTRA_ARG: ref.to_wire()}
     result = _success(request)
     frames = MsgpackEncoder().encode(request)
-    decoded = build_engine_core_decoders(None).submit_gr_session.decode(frames)
+    decoded = MsgpackDecoder(BeamBatchRequest).decode(frames)
     assert decoded.items[0].request.sampling_params.extra_args == sampling.extra_args
     encoder = MsgpackEncoder()
     assert [bytes(frame) for frame in encoder.encode(decoded)] == [
@@ -689,14 +690,12 @@ def test_production_codec_preserves_nested_engine_request_tensor_frames() -> Non
     engine_request = _engine_request("request-0", [1, 2])
     engine_request.prompt_embeds = torch.arange(256, dtype=torch.float32).reshape(2, 128)
     request = _request(items=(BeamBatchItem(0, engine_request),))
-    decoded = build_engine_core_decoders(None).submit_gr_session.decode(
-        MsgpackEncoder().encode(request)
-    )
+    decoded = MsgpackDecoder(BeamBatchRequest).decode(MsgpackEncoder().encode(request))
     torch.testing.assert_close(decoded.items[0].request.prompt_embeds, engine_request.prompt_embeds)
 
 
 def test_wire_decode_and_request_validation_have_distinct_boundaries() -> None:
-    decoder = build_engine_core_decoders(None).submit_gr_session
+    decoder = MsgpackDecoder(BeamBatchRequest)
     frames = MsgpackEncoder().encode(_request())
     with pytest.raises(msgspec.DecodeError):
         decoder.decode([bytes(frames[0])[:4]])

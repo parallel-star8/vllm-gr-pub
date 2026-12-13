@@ -14,9 +14,10 @@ import pytest
 
 pytest.importorskip("vllm")
 
-from vllm.v1.engine.core_client import InprocClient  # noqa: E402
 from vllm.v1.engine.exceptions import EngineDeadError  # noqa: E402
 
+from tests.helpers.beam_requests import make_batch_request
+from vllm_gr.v1.engine.core_client import GRInprocClient as InprocClient
 from vllm_gr.v1.engine.core_client import inproc_engine_failure
 from vllm_gr.v1.engine.core_client_patch import apply_engine_client_patches
 
@@ -102,7 +103,7 @@ def test_a_healthy_inproc_engine_is_unchanged() -> None:
     client.add_request(SimpleNamespace(request_id="next"))
     client.abort_requests(["session-0"])
     client.abort_requests([])
-    batch = object()
+    batch = make_batch_request()
     client.submit_gr_session(batch)
 
     assert core.steps == 2

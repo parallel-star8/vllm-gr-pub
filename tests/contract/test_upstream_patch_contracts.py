@@ -115,7 +115,7 @@ def test_core_hot_update_utility_contracts(monkeypatch: pytest.MonkeyPatch) -> N
 
     from vllm.v1.engine.core import EngineCoreProc
 
-    from vllm_gr.v1.engine import hot_update
+    from vllm_gr.v1.engine.gr_engine_core import GREngineCoreProc
 
     assert _parameter_names(EngineCoreProc.pause_scheduler) == [
         "self",
@@ -125,15 +125,13 @@ def test_core_hot_update_utility_contracts(monkeypatch: pytest.MonkeyPatch) -> N
     ]
     assert _parameter_names(EngineCoreProc.resume_scheduler) == ["self"]
 
-    class Core(EngineCoreProc):
+    class Core(GREngineCoreProc):
         pass
 
     native_pause, native_resume = Core.pause_scheduler, Core.resume_scheduler
-    hot_update.install_core_hot_update_hooks(Core)
     installed = {
         name: getattr(Core, name) for name in ("service_status", "pause", "resume", "reload_trie")
     }
-    hot_update.install_core_hot_update_hooks(Core)
     assert all(getattr(Core, name) is method for name, method in installed.items())
     assert Core.pause_scheduler is native_pause and Core.resume_scheduler is native_resume
 
@@ -155,8 +153,22 @@ def test_scheduler_contracts() -> None:
     from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.core.sched.scheduler import Scheduler
 
+    from vllm_gr.v1.core.sched.gr_scheduler import GRAsyncScheduler, GRSchedulerMixin
+
     assert _parameter_names(Scheduler.schedule) == ["self", "throttle_prefills"]
     assert inspect.signature(Scheduler.schedule).parameters["throttle_prefills"].default is False
+    for method in (
+        "schedule",
+        "add_request",
+        "finish_requests",
+        "reset_prefix_cache",
+        "update_from_output",
+    ):
+        assert _parameter_names(getattr(GRSchedulerMixin, method)) == _parameter_names(
+            getattr(Scheduler, method)
+        )
+        assert getattr(Scheduler, method).__module__ == "vllm.v1.core.sched.scheduler"
+    assert GRAsyncScheduler.__module__ == "vllm_gr.v1.core.sched.gr_scheduler"
     assert not hasattr(SchedulerOutput, "__slots__")
 
 
@@ -222,3 +234,14 @@ def test_gpu_model_runner_private_method_contracts() -> None:
 
 
 pytestmark = pytest.mark.cpu_test
+
+
+def test_gr_kv_manager_preserves_native_method_parameters() -> None:
+    from vllm.v1.core.kv_cache_manager import KVCacheManager
+
+    from vllm_gr.v1.core.gr_kv_cache_manager import GRKVCacheManager
+
+    for name in ("allocate_slots", "get_computed_blocks", "cache_blocks"):
+        assert _parameter_names(getattr(GRKVCacheManager, name)) == _parameter_names(
+            getattr(KVCacheManager, name)
+        )

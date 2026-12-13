@@ -19,6 +19,9 @@ import torch
 def _load() -> Any:
     if "vllm.platforms.rocm" in sys.modules:
         return import_module("vllm_gr.platforms.rocm.platform").RocmGRPlatform
+    # Shared config imports can initialize Torch Dynamo device properties.
+    # Finish them before replacing the AMD architecture probe with a stub.
+    import_module("vllm_gr.platforms.cuda_family")
     original = torch.cuda.get_device_properties
     torch.cuda.get_device_properties = lambda *args, **kwargs: SimpleNamespace(gcnArchName="gfx942")
     try:

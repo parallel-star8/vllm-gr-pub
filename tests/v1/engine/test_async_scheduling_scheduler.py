@@ -16,7 +16,6 @@ import pytest
 import torch
 from vllm.config import CacheConfig, ModelConfig, SchedulerConfig, VllmConfig
 from vllm.platforms import current_platform
-from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
 from vllm.v1.engine import FinishReason
 from vllm.v1.kv_cache_interface import (
@@ -48,6 +47,7 @@ from vllm_gr.v1.beam.dispatch import (
 )
 from vllm_gr.v1.core.sched.beam_async_scheduler import consume_gr_retirement
 from vllm_gr.v1.core.sched.beam_session import GRResourceStatus
+from vllm_gr.v1.core.sched.gr_scheduler import GRAsyncScheduler
 
 pytestmark = [
     pytest.mark.cpu_test,
@@ -63,9 +63,6 @@ def scheduler(tmp_path, request):
     if current_platform.device_type == "npu":
         pytest.skip("V1 async scheduler tests are temporarily disabled on NPU")
 
-    from vllm_gr.v1.core.sched.scheduler_patch import apply_scheduler_patch
-
-    apply_scheduler_patch()
     (tmp_path / "config.json").write_text(
         json.dumps(
             {
@@ -124,7 +121,7 @@ def scheduler(tmp_path, request):
         StructuredOutputManager.accept_tokens, structured_output
     )
     register_all_kvcache_specs(config)
-    return AsyncScheduler(config, kv, structured_output, block_size=16)
+    return GRAsyncScheduler(config, kv, structured_output, block_size=16)
 
 
 def add(scheduler, name, prompt=7, n=3):
@@ -446,8 +443,6 @@ def test_async_output_failure_reaches_native_multiproc_failure_channel():
     from vllm.v1.executor.multiproc_executor import WorkerProc
     from vllm.v1.outputs import AsyncModelRunnerOutput
 
-    from vllm_gr.v1.worker.gr_async_output import install_async_output_guard
-
     class BrokenD2H(AsyncModelRunnerOutput):
         def get_kv_connector_output(self):
             return None
@@ -455,7 +450,6 @@ def test_async_output_failure_reaches_native_multiproc_failure_channel():
         def get_output(self):
             raise RuntimeError("injected D2H failure")
 
-    install_async_output_guard()
     responses: list[tuple[Any, object]] = []
     worker = SimpleNamespace(worker_response_mq=SimpleNamespace(enqueue=responses.append))
     WorkerProc.enqueue_output(worker, BrokenD2H())

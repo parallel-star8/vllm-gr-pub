@@ -19,7 +19,7 @@ selection and ownership.
 | Process | Activation |
 | --- | --- |
 | Frontend | The frontend patch plan installs the GR configuration and request adapters before native engine construction. |
-| EngineCore | EngineCore installs and verifies the dispatch and scheduling hooks, then checks actual Worker readiness before accepting requests. |
+| EngineCore | Explicit client and process factories select GR Core subclasses. Owned initialization selects the scheduler and verifies Worker readiness before IO and READY. |
 | Worker | The selected GR Worker constructs its ModelRunner subclass and installs the remaining compatibility hooks at the required lifecycle points. Model loading constructs backend-owned Attention Impls and initializes runner-owned constraints. |
 
 Backend ownership identifies the shipped platform class responsible for a
@@ -51,6 +51,44 @@ pin under `rocm` in `current_runtime`.
 | Owner and installer | The module that owns the behavior and the callable that installs it. |
 | Risk | `critical` hooks can change upstream control flow or wire values; `high` hooks change scheduling, loading or device setup; `medium` hooks are bounded adapters. |
 | Process roles | Processes that must install or verify the hook. |
+
+## Scheduler composition
+
+Beam engines select the importable `GRAsyncScheduler` through native
+`SchedulerConfig.scheduler_cls`. `GRSchedulerMixin` owns grouped admission,
+stage metadata, retirement and terminal delivery while delegating to the
+native asynchronous scheduler. Ordinary engines retain their native scheduler
+class. The native scheduler classes are not modified.
+
+At construction, `GRKVCacheManager.wrap` adopts the existing manager and its
+uniform coordinator without rebuilding their block pool. Allocation and
+prefix lookup use explicit scopes. The permanent manager prompt-cache guard
+and the scheduling-only coordinator guard remain separate, covering both
+native cache-write entry points. Scheduling temporarily removes non-owner
+requests and restores them on the same native FCFS/priority queue objects,
+including on exceptions.
+
+Ascend BatchJobAware and ShortRequestFirst select explicit static scheduler
+subclasses and construct GR waiting queues with the vendor policy parameters
+and collaborators before admitting any requests. Their queue
+subclasses expose only the admitted owner during GR scheduling, using the
+original GR iteration/removal order. Hidden requests remain in native storage:
+removing and reinserting them would reset SRF ages and pins or change job
+cold-start counters. No scheduler queue attribute is replaced during a step.
+Ordinary operations still use the vendor policy. DyntraLB and Recompute are
+rejected before construction because their KV-consumer requirements conflict
+with GR's KV-transfer and data-parallel restrictions.
+
+The Beam lifecycle still supplies User KV computed blocks, reclaims idle
+history for allocation and retries a cold Prefill when a warm hit pins unusable
+capacity. History publication waits for successful Worker retirement. Busy
+prefix resets are rejected, and failed native resets restore directory pins.
+
+Contracts are covered by `test_scheduler_selection.py`,
+`test_gr_waiting_queues.py`, `test_gr_policy_queue.py`,
+`test_gr_kv_cache_manager.py` and the native scheduler lifecycle tests.
+`GR-PATCH-010` is retired because these are explicit
+class/configuration responsibilities rather than native Scheduler patches.
 
 ## Active patches
 
@@ -156,30 +194,32 @@ Client extensions submit a whole Beam session and route its wait, abort and
 release operations. A rejected submission must preserve the identity that the
 frontend uses to complete the request.
 
-### GR-PATCH-008 — EngineCoreRequestType Extension
+### GR-PATCH-009 — GR Core Construction and Atomic Submission
 
 Scope: `core`; backend ID: `null`
 
-Owner: `vllm_gr/v1/engine/wire.py`
+Owner: `vllm_gr/v1/engine/factory.py, process.py, gr_engine_core.py, and requests.py`
 
-Installer: `vllm_gr.v1.engine.wire.register_engine_core_request_types`
+Installer: `vllm_gr.v1.engine.factory.install_gr_core_factories`
 
-Risk: `critical`; process roles: `api_server`, `engine_core`
+Two native client factories and the manager construction binding select static
+GR Core classes for Beam or CUSTOM attention. Ordinary engines use native Core
+classes. The owned GR process uses a typed independent submission message and
+a socket adapter that preserves the native handshake and ordinary control paths.
+The GR message uses its own Enum without changing native Enum members. Native
+output waiting remains inherited: independent submissions wait for an in-flight
+ordinary result to be consumed, avoiding an early mixed-request rejection when
+that result completes the ordinary request. GR validates DP, Ray and the pinned
+runtime before starting an executor. The owned entry preserves signal, watchdog,
+failure notification and shutdown handling.
 
-GR adds a wire discriminator for grouped session submission to the native
-request type. An upstream enum value collision could send a valid message to
-the wrong handler.
-
-### GR-PATCH-009 — EngineCore Lifecycle and Socket Processing
-
-Scope: `core`; backend ID: `null`
-
-Owner: `vllm_gr/v1/engine/core.py, core_socket.py, engine_core_patch.py, and hot_update.py`
-
-Installer: `vllm_gr.v1.engine.engine_core_patch.apply_engine_core_request_patches`
+Owned GR Core execution requires the vLLM 0.34 API family. The previous MUSA
+0.32 event-loop compatibility path is unsupported; its vendor runtime must
+upgrade before enabling GR Core execution. Platform installation pins do not
+override this construction-time requirement.
 
 With `gr.user_kv.enabled`, the constructor also checks static requirements
-before native startup, including for direct EngineCore callers. After Worker
+before native startup, including for direct GREngineCore callers. After Worker
 readiness, `vllm_gr/v1/engine/user_kv_init.py` checks native KV storage and
 binds the directory with the Ascend V2 policy for exact TND Prefill and xllm
 Beam Decode FULL captures at B=1. The policy reads bounds and shapes from live
@@ -187,41 +227,18 @@ graphs. A shape or binding miss for a managed request produces a terminal
 failure receipt with zero sampled tokens. Already issued stages drain before
 Worker retirement releases the session.
 
-Risk: `critical`; process roles: `engine_core`
+Risk: `critical`; process roles: `main`, `api_server`, `engine_core`
 
 EngineCore admits grouped submissions and routes their terminal results and
 retirement acknowledgements. Native socket dispatch and output collection must
 keep ordinary requests progressing alongside GR work.
-The native pause methods reject a cache clear while keeping an active GR
+The GR pause methods reject a cache clear while keeping an active GR
 session before changing the pause state.
 
 Worker readiness records the Backend/Impl classes constructed by native Attention
 and each Impl's resolved decode mode. The runner validates these pairs without
 selecting or rebinding a separate attention execution object. Model load failure,
 reload cleanup, and selector-cache fences remain active.
-
-### GR-PATCH-010 — Scheduler Beam Override
-
-Scope: `core`; backend ID: `null`
-
-Owner: `vllm_gr/v1/core/sched/scheduler_patch.py and beam_async_scheduler.py`
-
-Installer: `vllm_gr.v1.core.sched.scheduler_patch.apply_scheduler_patch`
-
-The Scheduler hook delegates User KV work to the Beam scheduler lifecycle.
-During native scheduling, it supplies computed blocks and retries allocation
-after reclaiming idle history. If an idle hit pins unused pages and blocks
-the first Prefill allocation, the scheduler may reclaim the hit and try one
-cold Prefill on the next schedule. An unserviceable request finishes through
-the User KV admission failure path. The lifecycle publishes staged history
-only after the Worker has retired and the session has succeeded. A busy reset is rejected,
-and a failed native reset restores the directory pins.
-
-Risk: `critical`; process roles: `engine_core`
-
-Scheduling attaches Beam stage and retirement metadata to native scheduler
-outputs. Logical token accounting and outstanding worker receipts must agree
-before the next owner can be admitted.
 
 ### GR-PATCH-015 — Sliced Vocabulary Projection
 
@@ -268,8 +285,9 @@ Risk: `high`; process roles: `main`, `engine_core`, `worker`
 
 The [Ascend configuration patch](../../vllm_gr/platforms/ascend/config_compat.py)
 retains GR settings while filtering keys passed to the native configuration
-reader. Fresh EngineCore processes install the common plan before native
-construction. Worker startup also refreshes the filter's native bindings.
+reader. The owned GR entry initializes the filtered vendor config before Core
+construction. Ordinary native vendor entries retain the config sanitizer.
+Worker startup also refreshes the filter's native bindings.
 
 ### GR-PATCH-021 — Contiguous Beam Prefix KV
 
@@ -326,3 +344,5 @@ installer and no entry in the checked list above.
 | `GR-PATCH-018` | `penalties_triton_warmup` | Ascend V2 skips native sampler warmup for Beam-only deployments and keeps it for mixed serving |
 | `GR-PATCH-022` | Prefix-cache hash memoization | Native 0.34 hash chains keep frontend and EngineCore consistent |
 | `GR-PATCH-023` | Ascend V1 `NPUModelRunner._may_reorder_batch` | Ascend V2 selects Prefill logits and assembles Decode prefix tables in Beam session order |
+| `GR-PATCH-010` | Native Scheduler lifecycle methods and per-step queue/KV replacement | Importable GR scheduler subclasses and explicit admission/cache scopes preserve native classes and queue objects |
+| `GR-PATCH-008` | Native request Enum extension | A separate GR Enum owns the independent submission kind; native Enum members stay unchanged |
