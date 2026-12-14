@@ -502,3 +502,33 @@ def test_existing_runner_reads_republished_config() -> None:
         cfg = GRConfig(beam_max_width=width)
         cfg.write_to_vllm_config(host)
         assert _get_gr_config(runner) is cfg
+
+
+def test_platform_replaced_additional_config_receives_limits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vllm_gr.engine import arg_utils_gr
+
+    host = SimpleNamespace(
+        additional_config={},
+        scheduler_config=SimpleNamespace(max_num_seqs=8, async_scheduling=True),
+        parallel_config=SimpleNamespace(data_parallel_size=1, use_ray=False),
+    )
+    original_additional = host.additional_config
+    platform = test_platform("cuda")
+
+    def replace_additional(config: SimpleNamespace) -> None:
+        config.additional_config = dict(config.additional_config)
+
+    monkeypatch.setattr(platform, "check_and_update_gr_config", replace_additional)
+    monkeypatch.setattr(arg_utils_gr, "origin_create_engine_config", lambda *a: host)
+    monkeypatch.setattr(arg_utils_gr, "get_current_gr_platform", lambda: platform)
+    assert (
+        arg_utils_gr.create_engine_config(
+            SimpleNamespace(additional_config={"vllm_gr": {"gr": {}}})
+        )
+        is host
+    )
+    assert host.additional_config is not original_additional
+    assert "vllm_gr_limits" in host.additional_config
+    assert "vllm_gr_limits" not in original_additional

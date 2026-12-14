@@ -66,6 +66,7 @@ def test_vllm_core_patch_contract() -> None:
         ("backend", "attn_selector_config", "num_heads", "_run_kv_cache_dtype"),
     )
     _assert_parameter_prefix(EngineCore.__init__, ("self", "vllm_config", "executor_class"))
+    _assert_parameter_prefix(EngineCore._initialize_kv_caches, ("self", "vllm_config"))
     assert callable(EngineCoreProc.run_engine_core)
     assert {"dp_rank", "local_dp_rank"}.issubset(
         inspect.signature(EngineCoreProc.run_engine_core).parameters

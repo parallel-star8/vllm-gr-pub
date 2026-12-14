@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 
@@ -12,6 +12,8 @@ from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.sched.interface import PauseState
+from vllm.v1.core.sched.request_queue import FCFSRequestQueue, PriorityRequestQueue
+from vllm.v1.request import Request
 
 from vllm_gr.config.execution import validate_gr_execution_config
 from vllm_gr.user_kv import USER_KV_EXTRA_ARG
@@ -153,32 +155,58 @@ def _admit_owner(scheduler: Any) -> GRSessionState | None:
     return session
 
 
-class _AdmissionQueue:
-    """Filtered native queue: hidden requests retain their objects and FIFO positions."""
+@contextmanager
+def _isolate_waiting_requests(
+    queues: Sequence[Any], owner_ids: Collection[str], requests: Mapping[str, Request]
+) -> Iterator[None]:
+    """Suspend only queues containing other batches, keeping the native objects."""
 
-    def __init__(self, queue: Any, owner_ids: tuple[str, ...]):
-        self.queue = queue
-        self.owner_ids = frozenset(owner_ids)
+    def can_restore(request: Request) -> bool:
+        # IDs can be reused, and an in-flight KV load can delay removal after abort.
+        return requests.get(request.request_id) is request and not request.is_finished()
 
-    def __iter__(self):
-        return (r for r in self.queue if r.request_id in self.owner_ids)
-
-    def __len__(self):
-        return sum(1 for _ in self)
-
-    def __bool__(self):
-        return any(True for _ in self)
-
-    def peek_request(self):
-        return next(iter(self))
-
-    def pop_request(self):
-        request = self.peek_request()
-        self.queue.remove_request(request)
-        return request
-
-    def __getattr__(self, name):
-        return getattr(self.queue, name)
+    suspended = []
+    try:
+        for queue in queues:
+            if not queue or (len(queue) == 1 and queue.peek_request().request_id in owner_ids):
+                continue
+            original = list(queue)
+            hidden = [r for r in original if r.request_id not in owner_ids]
+            if hidden:
+                if type(queue) is FCFSRequestQueue:
+                    # remove_requests builds a set and filters the entire deque.
+                    # During Decode there are normally no owner slots to keep.
+                    queue.clear()
+                    if len(hidden) != len(original):
+                        queue.extend(r for r in original if r.request_id in owner_ids)
+                else:
+                    queue.remove_requests(hidden)
+                suspended.append((queue, original, hidden))
+        yield
+    finally:
+        for queue, original, hidden in reversed(suspended):
+            if type(queue) is FCFSRequestQueue and not queue:
+                queue.extend(filter(can_restore, hidden))
+            elif isinstance(queue, PriorityRequestQueue) or not queue:
+                for request in hidden:
+                    if can_restore(request):
+                        queue.add_request(request)
+            else:
+                # Keep preemptions at the front and native cached-prefix order
+                # in the surviving owner slots. Do not resurrect consumed owners.
+                remaining = set(queue)
+                initial = set(original)
+                survivors = iter([r for r in queue if r in initial])
+                added = [r for r in queue if r not in initial]
+                queue.clear()
+                queue.extend(r for r in added if r.request_id in owner_ids)
+                for request in original:
+                    if request.request_id in owner_ids:
+                        if request in remaining:
+                            queue.append(next(survivors))
+                    elif can_restore(request):
+                        queue.append(request)
+                queue.extend(r for r in added if r.request_id not in owner_ids)
 
 
 def _prefill_token_budget(scheduler: Any) -> int:
@@ -345,10 +373,6 @@ def gr_admission(scheduler: Any) -> Iterator[None]:
         with _user_kv_allocation(scheduler, None, cache):
             yield
         return
-    queues = {
-        name: getattr(scheduler, name)
-        for name in ("waiting", "kv_holding_waiting", "async_kv_waiting")
-    }
     budget = scheduler.max_num_scheduled_tokens
     manager = scheduler.kv_cache_manager
     pins: tuple[KVCacheBlock, ...] = ()
@@ -418,15 +442,27 @@ def gr_admission(scheduler: Any) -> Iterator[None]:
         pool = manager.block_pool
         pool.touch(pins)
         try:
-            for name, queue in queues.items():
-                setattr(scheduler, name, _AdmissionQueue(queue, owner_ids))
             manager.allocate_slots = reserve
             if not issue:
                 scheduler.max_num_scheduled_tokens = 0
-            yield
+            waiting = scheduler.waiting
+            holding = scheduler.kv_holding_waiting
+            loading = scheduler.async_kv_waiting
+            if (
+                not holding
+                and not loading
+                and (
+                    not waiting
+                    or (len(waiting) == 1 and waiting.peek_request().request_id in owner_id_set)
+                )
+            ):
+                yield
+            else:
+                with _isolate_waiting_requests(
+                    (waiting, holding, loading), owner_id_set, scheduler.requests
+                ):
+                    yield
         finally:
-            for name, queue in queues.items():
-                setattr(scheduler, name, queue)
             scheduler.max_num_scheduled_tokens = budget
             manager.allocate_slots = allocate
             pool.free_blocks(reversed(pins))
@@ -1148,13 +1184,3 @@ def release_gr_session(scheduler: Any, session_id: str) -> None:
             "Asynchronous scheduling release requires a matching Worker retirement proof"
         )
     _release_owner(scheduler, session)
-
-
-def install_gr_scheduler_methods(scheduler_cls: type[Any]) -> None:
-    scheduler_cls.add_gr_session = add_gr_session
-    scheduler_cls.can_issue_gr_stage = can_issue_gr_stage
-    scheduler_cls.attach_gr_stage_metadata = attach_gr_stage_metadata
-    scheduler_cls.update_gr_from_output = update_gr_from_output
-    scheduler_cls.finish_gr_session = finish_gr_session
-    scheduler_cls.abort_gr_session = abort_gr_session
-    scheduler_cls.release_gr_session = release_gr_session

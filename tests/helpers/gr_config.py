@@ -75,12 +75,23 @@ def publish_test_limits(config: Any, device: str) -> None:
     config.additional_config["vllm_gr_limits"] = asdict(limits)
 
 
+class SchedulerConfigStub(SimpleNamespace):
+    """Resolve the native scheduler on the lightweight engine config fixtures."""
+
+    scheduler_cls: Any = None
+
+    def get_scheduler_cls(self) -> Any:
+        from vllm.config import SchedulerConfig
+
+        return SchedulerConfig.get_scheduler_cls(self)
+
+
 def config_host(
     additional_config: object | None = None, *, device: str = "cuda"
 ) -> SimpleNamespace:
     return SimpleNamespace(
         additional_config={} if additional_config is None else additional_config,
-        scheduler_config=SimpleNamespace(async_scheduling=True, max_num_batched_tokens=8192),
+        scheduler_config=SchedulerConfigStub(async_scheduling=True, max_num_batched_tokens=8192),
         cache_config=SimpleNamespace(block_size=16, user_specified_block_size=False),
         model_config=SimpleNamespace(
             is_hybrid=False, hf_config=SimpleNamespace(num_key_value_heads=8, head_dim=128)

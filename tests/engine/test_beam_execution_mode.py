@@ -7,7 +7,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from tests.helpers.gr_config import test_platform
+from tests.helpers.gr_config import SchedulerConfigStub, test_platform
 from vllm_gr.config import (
     ConstraintConfig,
     GRConfig,
@@ -78,7 +78,7 @@ def test_cuda_compilation_settings_preserve_native_cache_identity(
     original_hash = hash_config(compilation)
     config = SimpleNamespace(
         additional_config={},
-        scheduler_config=SimpleNamespace(async_scheduling=True, max_num_batched_tokens=8192),
+        scheduler_config=SchedulerConfigStub(async_scheduling=True, max_num_batched_tokens=8192),
         cache_config=SimpleNamespace(block_size=16, user_specified_block_size=False),
         model_config=SimpleNamespace(is_hybrid=False),
         compilation_config=compilation,

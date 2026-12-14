@@ -156,6 +156,8 @@ patches:
   installer: vllm_gr.v1.engine.engine_core_patch.apply_engine_core_request_patches
   activation: the shared EngineCore plan, including the sanitized NPU child entrypoint, detects incomplete request
     dispatch or Trie-capacity initialization. The constructor checks opt-in User KV settings before native startup.
+    When plugin loading occurs inside the first native constructor, KV initialization selects the Beam scheduler
+    before the native scheduler lookup.
     Before accepting requests it verifies actual Worker readiness, including the concrete Backend/Impl classes and
     resolved decode modes without an execution binding. After readiness and native KV validation, it binds Ascend
     B=1 history with the live Ascend V2 TND Prefill bounds and xllm Beam Decode FULL shapes.
@@ -177,7 +179,7 @@ patches:
   - tests/platforms/test_worker_readiness.py
   process_roles:
   - engine_core
-  target: vllm.v1.engine.core.EngineCoreProc and EngineCore.service_status/pause/resume/reload_trie,
+  target: vllm.v1.engine.core.EngineCoreProc and EngineCore.__init__/_initialize_kv_caches/service_status/pause/resume/reload_trie,
     with pause_scheduler on EngineCore and EngineCoreProc
   risk: critical
   contract: engine-core-signatures
@@ -186,17 +188,18 @@ patches:
 - id: GR-PATCH-010
   scope: core
   backend_id: null
-  owner: vllm_gr/v1/core/sched/scheduler_patch.py and beam_async_scheduler.py
+  owner: vllm_gr/v1/core/sched/gr_scheduler.py and beam_async_scheduler.py
   shared_helpers: vllm_gr/v1/core/sched/beam_session.py, vllm_gr/v1/beam/dispatch.py, vllm_gr/v1/core/user_kv_cache.py
-  installer: vllm_gr.v1.core.sched.scheduler_patch.apply_scheduler_patch
-  activation: the EngineCore patch plan detects a missing schedule or update_from_output wrapper.
+  installer: GRSchedulerMixin.schedule, gr_admission and _install_gr_prompt_cache_guard
+  activation: Only the configured Beam scheduler scopes native KV calls during scheduling.
     The Beam scheduler lifecycle supplies computed blocks and reclaims idle history during native allocation.
     If unused pages of the warm hit prevent a first Prefill allocation, it can replan once for cold Prefill.
     It publishes history after Worker retirement and preserves directory pins on failed native resets.
   validator_or_test:
-  - vllm_gr.v1.core.sched.scheduler_patch.validate_scheduler_patch
+  - tests/config/test_scheduler_selection.py
+  - tests/v1/core/test_gr_waiting_queues.py
   - tests/v1/engine/test_gr_async_scheduler.py
-  - tests/patch/test_patch_initialization.py::test_scheduler_plan_repairs_partial_install
+  - tests/patch/test_patch_initialization.py::test_engine_patch_plan_keeps_native_scheduler_classes_unchanged
   - tests/v1/core/test_user_kv_cache.py
   - tests/v1/engine/test_gr_async_scheduler.py::test_user_kv_native_prefill_admission_restores_methods_on_failure
   - tests/v1/engine/test_gr_async_scheduler.py::test_user_kv_idle_eviction_retries_native_allocation_without_owner
@@ -204,11 +207,10 @@ patches:
   - tests/v1/engine/test_gr_async_scheduler.py::test_user_kv_reset_waits_for_managed_session_retirement
   process_roles:
   - engine_core
-  target: Scheduler.schedule, Scheduler.update_from_output and Scheduler.reset_prefix_cache in vllm.v1.core.sched.scheduler,
-    with schedule-scoped KVCacheManager.allocate_slots and KVCacheManager.get_computed_blocks
+  target: KVCacheManager.allocate_slots, get_computed_blocks and cache_blocks, coordinator.cache_blocks
   risk: critical
   contract: scheduler-contract
-  removal_condition: explicit upstream scheduler metadata hooks carry grouped Beam state
+  removal_condition: native hooks cover per-request KV reservation, prompt publication and queue filtering
 - id: GR-PATCH-015
   scope: core
   backend_id: null

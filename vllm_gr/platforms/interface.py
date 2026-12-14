@@ -59,6 +59,14 @@ class GRPlatform(Platform):
     def get_gr_worker_cls(self) -> str:
         raise NotImplementedError(f"{self.backend_id} has no GR Worker")
 
+    def get_gr_scheduler_cls(self, native_scheduler_cls: type) -> type | None:
+        """Return the platform's static GR composition for a nonstandard scheduler.
+
+        Accept both the native class and the resulting composition on recheck.
+        Return None for unsupported classes. The caller owns config updates.
+        """
+        return None
+
     def check_environment(self) -> dict[str, str]:
         from .compat import check_vllm_runtime
 

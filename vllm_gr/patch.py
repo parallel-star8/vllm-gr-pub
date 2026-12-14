@@ -114,7 +114,6 @@ def install_engine_session_hooks() -> None:
 def _validate_engine_session_hooks() -> str | None:
     """Verify every target mutated by the grouped Beam engine installer."""
 
-    from vllm_gr.v1.core.sched.scheduler_patch import validate_scheduler_patch
     from vllm_gr.v1.engine.core_client_patch import (
         validate_async_llm_patch,
         validate_engine_clients_patch,
@@ -133,7 +132,6 @@ def _validate_engine_session_hooks() -> str | None:
             validate_async_llm_patch(),
             validate_engine_core_entrypoint_patch(),
             validate_engine_core_request_patch(),
-            validate_scheduler_patch(),
         )
         if detail is not None
     )
@@ -185,12 +183,6 @@ def _engine_core_beam_patches() -> tuple[BeamPatch, ...]:
             "vllm_gr.v1.engine.engine_core_patch",
             "apply_engine_core_request_patches",
             "validate_engine_core_request_group",
-        ),
-        _module_patch(
-            "scheduler",
-            "vllm_gr.v1.core.sched.scheduler_patch",
-            "apply_scheduler_patch",
-            "validate_scheduler_patch",
         ),
     )
 

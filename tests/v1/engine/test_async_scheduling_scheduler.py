@@ -16,9 +16,9 @@ import pytest
 import torch
 from vllm.config import CacheConfig, ModelConfig, SchedulerConfig, VllmConfig
 from vllm.platforms import current_platform
-from vllm.v1.core.sched.async_scheduler import AsyncScheduler
+from vllm.v1.core.sched.async_scheduler import AsyncScheduler as NativeAsyncScheduler
 from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
-from vllm.v1.engine import FinishReason
+from vllm.v1.engine import EngineCoreRequest, FinishReason
 from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
     KVCacheConfig,
@@ -30,6 +30,7 @@ from vllm.v1.structured_output import StructuredOutputManager
 
 from tests.helpers.beam_requests import make_batch_request
 from tests.helpers.gr_config import publish_test_limits
+from vllm_gr.config.scheduler import select_gr_scheduler
 from vllm_gr.v1.beam.batch_contracts import (
     PREFILL_BUDGET_EXCEEDED_CODE,
     BeamBatchOutput,
@@ -48,6 +49,7 @@ from vllm_gr.v1.beam.dispatch import (
 )
 from vllm_gr.v1.core.sched.beam_async_scheduler import consume_gr_retirement
 from vllm_gr.v1.core.sched.beam_session import GRResourceStatus
+from vllm_gr.v1.core.sched.gr_scheduler import GRSchedulerMixin
 
 pytestmark = [
     pytest.mark.cpu_test,
@@ -60,12 +62,24 @@ pytestmark = [
 
 @pytest.fixture
 def scheduler(tmp_path, request):
+    return _make_scheduler(tmp_path, prefix_caching=getattr(request, "param", False))
+
+
+def _scheduler_config() -> SchedulerConfig:
+    return SchedulerConfig(
+        max_model_len=64,
+        is_encoder_decoder=False,
+        max_num_batched_tokens=64,
+        max_num_seqs=4,
+        async_scheduling=True,
+        enable_chunked_prefill=False,
+    )
+
+
+def _scheduler_inputs(tmp_path, *, beam=True, prefix_caching=False, scheduler_config=None):
     if current_platform.device_type == "npu":
         pytest.skip("V1 async scheduler tests are temporarily disabled on NPU")
 
-    from vllm_gr.v1.core.sched.scheduler_patch import apply_scheduler_patch
-
-    apply_scheduler_patch()
     (tmp_path / "config.json").write_text(
         json.dumps(
             {
@@ -89,17 +103,8 @@ def scheduler(tmp_path, request):
             enforce_eager=True,
             dtype="half",
         ),
-        cache_config=CacheConfig(
-            block_size=16, enable_prefix_caching=getattr(request, "param", False)
-        ),
-        scheduler_config=SchedulerConfig(
-            max_model_len=64,
-            is_encoder_decoder=False,
-            max_num_batched_tokens=64,
-            max_num_seqs=4,
-            async_scheduling=True,
-            enable_chunked_prefill=False,
-        ),
+        cache_config=CacheConfig(block_size=16, enable_prefix_caching=prefix_caching),
+        scheduler_config=scheduler_config if scheduler_config is not None else _scheduler_config(),
         additional_config={"vllm_gr": {"gr": {"beam_width": [4] * 3, "candidate_width": [4] * 3}}},
     )
     # CPU platform setup disables asynchronous model execution. These tests
@@ -124,10 +129,142 @@ def scheduler(tmp_path, request):
         StructuredOutputManager.accept_tokens, structured_output
     )
     register_all_kvcache_specs(config)
-    return AsyncScheduler(config, kv, structured_output, block_size=16)
+    if not beam:
+        config.additional_config = {}
+    return config, kv, structured_output
 
 
-def add(scheduler, name, prompt=7, n=3):
+def _make_scheduler(tmp_path, **kwargs):
+    config, kv, structured_output = _scheduler_inputs(tmp_path, **kwargs)
+    select_gr_scheduler(config)
+    scheduler_cls = config.scheduler_config.get_scheduler_cls()
+    return scheduler_cls(config, kv, structured_output, block_size=16)
+
+
+class _ProfilingScheduler(NativeAsyncScheduler):
+    calls = 0
+
+    def schedule(self, throttle_prefills=False):
+        self.calls += 1
+        return super().schedule(throttle_prefills=throttle_prefills)
+
+
+class _ProfiledGRScheduler(GRSchedulerMixin, _ProfilingScheduler):
+    pass
+
+
+def _first_direct_engine_core(tmp_path, case):
+    from unittest.mock import Mock, patch
+
+    import vllm.plugins as plugins
+    import vllm.v1.engine.core as core
+
+    from vllm_gr.v1.core.sched.gr_scheduler import GRAsyncScheduler
+    from vllm_gr.v1.engine.engine_core_patch import apply_engine_core_request_patches
+
+    config, kv, structured = _scheduler_inputs(tmp_path)
+    original = config.scheduler_config
+    assert original.scheduler_cls is None
+    assert not getattr(core.EngineCore.__init__, "_gr_trie_capacity_patch", False)
+
+    executor = Mock()
+    if case == "platform":
+        original.scheduler_cls = _ProfilingScheduler
+    elif case == "user-kv":
+        config.additional_config["vllm_gr"]["gr"]["user_kv"] = {
+            "enabled": True,
+            "namespace": "test",
+            "max_users": 1,
+            "max_blocks": 8,
+        }
+        config.scheduler_config.enable_chunked_prefill = True
+    elif case != "supported":
+        from vllm.v1.core.sched.scheduler import Scheduler
+
+        original.scheduler_cls = Scheduler
+    if case == "shutdown-error":
+        executor.shutdown.side_effect = RuntimeError("shutdown failed")
+
+    # Discover the GR installer only inside the first native constructor.
+    with (
+        patch.object(plugins, "plugins_loaded", False),
+        patch(
+            "vllm_gr.platforms.interface.GRPlatform.get_gr_scheduler_cls",
+            return_value=_ProfiledGRScheduler if case == "platform" else None,
+        ),
+        patch.object(
+            plugins, "load_plugins_by_group", return_value={"gr": apply_engine_core_request_patches}
+        ),
+        patch.object(core.EngineCore, "_initialize_kv_caches", lambda self, vllm_config: kv),
+        patch.object(core.EngineCore, "_initialize_effective_attention_block_size"),
+        patch.object(core, "StructuredOutputManager", return_value=structured),
+        patch.object(core, "measure_encoder_output_widths"),
+    ):
+        if case not in ("supported", "platform"):
+            error = (
+                "enable_chunked_prefill" if case == "user-kv" else "GR Beam requires the standard"
+            )
+            with pytest.raises(ValueError, match=error):
+                core.EngineCore(config, lambda _: executor, log_stats=False)
+            executor.shutdown.assert_called_once_with()
+            return
+        engine = core.EngineCore(config, lambda _: executor, log_stats=False)
+    executor.shutdown.assert_not_called()
+    assert engine._gr_scheduler_checked
+    assert type(engine.scheduler) is (
+        _ProfiledGRScheduler if case == "platform" else GRAsyncScheduler
+    )
+    assert original.scheduler_cls is (_ProfilingScheduler if case == "platform" else None)
+    engine.add_request(_beam_request("first", n=1))
+    assert "first" in engine.scheduler._gr_v1_sessions
+    engine.add_request(_beam_request("second", n=1))
+    scheduled = engine.scheduler.schedule()
+    assert list(getattr(scheduled, GR_STAGE_OUTPUT_ATTR)) == ["first"]
+    if case == "platform":
+        assert engine.scheduler.calls == 1
+    engine.scheduler.finish_requests("second", RequestStatus.FINISHED_ABORTED)
+    engine.scheduler.update_from_output(scheduled, receipt(scheduled))
+    assert not engine.scheduler._gr_v1_sessions
+
+
+@pytest.mark.l2
+@pytest.mark.parametrize(
+    "case",
+    ["supported", "platform", "unsupported", "shutdown-error", "user-kv"],
+)
+def test_first_direct_engine_core_in_fresh_process(tmp_path, case):
+    with ProcessPoolExecutor(
+        max_workers=1, mp_context=multiprocessing.get_context("spawn")
+    ) as pool:
+        pool.submit(_first_direct_engine_core, tmp_path, case).result(timeout=120)
+
+
+@pytest.mark.parametrize("beam_first", [True, False])
+def test_mixed_engines_select_independent_classes_in_either_order(tmp_path, beam_first):
+    from vllm.v1.core.sched.async_scheduler import AsyncScheduler
+
+    from vllm_gr.v1.core.sched.gr_scheduler import GRAsyncScheduler
+
+    native_schedule = AsyncScheduler.schedule
+    shared = _scheduler_config()
+    engines = {
+        beam: _make_scheduler(tmp_path, beam=beam, scheduler_config=shared)
+        for beam in (beam_first, not beam_first)
+    }
+    assert engines[False].scheduler_config is shared
+    assert shared.scheduler_cls is None
+    assert shared.get_scheduler_cls() is AsyncScheduler
+    assert engines[True].scheduler_config is not shared
+    assert type(engines[True]) is GRAsyncScheduler
+    assert type(engines[False]) is AsyncScheduler
+    assert not hasattr(engines[False], "add_gr_session")
+    add(engines[True], "beam")
+    assert engines[True].schedule().num_scheduled_tokens == {"beam": 7}
+    assert not engines[False].schedule().num_scheduled_tokens
+    assert AsyncScheduler.schedule is native_schedule
+
+
+def _beam_request(name, prompt=7, n=3):
     batch = make_batch_request(n)
     batch.items[0].request.request_id = name
     batch.items[0].request.prompt_token_ids = np.full(prompt, 1, dtype=np.int64)
@@ -145,11 +282,15 @@ def add(scheduler, name, prompt=7, n=3):
         packed_request(batch.items[0].request), block_hasher=get_request_block_hasher(16, sha256)
     )
     native.gr_batch_request = batch
-    scheduler.add_request(native)
+    return native
+
+
+def add(scheduler, name, prompt=7, n=3):
+    scheduler.add_request(_beam_request(name, prompt, n))
     return scheduler._gr_v1_sessions[name]
 
 
-def packed_request(request):
+def packed_request(request: EngineCoreRequest) -> EngineCoreRequest:
     return msgspec.structs.replace(
         request, prompt_token_ids=request.prompt_token_ids.astype(np.int32)
     )
@@ -262,6 +403,141 @@ def test_native_finish_returns_original_requests_and_cleans_queues(scheduler, ru
     assert not scheduler.deferred_waiting
     assert not getattr(scheduler, "_gr_v1_sessions", {})
     assert scheduler.finish_requests(request.request_id, status) == []
+
+
+@pytest.mark.parametrize("raises", [False, True])
+@pytest.mark.parametrize("has_waiter", [False, True])
+@pytest.mark.parametrize("decode", [False, True])
+def test_reentrant_arrival_waits_for_native_pass(
+    scheduler: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    raises: bool,
+    has_waiter: bool,
+    decode: bool,
+) -> None:
+    from vllm.v1.core.sched.async_scheduler import AsyncScheduler
+
+    add(scheduler, "A")
+    if decode:
+        scheduler.schedule()
+    if has_waiter:
+        add(scheduler, "B")
+    native = AsyncScheduler.schedule
+
+    def inject(self: Any, throttle_prefills: bool = False) -> Any:
+        add(self, "C")
+        assert "C" in self.requests
+        assert [r.request_id for r in self.waiting] == ([] if decode else ["A"])
+        assert "add_request" not in vars(self.waiting)
+        if raises:
+            raise RuntimeError("interrupted pass")
+        return native(self, throttle_prefills=throttle_prefills)
+
+    monkeypatch.setattr(AsyncScheduler, "schedule", inject)
+    if raises:
+        with pytest.raises(RuntimeError, match="interrupted pass"):
+            scheduler.schedule()
+    else:
+        assert scheduler.schedule().num_scheduled_tokens == {"A": 1 if decode else 7}
+    expected = (["A"] if raises and not decode else []) + (["B"] if has_waiter else []) + ["C"]
+    assert [r.request_id for r in scheduler.waiting] == expected
+
+
+@pytest.mark.parametrize("policy", ["fcfs", "priority"])
+@pytest.mark.parametrize("reuse_id", [False, True])
+@pytest.mark.parametrize("raises", [False, True])
+def test_cancel_hidden_waiter_during_schedule(
+    scheduler: Any, monkeypatch: pytest.MonkeyPatch, policy: str, reuse_id: bool, raises: bool
+) -> None:
+    from vllm.v1.core.sched.async_scheduler import AsyncScheduler
+    from vllm.v1.core.sched.request_queue import SchedulingPolicy, create_request_queue
+
+    scheduler.scheduler_config.policy = policy
+    scheduler.policy = SchedulingPolicy(policy)
+    scheduler.waiting = create_request_queue(scheduler.policy)
+    add(scheduler, "A", n=1)
+    add(scheduler, "B", n=1)
+    cancelled = scheduler.requests["B"]
+    native = AsyncScheduler.schedule
+
+    def cancel(self: Any, throttle_prefills: bool = False) -> Any:
+        assert cancelled not in self.waiting
+        self.finish_requests("B", RequestStatus.FINISHED_ABORTED)
+        if reuse_id:
+            add(self, "B", n=1)
+        if raises:
+            raise RuntimeError("interrupted pass")
+        return native(self, throttle_prefills=throttle_prefills)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(AsyncScheduler, "schedule", cancel)
+        if raises:
+            with pytest.raises(RuntimeError, match="interrupted pass"):
+                scheduler.schedule()
+        else:
+            first = scheduler.schedule()
+
+    expected = [scheduler.requests["A"]] if raises else []
+    if reuse_id:
+        assert scheduler.requests["B"] is not cancelled
+        expected.append(scheduler.requests["B"])
+    assert list(scheduler.waiting) == expected
+
+    if raises:
+        first = scheduler.schedule()
+    scheduler.update_from_output(first, receipt(first))
+    if reuse_id:
+        second = scheduler.schedule()
+        assert second.num_scheduled_tokens == {"B": 7}
+        scheduler.update_from_output(second, receipt(second))
+    assert not scheduler.has_requests()
+
+
+@pytest.mark.parametrize("deferred", [False, True], ids=["hidden", "deferred"])
+def test_cancel_async_kv_waiter_during_schedule(
+    scheduler: Any, monkeypatch: pytest.MonkeyPatch, deferred: bool
+) -> None:
+    from vllm.v1.core.sched.async_scheduler import AsyncScheduler
+
+    add(scheduler, "A", n=1)
+    if not deferred:
+        add(scheduler, "B", n=1)
+        waiter = scheduler.requests["B"]
+        scheduler.waiting.remove_request(waiter)
+        waiter.status = RequestStatus.WAITING_FOR_REMOTE_KVS
+        scheduler.async_kv_waiting.add_request(waiter)
+    native = AsyncScheduler.schedule
+
+    def cancel(self: Any, throttle_prefills: bool = False) -> Any:
+        if deferred:
+            add(self, "B", n=1)
+            self.requests["B"].status = RequestStatus.WAITING_FOR_REMOTE_KVS
+        waiter = self.requests["B"]
+        assert not self.async_kv_waiting
+        self.finish_requests("B", RequestStatus.FINISHED_ABORTED)
+        # The remote load keeps the finished request registered until cleanup.
+        assert self.requests["B"] is waiter
+        assert waiter.is_finished()
+        return native(self, throttle_prefills=throttle_prefills)
+
+    monkeypatch.setattr(AsyncScheduler, "schedule", cancel)
+    scheduler.schedule()
+    assert not scheduler.async_kv_waiting
+    assert not scheduler.waiting
+
+
+def test_single_owner_and_empty_queues_bypass_isolation(
+    scheduler: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from vllm_gr.v1.core.sched import beam_async_scheduler
+
+    def unexpected(*args: object) -> None:
+        pytest.fail("owner-only prefill and empty decode queues need no isolation")
+
+    monkeypatch.setattr(beam_async_scheduler, "_isolate_waiting_requests", unexpected)
+    add(scheduler, "A")
+    assert scheduler.schedule().num_scheduled_tokens == {"A": 7}
+    assert scheduler.schedule().num_scheduled_tokens == {"A": 1}
 
 
 def test_fifo_owner_handoffs_on_terminal_receipt_without_retirement(scheduler):
@@ -540,6 +816,8 @@ def test_spawned_worker_round_trips_dispatch_and_retirement(scheduler):
     with ProcessPoolExecutor(
         max_workers=1, mp_context=multiprocessing.get_context("spawn")
     ) as pool:
+        resolved = pool.submit(scheduler.scheduler_config.get_scheduler_cls).result(timeout=120)
+        assert resolved is type(scheduler)
         output = pool.submit(_successful_stage_receipt, stage).result(timeout=120)
         pending = scheduler.update_from_output(stage, output)
         assert not any(out.finished for group in pending.values() for out in group.outputs)

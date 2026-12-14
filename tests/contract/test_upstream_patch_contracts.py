@@ -155,8 +155,22 @@ def test_scheduler_contracts() -> None:
     from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.core.sched.scheduler import Scheduler
 
+    from vllm_gr.v1.core.sched.gr_scheduler import GRAsyncScheduler, GRSchedulerMixin
+
     assert _parameter_names(Scheduler.schedule) == ["self", "throttle_prefills"]
     assert inspect.signature(Scheduler.schedule).parameters["throttle_prefills"].default is False
+    for method in (
+        "schedule",
+        "_enqueue_waiting_request",
+        "add_request",
+        "finish_requests",
+        "reset_prefix_cache",
+        "update_from_output",
+    ):
+        assert _parameter_names(getattr(GRSchedulerMixin, method)) == _parameter_names(
+            getattr(Scheduler, method)
+        )
+    assert GRAsyncScheduler.__module__ == "vllm_gr.v1.core.sched.gr_scheduler"
     assert not hasattr(SchedulerOutput, "__slots__")
 
 

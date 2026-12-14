@@ -34,7 +34,6 @@ def test_patch_plans_preserve_process_responsibilities() -> None:
     ]
     assert engine_core_patches == [
         "engine_core_requests",
-        "scheduler",
     ]
     assert set(frontend_patches).isdisjoint(engine_core_patches)
 
@@ -264,40 +263,31 @@ def test_plugin_exposes_simple_per_patch_status(
 
 
 @pytest.mark.l1  # type: ignore[misc]
-@pytest.mark.parametrize(  # type: ignore[misc]
-    ("missing", "intact"),
-    [("update_from_output", "schedule"), ("schedule", "update_from_output")],
-)
-def test_scheduler_plan_repairs_partial_install(
-    monkeypatch: pytest.MonkeyPatch, missing: str, intact: str
-) -> None:
-    from inspect import unwrap
-
-    from vllm.v1.core.sched import scheduler as native
+def test_engine_patch_plan_keeps_native_scheduler_classes_unchanged() -> None:
+    from vllm.v1.core.sched.async_scheduler import AsyncScheduler
+    from vllm.v1.core.sched.scheduler import Scheduler
 
     from vllm_gr import patch
 
-    class IsolatedScheduler(native.Scheduler):  # type: ignore[misc]
-        pass
-
-    original = {name: unwrap(getattr(native.Scheduler, name)) for name in (missing, intact)}
-    for name, method in original.items():
-        monkeypatch.setattr(IsolatedScheduler, name, method)
-    monkeypatch.setattr(native, "Scheduler", IsolatedScheduler)
-    monkeypatch.setattr(patch, "_LAST_BEAM_PATCH_REPORT", None)
-    scheduler_patch = next(p for p in patch._engine_core_beam_patches() if p.name == "scheduler")
-
-    def install() -> BeamPatchStatus:
-        return patch._initialize_beam_patch_plan((scheduler_patch,)).results[0].status
-
-    assert install() is BeamPatchStatus.APPLIED
-    surviving_wrapper = getattr(IsolatedScheduler, intact)
-    monkeypatch.setattr(IsolatedScheduler, missing, original[missing])
-    assert scheduler_patch.verify() is not None
-    assert install() is BeamPatchStatus.APPLIED
-    assert getattr(IsolatedScheduler, missing).__wrapped__ is original[missing]
-    assert getattr(IsolatedScheduler, intact) is surviving_wrapper
-    assert install() is BeamPatchStatus.ALREADY_APPLIED
+    # Ascend can supply its own Scheduler. Compare the active methods by identity.
+    methods = (
+        "__init__",
+        "has_requests",
+        "schedule",
+        "_enqueue_waiting_request",
+        "add_request",
+        "finish_requests",
+        "reset_prefix_cache",
+        "update_from_output",
+    )
+    original = {
+        (cls, name): getattr(cls, name) for cls in (Scheduler, AsyncScheduler) for name in methods
+    }
+    plan = patch._engine_core_beam_patches()
+    assert "scheduler" not in {entry.name for entry in plan}
+    patch._initialize_beam_patch_plan(plan)
+    for (cls, name), method in original.items():
+        assert getattr(cls, name) is method, f"{cls.__name__}.{name}"
 
 
 def test_npu_spawn_patch_wraps_upstream_force_spawn_and_both_bindings(

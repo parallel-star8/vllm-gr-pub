@@ -71,6 +71,7 @@ only runner it supports.
 | Platform method | Responsibility |
 | --- | --- |
 | `get_gr_worker_cls()` | Return the Worker class path used for a GR engine. Explicit user Worker classes take precedence. |
+| `get_gr_scheduler_cls(native_scheduler_cls)` | Optionally select a [GR composition](../feature/async_scheduling.md#scheduler-selection) for a vendor scheduler. Standard async platforms need no override. |
 | `check_environment()` | Validate the supported runtime before engine creation. |
 | `prepare_gr_engine()` | Install necessary process compatibility hooks, such as Ascend spawn protection. |
 | `check_and_update_gr_config(config)` | Validate and finalize GR device settings after native configuration. |

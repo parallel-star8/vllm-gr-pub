@@ -8,6 +8,28 @@ but implement the handoff differently.
 
 ## Scheduling model
 
+### Scheduler selection
+
+With Beam enabled, GR selects `GRAsyncScheduler` for vLLM's standard
+`AsyncScheduler`. Native FCFS and priority policies remain available.
+Engines without Beam keep their native scheduler selection.
+
+A platform that needs a vendor scheduling pass can return an importable,
+module-level class from `GRPlatform.get_gr_scheduler_cls(native_scheduler_cls)`:
+
+```python
+class VendorGRScheduler(GRSchedulerMixin, VendorAsyncScheduler):
+    pass
+```
+
+Return the same class for both `VendorAsyncScheduler` and `VendorGRScheduler`
+so the EngineCore recheck is idempotent. Return `None` for other classes.
+GR writes the path to an engine-local scheduler config. Keep the mixin first
+and inherit its `schedule()` so GR admission wraps one vendor pass through
+`super()`. Verify the vendor's queue, cancellation and completion behavior
+before opting in. Undeclared custom schedulers, including Ascend's
+batch-job-aware and short-request-first policies, fail at Beam startup.
+
 ### Batch ownership
 
 The GR scheduler gives one fixed batch at a time ownership of native

@@ -19,7 +19,7 @@ selection and ownership.
 | Process | Activation |
 | --- | --- |
 | Frontend | The frontend patch plan installs the GR configuration and request adapters before native engine construction. |
-| EngineCore | EngineCore installs and verifies the dispatch and scheduling hooks, then checks actual Worker readiness before accepting requests. |
+| EngineCore | EngineCore selects the scheduler class and verifies dispatch hooks, then checks actual Worker readiness before accepting requests. |
 | Worker | The selected GR Worker constructs its ModelRunner subclass and installs the remaining compatibility hooks at the required lifecycle points. Model loading constructs backend-owned Attention Impls and initializes runner-owned constraints. |
 
 Backend ownership identifies the shipped platform class responsible for a
@@ -178,6 +178,12 @@ Owner: `vllm_gr/v1/engine/core.py, core_socket.py, engine_core_patch.py, and hot
 
 Installer: `vllm_gr.v1.engine.engine_core_patch.apply_engine_core_request_patches`
 
+A direct EngineCore can first load GR inside the native constructor. The
+new constructor wrapper only handles subsequent calls. In that first call,
+`EngineCore._initialize_kv_caches` selects the Beam scheduler before native
+scheduler lookup. The wrapper skips selection if the constructor already
+performed it.
+
 With `gr.user_kv.enabled`, the constructor also checks static requirements
 before native startup, including for direct EngineCore callers. After Worker
 readiness, `vllm_gr/v1/engine/user_kv_init.py` checks native KV storage and
@@ -200,15 +206,27 @@ and each Impl's resolved decode mode. The runner validates these pairs without
 selecting or rebinding a separate attention execution object. Model load failure,
 reload cleanup, and selector-cache fences remain active.
 
-### GR-PATCH-010 — Scheduler Beam Override
+### GR-PATCH-010 — Beam KV and waiting queue guards
 
 Scope: `core`; backend ID: `null`
 
-Owner: `vllm_gr/v1/core/sched/scheduler_patch.py and beam_async_scheduler.py`
+Owner: `vllm_gr/v1/core/sched/gr_scheduler.py and beam_async_scheduler.py`
 
-Installer: `vllm_gr.v1.core.sched.scheduler_patch.apply_scheduler_patch`
+Installer: `GRSchedulerMixin.schedule`, `gr_admission` and `_install_gr_prompt_cache_guard`
 
-The Scheduler hook delegates User KV work to the Beam scheduler lifecycle.
+Beam engines select an importable scheduler class through `scheduler_cls` at
+configuration time and recheck it before EngineCore construction. Native
+Scheduler classes are never modified. Native FCFS and priority queues keep
+their identity and methods. Empty queues and a single waiting owner take
+the direct path. Other batches are suspended only where present. The
+scheduler defers new arrivals at `_enqueue_waiting_request` until the native
+pass exits and preserves native reordering of remaining requests. Beam
+uses the standard async scheduler or an explicit platform composition
+with GRSchedulerMixin. Engines without Beam retain their native scheduler selection.
+The manager prompt guard persists across output handling. The coordinator
+guard and allocation overrides are restored when scheduling exits.
+
+The scheduler delegates User KV work to the Beam scheduler lifecycle.
 During native scheduling, it supplies computed blocks and retries allocation
 after reclaiming idle history. If an idle hit pins unused pages and blocks
 the first Prefill allocation, the scheduler may reclaim the hit and try one

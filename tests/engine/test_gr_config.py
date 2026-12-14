@@ -16,6 +16,7 @@ import pytest
 
 from tests.helpers.gr_config import (
     OpaqueAdditionalConfig,
+    SchedulerConfigStub,
     config_host,
     engine_args_from_file,
     fixed_beam_mapping,
@@ -257,7 +258,7 @@ def test_default_capture_sizes_preserve_smaller_engine_capacity(
 
     host = SimpleNamespace(
         additional_config={},
-        scheduler_config=SimpleNamespace(max_num_seqs=max_num_seqs, async_scheduling=True),
+        scheduler_config=SchedulerConfigStub(max_num_seqs=max_num_seqs, async_scheduling=True),
     )
     monkeypatch.setattr(arg_utils_gr, "origin_create_engine_config", lambda *args: host)
     monkeypatch.setattr(arg_utils_gr, "get_current_gr_platform", lambda: test_platform(None))
@@ -274,7 +275,7 @@ def test_engine_creation_preserves_beam_batch_sizes(
 
     host = SimpleNamespace(
         additional_config={},
-        scheduler_config=SimpleNamespace(max_num_seqs=max_num_seqs, async_scheduling=True),
+        scheduler_config=SchedulerConfigStub(max_num_seqs=max_num_seqs, async_scheduling=True),
     )
     args = engine_args_from_file(tmp_path, {"gr": {"beam_batch_sizes": [1, 3, 7]}})
     monkeypatch.setattr(arg_utils_gr, "origin_create_engine_config", lambda *args: host)
@@ -323,7 +324,7 @@ def test_canonical_inputs_produce_identical_worker_configuration(
     for from_file in (False, True):
         host = SimpleNamespace(
             additional_config={"unrelated": 1},
-            scheduler_config=SimpleNamespace(async_scheduling=True),
+            scheduler_config=SchedulerConfigStub(async_scheduling=True),
             use_v2_model_runner=use_v2,
         )
         monkeypatch.setattr(
@@ -484,7 +485,7 @@ def test_benchmark_server_command_uses_canonical_attention_backend(
     config = SimpleNamespace(
         additional_config={},
         attention_config=engine_args.attention_config,
-        scheduler_config=SimpleNamespace(
+        scheduler_config=SchedulerConfigStub(
             async_scheduling=args.async_scheduling,
             enable_chunked_prefill=args.enable_chunked_prefill,
             max_num_batched_tokens=8192,

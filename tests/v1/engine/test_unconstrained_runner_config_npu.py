@@ -12,6 +12,7 @@ from unittest.mock import Mock
 import pytest
 
 from tests.helpers.gr_config import (
+    SchedulerConfigStub,
     engine_args_from_file,
     publish_test_limits,
     test_platform,
@@ -59,7 +60,7 @@ def _host(device: str, use_v2: bool) -> SimpleNamespace:
     config = SimpleNamespace(
         additional_config={},
         device_config=SimpleNamespace(device=device),
-        scheduler_config=SimpleNamespace(async_scheduling=True, max_num_batched_tokens=8192),
+        scheduler_config=SchedulerConfigStub(async_scheduling=True, max_num_batched_tokens=8192),
         cache_config=SimpleNamespace(block_size=16, user_specified_block_size=False),
         model_config=SimpleNamespace(is_hybrid=False),
         compilation_config=SimpleNamespace(),

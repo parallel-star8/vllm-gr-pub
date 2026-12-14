@@ -183,10 +183,9 @@ def create_engine_config(self, usage_context=None, headless=False):
 
         validate_user_kv_startup(config, service)
     service.check_and_update_gr_config(config)
-    if effective_gr_config.beam_max_width is not None and not effective_gr_config.user_kv.enabled:
-        from vllm_gr.config.execution import validate_gr_execution_config
+    from vllm_gr.config.scheduler import select_gr_scheduler
 
-        validate_gr_execution_config(config)
+    select_gr_scheduler(config)
 
     from dataclasses import asdict
 

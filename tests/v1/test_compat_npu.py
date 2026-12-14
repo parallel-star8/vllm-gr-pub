@@ -11,7 +11,7 @@ from unittest import mock
 
 import pytest
 
-from tests.helpers.gr_config import publish_test_limits
+from tests.helpers.gr_config import config_host, publish_test_limits
 from tests.helpers.paths import REPO_ROOT
 from vllm_gr.platforms.ascend import config_compat
 
@@ -223,14 +223,13 @@ def test_ascend_child_activates_live_trie_capacity_before_first_core_initializat
     from vllm_gr.v1.engine import engine_core_patch
     from vllm_gr.v1.engine.core import loaded_constraint_trie_count
 
-    config = SimpleNamespace(
-        device_config=SimpleNamespace(device="npu"),
-        additional_config={
-            "vllm_gr": {"gr": {"beam_width": [128] * 3, "candidate_width": [128] * 3}}
-        }
+    config = config_host(
+        {"vllm_gr": {"gr": {"beam_width": [128] * 3, "candidate_width": [128] * 3}}}
         if beam
         else {},
+        device="npu",
     )
+    config.device_config = SimpleNamespace(device="npu")
     if beam:
         publish_test_limits(config, "npu")
     worker = SimpleNamespace(
@@ -242,6 +241,9 @@ def test_ascend_child_activates_live_trie_capacity_before_first_core_initializat
     )
 
     class Core:
+        def _initialize_kv_caches(self, vllm_config: Any) -> None:
+            raise AssertionError("Native KV initialization is outside this startup test")
+
         def __init__(self, vllm_config: Any) -> None:
             self.vllm_config = vllm_config
             self.scheduler = SimpleNamespace()

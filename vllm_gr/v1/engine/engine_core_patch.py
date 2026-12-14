@@ -12,7 +12,6 @@ from importlib.util import find_spec
 
 from vllm.logger import init_logger
 
-from vllm_gr.v1.core.sched.scheduler_patch import apply_scheduler_patch
 from vllm_gr.v1.engine.wire import register_engine_core_request_types
 
 logger = init_logger(__name__)
@@ -25,6 +24,37 @@ _PAUSE_PATCH_MARKER = "_vllm_gr_pause_cache_guard"
 # Upstream EngineCoreProc.process_input_sockets captured before the adapter
 # is installed.  Parity tests inspect this object against the pinned vLLM.
 UPSTREAM_PROCESS_INPUT_SOCKETS = None
+
+
+def _wrap_kv_init_for_scheduler(original):
+    """Cover a first direct Core that loads GR inside native __init__."""
+    if getattr(original, "_gr_scheduler_selection", False):
+        return original
+
+    @wraps(original)
+    def initialize(self, vllm_config):
+        # The running constructor predates our __init__ wrapper. This method
+        # is looked up after plugin loading and before get_scheduler_cls().
+        if not getattr(self, "_gr_scheduler_checked", False):
+            # Native init has already created the executor. The caller cannot
+            # shut it down if scheduler selection prevents construction.
+            try:
+                from vllm_gr.config.scheduler import select_gr_scheduler
+
+                select_gr_scheduler(vllm_config)
+                self._gr_scheduler_checked = True
+            except Exception:
+                try:
+                    self.model_executor.shutdown()
+                except Exception:
+                    logger.exception(
+                        "Failed to shut down executor after scheduler selection failed"
+                    )
+                raise
+        return original(self, vllm_config)
+
+    setattr(initialize, "_gr_scheduler_selection", True)
+    return initialize
 
 
 def make_patched_engine_init(original):
@@ -43,6 +73,12 @@ def make_patched_engine_init(original):
             from vllm_gr.platforms import get_current_gr_platform
 
             validate_user_kv_startup(runtime, get_current_gr_platform(required=False))
+
+        if runtime is not None:
+            from vllm_gr.config.scheduler import select_gr_scheduler
+
+            select_gr_scheduler(runtime)
+            self._gr_scheduler_checked = True
 
         original(self, *args, **kwargs)
         from vllm_gr.v1.engine.core import loaded_constraint_trie_count
@@ -216,6 +252,7 @@ def apply_engine_core_request_patches() -> None:
     register_engine_core_request_types()
 
     EngineCore.__init__ = make_patched_engine_init(EngineCore.__init__)
+    EngineCore._initialize_kv_caches = _wrap_kv_init_for_scheduler(EngineCore._initialize_kv_caches)
     for core in (EngineCore, EngineCoreProc):
         core.pause_scheduler = make_patched_pause_scheduler(core.pause_scheduler)
 
@@ -259,7 +296,6 @@ def apply_engine_core_child_patches() -> None:
     """
 
     apply_engine_core_request_patches()
-    apply_scheduler_patch()
 
 
 # Re-entry guard to detect recursive calls
@@ -401,6 +437,7 @@ def validate_engine_core_request_patch() -> str | None:
     valid = (
         getattr(EngineCore, "_handle_submit_gr_session", None) is _handle_submit_gr_session
         and getattr(EngineCore.__init__, "_gr_trie_capacity_patch", False)
+        and getattr(EngineCore._initialize_kv_caches, "_gr_scheduler_selection", False)
         and getattr(EngineCoreProc, "_handle_submit_gr_session", None) is _handle_submit_gr_session
         and getattr(EngineCore, "is_gr_session_retired", None) is is_gr_session_retired
         and getattr(EngineCoreProc._process_engine_step, _ENGINE_STEP_PATCH_MARKER, False)
