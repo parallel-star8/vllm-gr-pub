@@ -2,7 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 """Replay real V2 FIA graphs at the padded prefix-cache boundary."""
 
+from contextlib import nullcontext
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import Mock, patch
 
 import pytest
@@ -56,7 +58,7 @@ def test_prefill_graph_cached_kv_boundary_and_bsnd(max_model_len: int, enable_bs
         _mask=lambda: mask,
     )
     # A configured shape can be within the batch token budget but too long for one row.
-    bsnd_specs = "128,1;256,1;512,2;512,1" if max_model_len == 256 else "128,1;512,2"
+    bsnd_specs = "128,1;256,1;512,2;512,1" if max_model_len == 256 else "128,1;512,2;512,4;128,4"
     manager = AscendGraphManager(
         runner, gr, {"bsnd_capture_specs": bsnd_specs} if enable_bsnd else {}
     )
@@ -98,11 +100,13 @@ def test_prefill_graph_cached_kv_boundary_and_bsnd(max_model_len: int, enable_bs
             ((116,), 8064, "TND", False),  # safe replay after the rejected update
             ((116,) * 4, 128, "TND", False),  # 244 + 48 crosses into a private scratch page
             ((116, 116, 116, 128), 128, "TND", False),  # aligned tail with a cached prefix
+            ((1, 1, 509, 1), 0, "TND", False),  # total fits BSND, one row exceeds 128
             ((100, 125), 0, "BSND", False),  # unequal rows need safe scratch and compaction
             ((128,), 0, "BSND", False),
             ((128,), 0, "TND", True),  # managed cold misses bypass eligible BSND
             ((128,), 128, "TND", True),
             ((127,), 128, None, True),  # managed hits reject a padded TND bucket
+            ((30,) * 4, 0, "BSND", False),  # both BSND buckets fit
         )
         multi_request_cases = (
             ((128,) * 4, 0, "TND", False),
@@ -199,8 +203,44 @@ def test_prefill_graph_cached_kv_boundary_and_bsnd(max_model_len: int, enable_bs
                 assert manager.misses == misses
             assert manager.replays == before
             assert manager.status()["gr_prefill_dispatches"] == dispatches
+            if queries == (30,) * 4:
+                _check_bsnd_replay(manager, ids, positions, meta, expected)
     finally:
         manager.close()
+
+
+def _check_bsnd_replay(
+    manager: Any, ids: torch.Tensor, positions: torch.Tensor, meta: Any, expected: torch.Tensor
+) -> None:
+    from vllm_gr.v1.worker.npu.v2.execution import AscendBeamRuntime
+
+    # Replay the same four rows with the smaller capture incomplete.
+    assert manager.last_prefill_replay == ("BSND", 128)
+    small = manager.prefill["BSND", 128, 4]
+    with patch.object(small, "compact", None):
+        actual = manager.replay(ids, positions, meta)
+        assert manager.last_prefill_replay == ("BSND", 512)
+        torch.testing.assert_close(actual, expected, atol=2e-3, rtol=2e-3)
+
+    runtime = AscendBeamRuntime(manager.runner, manager.gr)
+    runtime.beam_execution = SimpleNamespace(session=object())
+    runtime.graph_manager = manager
+    error = RuntimeError("BSND graph replay failed")
+    with (
+        patch("vllm.config.set_current_vllm_config", return_value=nullcontext()),
+        patch.object(small, "graph", Mock()) as failing,
+        patch.object(manager.prefill["BSND", 512, 4], "graph", Mock()) as larger,
+        patch.object(manager.prefill["TND", 128, 0], "graph", Mock()) as tnd,
+        patch.object(runtime, "_forward_hidden") as eager,
+    ):
+        failing.replay.side_effect = error
+        with pytest.raises(RuntimeError) as caught:
+            runtime._forward(ids, positions, tuple(i - 1 for i in meta.query_start_loc[1:]), meta)
+        assert caught.value is error
+        failing.replay.assert_called_once()
+        larger.replay.assert_not_called()
+        tnd.replay.assert_not_called()
+        eager.assert_not_called()
 
 
 def test_prefill_graph_update_signature_invalidation() -> None:
@@ -264,6 +304,21 @@ def test_prefill_graph_update_signature_invalidation() -> None:
 
         graph.update(stream, [6], [6], rebound)
         assert begin.call_count == 7  # retried instead of reused
+
+        # The mocked FIA call lets us isolate stride and storage offset with
+        # CPU storage views, without changing the pointer or any tensor values.
+        backing = torch.zeros((2, 4), dtype=torch.int32)
+        row = backing[1:]
+        strided = row.as_strided(row.shape, (8, 1))
+        storage = backing.untyped_storage()[row.storage_offset() * row.element_size() :]
+        rebased = torch.empty(0, dtype=row.dtype).set_(storage, 0, row.shape, row.stride())
+        assert strided.data_ptr() == row.data_ptr() == rebased.data_ptr()
+        assert strided.stride() != row.stride() and rebased.storage_offset() != row.storage_offset()
+        for binding in (strided, row, rebased):
+            calls = begin.call_count
+            graph.update(stream, [6], [6], binding)
+            graph.update(stream, [6], [6], binding)
+            assert begin.call_count == calls + 1
 
         # Capturing a new FIA task invalidates the key as well.
         with (

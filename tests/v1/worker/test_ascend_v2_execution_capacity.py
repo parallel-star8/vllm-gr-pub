@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 
 from contextlib import nullcontext
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -196,6 +197,7 @@ def test_disabled_prefill_profiles_and_captures_full_decode(
     captured = Mock()
 
     def capture(entry: Any, metadata: Any) -> None:
+        assert torch.is_inference_mode_enabled()
         captured(entry.ids.shape, metadata.prefix_lens.shape)
         entry.graph = Mock()
 
@@ -1444,11 +1446,14 @@ def test_sid_load_failure_does_not_publish_partial_runtime(
     runtime.close()
 
 
-def test_kernel_weight_reload_refreshes_serving_projection() -> None:
+def test_kernel_weight_reload_refreshes_serving_projection(monkeypatch: pytest.MonkeyPatch) -> None:
     pytest.importorskip("vllm_ascend")
+    from vllm_ascend.worker.v2.model_runner import NPUModelRunner
+
     from tests.helpers.npu import require_npu
     from vllm_gr.v1.worker.npu.v2.beam_runner import AscendBeamExecution
     from vllm_gr.v1.worker.npu.v2.candidates import ProjectedConstraintBackend
+    from vllm_gr.v1.worker.npu.v2.execution import AscendBeamRuntime
     from vllm_gr.v1.worker.npu.v2.runner import AscendGRModelRunner
 
     require_npu()
@@ -1465,12 +1470,18 @@ def test_kernel_weight_reload_refreshes_serving_projection() -> None:
     runner.pooling_runner = runner.encoder_cache = runner.speculator = runner.lora_config = None
     ids = tuple(torch.tensor(pair, device="npu") for pair in ((1, 5), (0, 4), (3, 7)))
     catalog = SimpleNamespace(
+        close=Mock(),
         stage_vocab=SimpleNamespace(vocab_size=2, stage_token_ids=ids),
         info=SimpleNamespace(table_metadata=SimpleNamespace(vocab_size=8)),
     )
     backend = ProjectedConstraintBackend(catalog, runner.model, project=False)
-    beam = AscendBeamExecution(runner, GRConfig(), {"stage_lm_head": True}, backend)
-    runner._gr_ascend_beam = SimpleNamespace(beam_execution=beam, graph_manager=None)
+    runner.device = torch.device("npu")
+    runtime = AscendBeamRuntime(runner, GRConfig())
+    runtime.constraint_backend = backend
+    runtime.beam_execution = AscendBeamExecution(
+        runtime, GRConfig(), {"stage_lm_head": True}, backend
+    )
+    runner._gr_ascend_beam = runtime
     runner._gr_ready = True
     hidden = torch.eye(2, device="npu")
     before = backend.stage_projection
@@ -1479,6 +1490,19 @@ def test_kernel_weight_reload_refreshes_serving_projection() -> None:
 
     weights = torch.arange(16, device="npu", dtype=torch.float32).view(8, 2)
     bias = torch.arange(8, device="npu", dtype=torch.float32) + 1
+    close_backend = Mock(wraps=backend.close)
+    close_before = Mock(wraps=before.close)
+    monkeypatch.setattr(backend, "close", close_backend)
+    monkeypatch.setattr(before, "close", close_before)
+    with pytest.raises(AttributeError, match="unknown"):
+        runner.reload_weights(iter([("lm_head.weight", -weights), ("unknown", bias)]), None, False)
+    torch.testing.assert_close(head.weight, -weights)
+    assert not runner._gr_ready
+    with pytest.raises(RuntimeError, match="before model initialization"):
+        runner.execute_model(SimpleNamespace(gr_stage_metadata={"session": object()}))
+    close_backend.assert_not_called()
+    close_before.assert_not_called()
+
     runner.reload_weights(iter([("lm_head.weight", weights), ("lm_head.bias", bias)]), None, False)
 
     assert runner._gr_ready
@@ -1486,3 +1510,58 @@ def test_kernel_weight_reload_refreshes_serving_projection() -> None:
     for stage, token_ids in enumerate(ids):
         actual = backend.stage_projection.compute_logits(hidden, stage)
         torch.testing.assert_close(actual, expected.index_select(1, token_ids))
+
+    close_before.assert_called_once()
+    close_backend.assert_not_called()
+    after = backend.stage_projection
+    assert after is not None and after is not before
+    close_after = Mock(wraps=after.close)
+    monkeypatch.setattr(after, "close", close_after)
+    monkeypatch.setattr(NPUModelRunner, "shutdown", Mock())
+    runner.shutdown()
+    close_before.assert_called_once()
+    close_after.assert_called_once()
+    close_backend.assert_called_once()
+    catalog.close.assert_called_once()
+
+
+def test_full_decode_rejects_changed_bindings(monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("vllm_ascend")
+    from vllm_gr.v1.worker.npu.v2.acl_graph import AscendGraphManager
+    from vllm_gr.v1.worker.npu.v2.beam_state import PackedSuffixKV
+
+    gr = GRConfig(beam_max_width=4, npu_decode_execution="xllm")
+    config = SimpleNamespace(
+        additional_config={},
+        model_config=SimpleNamespace(max_model_len=512),
+        scheduler_config=SimpleNamespace(max_num_seqs=8, max_num_batched_tokens=512),
+    )
+    gr.write_to_vllm_config(config)
+    caches = {"layer": torch.empty(2, 1, 128, 2, 16)}
+    runner = SimpleNamespace(
+        device=torch.device("cpu"), vllm_config=config, kv_cache=SimpleNamespace(caches=caches)
+    )
+    manager = AscendGraphManager(runner, gr, {})
+    batch, width = manager.decode_shapes[0]
+    monkeypatch.setattr(manager, "_capture", Mock())
+    manager._capture_decode(batch, width)
+    entry = manager.decode[batch, width]
+    entry.graph = Mock()
+    entry.output = torch.empty(batch * width, 16)
+    meta = replace(entry.metadata, block_table=entry.metadata.block_table.clone())
+    ids, positions = entry.ids.clone(), entry.positions.clone()
+    assert manager.replay(ids, positions, meta) is entry.output
+    entry.graph.replay.assert_called_once()
+    entry.graph.replay.reset_mock()
+
+    other = PackedSuffixKV.from_cache(caches, batch, width, manager.steps, runner.device)
+    for invalid in (
+        replace(meta, suffix_caches=other.caches),
+        replace(meta, block_table=meta.block_table.new_zeros(batch, manager.cols + 1)),
+        replace(meta, decode_step=manager.steps),
+    ):
+        misses = manager.misses
+        assert manager.replay(ids, positions, invalid) is None
+        entry.graph.replay.assert_not_called()
+        assert manager.misses == misses + 1
+        assert manager.decode_fallbacks == {"binding_miss": misses + 1}

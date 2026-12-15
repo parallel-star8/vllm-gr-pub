@@ -197,8 +197,35 @@ def test_failed_prefill_retires_and_next_owner_executes_and_samples() -> None:
     assert beam.owner_generation is None and runner._gr_pending_stage_sample is False
     beam.assert_drained()
 
+    remove = Mock(wraps=native.remove_request)
+    runner._remove_request = remove
+    runtime.synchronize.reset_mock()
     assert runner.execute_model(prefill("second", 2)) is None
+    pending = beam.pending
+    assert pending is not None
+    retire.gr_retire_metadata = GRRetireMetadata("second", 2, 2)
+    retire.finished_req_ids = {"second"}
+    for frame, error in (
+        (prefill("third", 3), "sampling must consume the preceding stage"),
+        (retire, "Retirement requires a drained GR stage"),
+    ):
+        with pytest.raises(RuntimeError, match=error):
+            runner.execute_model(frame)
+        assert runner._gr_pending_stage_sample is True and beam.pending is pending
+        assert requests == native.req_id_to_index == {"second": 0}
+        assert not native.free_indices
+        remove.assert_not_called()
+        runtime.synchronize.assert_not_called()
+
     output = runner.sample_tokens(None)
     assert output.req_ids == ["second"]
     assert beam.owner_generation == 2 and requests == native.req_id_to_index == {"second": 0}
     assert beam.beams.sequences.tolist() == [[[3], [2], [1], [0]]]
+    assert output.gr_worker_results["second"].owner_generation == 2
+    result = runner.execute_model(retire).gr_retire_result
+    assert result.released
+    assert runner.execute_model(retire).gr_retire_result == result
+    remove.assert_called_once_with("second")
+    runtime.synchronize.assert_called_once()
+    assert not requests and not native.req_id_to_index and native.free_indices == [0]
+    beam.assert_drained()
