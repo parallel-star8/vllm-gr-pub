@@ -138,7 +138,11 @@ def _core(config: Any) -> Any:
     core.input_queue = Queue()
     core.output_queue = Queue()
     core.scheduler = SimpleNamespace(
-        requests={}, _gr_v1_sessions={}, _gr_v1_request_sessions={}, _gr_execution_owner=None
+        gr_trie_count=1,
+        requests={},
+        _gr_v1_sessions={},
+        _gr_v1_request_sessions={},
+        _gr_execution_owner=None,
     )
     core.preprocess_add_request = Mock(
         side_effect=lambda request: (

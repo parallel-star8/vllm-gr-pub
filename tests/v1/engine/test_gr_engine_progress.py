@@ -38,11 +38,11 @@ def test_progress_backoff_preserves_native_outputs(
     events: list[Any] = []
     sleep = Mock()
     monkeypatch.setattr(engine_core_patch.time, "sleep", sleep)
-    scheduler = SimpleNamespace(_gr_progress=0, has_requests=lambda: has_requests)
+    scheduler = SimpleNamespace(gr_progress=0, has_requests=lambda: has_requests)
     output = object()
 
     def step() -> tuple[dict[int, object], bool]:
-        scheduler._gr_progress += int(progress)
+        scheduler.gr_progress += int(progress)
         return {2: output}, model_executed
 
     engine = SimpleNamespace(
@@ -64,7 +64,7 @@ def test_progress_backoff_preserves_native_outputs(
 
 def test_step_failure_propagates_without_fabricating_output() -> None:
     engine = SimpleNamespace(
-        scheduler=SimpleNamespace(_gr_progress=0),
+        scheduler=SimpleNamespace(gr_progress=0),
         step_fn=Mock(side_effect=RuntimeError("worker failed")),
         output_queue=SimpleNamespace(put_nowait=Mock()),
         post_step=Mock(),

@@ -101,6 +101,9 @@ def test_worker_rejects_malformed_backend_class_name(name: Any) -> None:
     "change,message",
     [
         ({"ready": False}, "not ready"),
+        ({"trie_count": True}, "Trie count"),
+        ({"trie_count": 0}, "Trie count"),
+        ({"trie_count": None}, "Trie count"),
         ({"platform": "different.Platform"}, "different platform"),
         ({"versions": {}}, "different runtime or plugin versions"),
         ({"worker_classes": ["different.Worker"]}, "configured Worker"),
@@ -210,7 +213,7 @@ def test_uninitialized_or_modified_worker_cannot_report_ready() -> None:
         readiness.worker_backend_readiness(instance)
 
 
-def test_failed_engine_gate_shuts_down_executor() -> None:
+def test_failed_readiness_leaves_cleanup_to_core() -> None:
     value = config()
     executor = SimpleNamespace(collective_rpc=Mock(return_value=[]), shutdown=Mock())
     engine = SimpleNamespace(
@@ -218,7 +221,7 @@ def test_failed_engine_gate_shuts_down_executor() -> None:
     )
     with pytest.raises(RuntimeError, match="worker reports"):
         readiness.verify_engine_backend_readiness(engine)
-    executor.shutdown.assert_called_once_with()
+    executor.shutdown.assert_not_called()
     assert not hasattr(engine, "_gr_validate_platform_request")
 
 
@@ -260,7 +263,7 @@ def test_live_batch_queue_gate_precedes_worker_rpc(
             readiness.verify_engine_backend_readiness(engine)
         executor.collective_rpc.assert_not_called()
         validate_workers.assert_not_called()
-        executor.shutdown.assert_called_once_with()
+        executor.shutdown.assert_not_called()
 
 
 def test_plain_engine_does_not_validate_batch_queue_or_workers() -> None:
@@ -350,3 +353,20 @@ def test_native_executor_rpc_reports_the_loaded_worker_class() -> None:
     reports = executor.collective_rpc(readiness.worker_backend_readiness)
     assert reports[0]["worker_classes"] == ["types.SimpleNamespace", "builtins.object"]
     readiness.validate_worker_readiness(value, reports, expected_workers=1)
+
+
+def test_live_trie_count_is_part_of_the_worker_agreement() -> None:
+    value = config()
+    instance = worker(value)
+    report = readiness.worker_backend_readiness(instance)
+    assert readiness.validate_worker_readiness(value, [report], expected_workers=1) == 1
+    instance.model_runner.constraint_backend = SimpleNamespace(
+        info=SimpleNamespace(table_metadata=SimpleNamespace(trie_count=3))
+    )
+    other = readiness.worker_backend_readiness(instance)
+    assert readiness.validate_worker_readiness(value, [other, other], expected_workers=2) == 3
+    with pytest.raises(RuntimeError, match="workers disagree"):
+        readiness.validate_worker_readiness(value, [report, other], expected_workers=2)
+    del report["trie_count"]
+    with pytest.raises(RuntimeError, match="Trie count"):
+        readiness.validate_worker_readiness(value, [report], expected_workers=1)

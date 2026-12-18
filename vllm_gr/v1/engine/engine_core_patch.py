@@ -65,46 +65,14 @@ def make_patched_engine_init(original):
 
     @wraps(original)
     def initialize(self, *args, **kwargs):
-        from vllm_gr.config import GRConfig
+        from vllm_gr.v1.engine.core import GREngineCore, gr_core_startup, has_gr_config
 
-        # Direct EngineCore callers can pass a config without going through EngineArgs.
         runtime = args[0] if args else kwargs.get("vllm_config")
-        if runtime is not None and GRConfig.from_vllm_config(runtime).user_kv.enabled:
-            from vllm_gr.config.execution import validate_user_kv_startup
-            from vllm_gr.platforms import get_current_gr_platform
-
-            validate_user_kv_startup(runtime, get_current_gr_platform(required=False))
-
-        if runtime is not None:
-            from vllm_gr.config.scheduler import select_gr_scheduler
-
-            select_gr_scheduler(runtime)
-            self._gr_scheduler_checked = True
-
-        original(self, *args, **kwargs)
-        from vllm_gr.v1.engine.core import loaded_constraint_trie_count
-        from vllm_gr.v1.engine.worker_readiness import verify_engine_backend_readiness
-
-        verify_engine_backend_readiness(self)
-
-        config = GRConfig.from_vllm_config(self.vllm_config)
-        if config.user_kv.enabled:
-            from vllm_gr.v1.engine.user_kv_init import init_user_kv_cache
-
-            try:
-                init_user_kv_cache(self, config)
-            except Exception:
-                try:
-                    self.model_executor.shutdown()
-                except Exception:
-                    logger.exception("Failed to shut down executor after user KV readiness failure")
-                raise
-        if config.beam_max_width is None:
-            return
-        counts = self.model_executor.collective_rpc(loaded_constraint_trie_count)
-        if not counts or any(type(n) is not int or n < 1 or n != counts[0] for n in counts):
-            raise RuntimeError("Workers disagree on the loaded constraint table Trie count")
-        self._gr_trie_count = self.scheduler._gr_trie_count = counts[0]
+        # Explicit GR cores own startup, even when a plugin already wrapped the parent.
+        if isinstance(self, GREngineCore) or not has_gr_config(runtime):
+            return original(self, *args, **kwargs)
+        with gr_core_startup(self, runtime):
+            original(self, *args, **kwargs)
 
     setattr(initialize, "_gr_trie_capacity_patch", True)
     return initialize
@@ -116,13 +84,10 @@ def make_patched_pause_scheduler(original):
 
     @wraps(original)
     def pause_scheduler(self, mode="abort", clear_cache=True, reset_connector=True):
-        from vllm_gr.v1.core.sched.beam_async_scheduler import has_active_gr_sessions
+        from vllm_gr.v1.engine.core import GREngineCore, check_gr_pause
 
-        if mode == "keep" and clear_cache and has_active_gr_sessions(self.scheduler):
-            raise ValueError(
-                "Cannot clear the KV cache while keeping active GR Beam sessions. "
-                "Use clear_cache=False to keep them, or mode='wait' where supported to drain them."
-            )
+        if not isinstance(self, GREngineCore):
+            check_gr_pause(self.scheduler, mode, clear_cache)
         return original(self, mode=mode, clear_cache=clear_cache, reset_connector=reset_connector)
 
     setattr(pause_scheduler, _PAUSE_PATCH_MARKER, True)
@@ -141,9 +106,11 @@ def make_patched_process_engine_step(original_step):
 
     @wraps(original_step)
     def patched_process_engine_step(self):
+        if not hasattr(self.scheduler, "gr_progress"):
+            return original_step(self)
         if watchdog is not None:
             watchdog.get_watch_dog().feed()
-        progress_before = getattr(self.scheduler, "_gr_progress", 0)
+        progress_before = self.scheduler.gr_progress
         outputs, model_executed = self.step_fn()
         for output in outputs.items() if outputs else ():
             self.output_queue.put_nowait(output)
@@ -152,7 +119,7 @@ def make_patched_process_engine_step(original_step):
         if (
             not model_executed
             and self.scheduler.has_requests()
-            and getattr(self.scheduler, "_gr_progress", 0) == progress_before
+            and self.scheduler.gr_progress == progress_before
             and not getattr(self, "batch_queue", None)
         ):
             time.sleep(0.001)

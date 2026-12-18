@@ -182,6 +182,13 @@ Installer: `vllm_gr.patch.install_engine_session_hooks` calls
 `vllm_gr.v1.engine.engine_core_patch.apply_engine_core_request_patches` and
 `vllm_gr.v1.engine.engine_core_patch.patch_engine_core_process_entrypoint`.
 
+The internal `GREngineCore` subclass and the native constructor wrapper share
+`gr_core_startup`. Only one owns startup for an instance. The client factories
+still create native cores. The Worker readiness report includes the live Trie
+count. The Core binds the validated count to the Beam scheduler after optional
+User KV initialization. Startup failures are cleaned up by the constructor,
+before ownership passes to the client or child entry point.
+
 A direct EngineCore can first load GR inside the native constructor. The
 new constructor wrapper only handles subsequent calls. In that first call,
 `EngineCore._initialize_kv_caches` selects the Beam scheduler before native

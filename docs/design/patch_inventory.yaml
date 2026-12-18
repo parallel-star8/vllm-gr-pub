@@ -158,7 +158,10 @@ patches:
     vllm_gr.v1.engine.engine_core_patch.apply_engine_core_request_patches and
     vllm_gr.v1.engine.engine_core_patch.patch_engine_core_process_entrypoint
   activation: the shared EngineCore plan detects incomplete request
-    dispatch or Trie-capacity initialization. The constructor checks opt-in User KV settings before native startup.
+    dispatch or Trie-capacity initialization. GREngineCore and the native constructor wrapper
+    share gr_core_startup without repeating readiness. The lifecycle owner handles startup failure
+    cleanup and binds the live Trie count from Worker readiness to the Beam scheduler.
+    The constructor checks opt-in User KV settings before native startup.
     When plugin loading occurs inside the first native constructor, KV initialization selects the Beam scheduler
     before the native scheduler lookup.
     Before accepting requests it verifies actual Worker readiness, including the concrete Backend/Impl classes and
@@ -175,6 +178,7 @@ patches:
   - vllm_gr.v1.engine.engine_core_patch.validate_engine_core_request_group
   - vllm_gr.v1.engine.engine_core_patch.validate_engine_core_entrypoint_patch
   - tests/patch/test_patch_initialization.py::test_engine_core_child_prepares_vendor_delegate_before_capture
+  - tests/v1/engine/test_gr_engine_core.py
   - tests/platforms/test_worker_readiness.py::test_live_batch_queue_gate_precedes_worker_rpc
   - tests/patch/test_patch_initialization.py::test_engine_core_child_preserves_outer_plugin_wrapper
   - tests/v1/engine/test_gr_async_scheduler.py

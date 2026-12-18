@@ -30,7 +30,9 @@ _SEED = b"a" * 32
 
 
 class _Core:
-    """No GPU or scheduler required; preprocessing and hashing remain native."""
+    """Preprocessing and hashing remain native."""
+
+    scheduler = SimpleNamespace(gr_trie_count=1)
 
     def __init__(self) -> None:
         if not hasattr(native_engine, "PrefixHashConfig"):

@@ -5,7 +5,6 @@
 
 from collections import deque
 from queue import Queue
-from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock
 
@@ -50,7 +49,6 @@ from vllm_gr.v1.core.sched.beam_session import GRResourceStatus, GRSessionStatus
 from vllm_gr.v1.engine.core import _handle_submit_gr_session
 from vllm_gr.v1.engine.engine_core_patch import (
     apply_engine_core_request_patches,
-    make_patched_engine_init,
 )
 
 scheduler = _scheduler_fixture
@@ -65,9 +63,10 @@ def batch(name, *, prompt=7, n=3, client=3):
     return msgspec.structs.replace(result, batch_id=name)
 
 
-def bare_core(scheduler, cls):
+def bare_core(scheduler, cls, trie_count=1):
     """Keep the actual preprocessing, dispatch, ADD and ERROR implementations."""
     core = object.__new__(cls)
+    scheduler.bind_gr_trie_count(trie_count)
     core.scheduler = scheduler
     core.vllm_config = scheduler.vllm_config
     core.batch_queue = deque(maxlen=2)
@@ -83,9 +82,9 @@ def bare_core(scheduler, cls):
 
 
 @pytest.fixture
-def core(scheduler):
+def core(scheduler, request):
     apply_engine_core_request_patches()
-    core = bare_core(scheduler, EngineCoreProc)
+    core = bare_core(scheduler, EngineCoreProc, getattr(request, "param", 2))
     core.input_queue = Queue()
     core.output_queue = Queue()
     core.aborts_queue = Queue()
@@ -263,10 +262,10 @@ def test_warm_batch_rechecks_prefill_budget_before_first_stage(core, evict):
     assert output.kv_transfer_params["gr_batch_result"].failure.code == PREFILL_BUDGET_EXCEEDED_CODE
 
 
-@pytest.mark.parametrize("count", [1, 2])
+@pytest.mark.parametrize("core", [1, 2], indirect=True)
 @pytest.mark.parametrize("via_socket", [False, True])
-def test_invalid_trie_rejected_before_native_add_and_engine_remains_usable(core, count, via_socket):
-    core._gr_trie_count = core.scheduler._gr_trie_count = count
+def test_invalid_trie_rejected_before_native_add_and_engine_remains_usable(core, via_socket):
+    count = core.scheduler.gr_trie_count
     bad = batch("bad-trie")
     bad = msgspec.structs.replace(
         bad, items=(msgspec.structs.replace(bad.items[0], trie_id=count),)
@@ -309,51 +308,6 @@ def test_negative_tokens_rejected_before_preprocessing(core, monkeypatch, via_so
     core._handle_submit_gr_session(batch("valid-after-negative"))
     core._process_input_queue()
     complete(core, "valid-after-negative")
-
-
-@pytest.mark.parametrize("counts", [[1], [2, 2], [1, 2], [], [0]])
-def test_engine_startup_publishes_live_trie_count(counts, monkeypatch):
-    from vllm_gr.v1.engine.core import loaded_constraint_trie_count
-
-    # This test isolates table-capacity publication after the startup gate.
-    readiness_gate = Mock()
-    monkeypatch.setattr(
-        "vllm_gr.v1.engine.worker_readiness.verify_engine_backend_readiness", readiness_gate
-    )
-    engine = SimpleNamespace()
-
-    def original(self):
-        self.vllm_config = SimpleNamespace(
-            additional_config={
-                "vllm_gr": {"gr": {"beam_width": [4] * 3, "candidate_width": [4] * 3}}
-            }
-        )
-        self.scheduler = SimpleNamespace()
-        self.model_executor = SimpleNamespace(collective_rpc=Mock(return_value=counts))
-
-    initialize = make_patched_engine_init(original)
-    assert make_patched_engine_init(initialize) is initialize
-    if not counts or len(set(counts)) != 1 or counts[0] < 1:
-        with pytest.raises(RuntimeError, match="Trie count"):
-            initialize(engine)
-        assert not hasattr(engine, "_gr_trie_count")
-    else:
-        initialize(engine)
-        assert engine._gr_trie_count == engine.scheduler._gr_trie_count == counts[0]
-        engine.model_executor.collective_rpc.assert_called_once_with(loaded_constraint_trie_count)
-    readiness_gate.assert_called_once_with(engine)
-
-
-def test_worker_reports_loaded_table_not_configuration():
-    from vllm_gr.v1.engine.core import loaded_constraint_trie_count
-
-    runner = SimpleNamespace(constraint_backend=None)
-    worker = SimpleNamespace(model_runner=runner)
-    assert loaded_constraint_trie_count(worker) == 1
-    runner.constraint_backend = SimpleNamespace(
-        info=SimpleNamespace(table_metadata=SimpleNamespace(trie_count=3))
-    )
-    assert loaded_constraint_trie_count(worker) == 3
 
 
 def worker_receipt(scheduler: Any, scheduled: Any) -> ModelRunnerOutput:

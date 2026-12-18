@@ -4,15 +4,12 @@
 
 from __future__ import annotations
 
-import logging
 from typing import Any
 
 from vllm_gr.config import GRAttentionBackend, GRConfig
 from vllm_gr.config.models import runtime_constraint_table
 from vllm_gr.config.parser import gr_config_to_mapping
 from vllm_gr.constraints.versioned_table import current_backend
-
-logger = logging.getLogger(__name__)
 
 
 def _attention_by_kind(runner: Any) -> dict[str, list[str]]:
@@ -101,6 +98,7 @@ def worker_backend_readiness(worker: Any) -> dict[str, Any]:
         "worker_classes": [f"{cls.__module__}.{cls.__qualname__}" for cls in type(worker).__mro__],
         "gr_config": gr_config_to_mapping(GRConfig.from_vllm_config(config)),
         "max_model_len": config.model_config.max_model_len,
+        "trie_count": getattr(metadata, "trie_count", None) if backend is not None else 1,
         "constraint_digest": getattr(metadata, "artifact_digest", None),
         "attention_by_kind": _attention_by_kind(runner),
         "attention_implementations": [
@@ -111,7 +109,7 @@ def worker_backend_readiness(worker: Any) -> dict[str, Any]:
     }
 
 
-def validate_worker_readiness(config: Any, reports: Any, *, expected_workers: int) -> None:
+def validate_worker_readiness(config: Any, reports: Any, *, expected_workers: int) -> int | None:
     from vllm_gr.platforms import current_gr_platform
 
     if not isinstance(reports, (list, tuple)) or len(reports) != expected_workers or not reports:
@@ -126,6 +124,7 @@ def validate_worker_readiness(config: Any, reports: Any, *, expected_workers: in
     if isinstance(expected_worker, type):
         expected_worker = f"{expected_worker.__module__}.{expected_worker.__qualname__}"
     first = None
+    trie_count = None
     for index, report in enumerate(reports):
         if not isinstance(report, dict) or report.get("ready") is not True:
             raise RuntimeError(f"GR worker {index} is not ready: {report}")
@@ -148,6 +147,10 @@ def validate_worker_readiness(config: Any, reports: Any, *, expected_workers: in
             and report.get("constraint_digest") != table.artifact_digest
         ):
             raise RuntimeError(f"GR worker {index} loaded a different constraint artifact")
+        if gr.beam_max_width is not None:
+            trie_count = report.get("trie_count")
+            if type(trie_count) is not int or trie_count < 1:
+                raise RuntimeError(f"GR worker {index} reported an invalid Trie count")
         if gr.attention_backend is GRAttentionBackend.CUSTOM:
             implementations = report.get("attention_implementations")
             if not isinstance(implementations, list) or not implementations:
@@ -186,6 +189,7 @@ def validate_worker_readiness(config: Any, reports: Any, *, expected_workers: in
                 "GR workers disagree on implementations, versions, constraints or graph execution"
             )
         first = report
+    return trie_count
 
 
 def _external_launcher_reports(executor: Any, expected_workers: int) -> list[Any]:
@@ -214,29 +218,23 @@ def _external_launcher_reports(executor: Any, expected_workers: int) -> list[Any
     return reports
 
 
-def verify_engine_backend_readiness(engine: Any) -> None:
+def verify_engine_backend_readiness(engine: Any) -> int | None:
     config = engine.vllm_config
     gr = GRConfig.from_vllm_config(config)
     if gr.beam_max_width is None and gr.attention_backend is not GRAttentionBackend.CUSTOM:
-        return
+        return None
     parallel = config.parallel_config
     expected = parallel.world_size
-    try:
-        if gr.beam_max_width is not None:
-            from vllm_gr.v1.engine.core import validate_gr_batch_queue
+    if gr.beam_max_width is not None:
+        from vllm_gr.v1.engine.core import validate_gr_batch_queue
 
-            validate_gr_batch_queue(engine)
-        if expected > 1 and parallel.distributed_executor_backend == "external_launcher":
-            reports = _external_launcher_reports(engine.model_executor, expected)
-        else:
-            reports = engine.model_executor.collective_rpc(worker_backend_readiness)
-        validate_worker_readiness(config, reports, expected_workers=expected)
-        from vllm_gr.v1.beam.admission import engine_request_validator
+        validate_gr_batch_queue(engine)
+    if expected > 1 and parallel.distributed_executor_backend == "external_launcher":
+        reports = _external_launcher_reports(engine.model_executor, expected)
+    else:
+        reports = engine.model_executor.collective_rpc(worker_backend_readiness)
+    trie_count = validate_worker_readiness(config, reports, expected_workers=expected)
+    from vllm_gr.v1.beam.admission import engine_request_validator
 
-        engine._gr_validate_platform_request = engine_request_validator(config)
-    except BaseException:
-        try:
-            engine.model_executor.shutdown()
-        except Exception:
-            logger.exception("Failed to shut down executor after GR initialization failure")
-        raise
+    engine._gr_validate_platform_request = engine_request_validator(config)
+    return trie_count

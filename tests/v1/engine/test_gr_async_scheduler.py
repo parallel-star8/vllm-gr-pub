@@ -835,6 +835,7 @@ def test_backend_configuration_error_uses_request_error_channel() -> None:
     request = make_batch_request()
     errors: list[object] = []
     engine = SimpleNamespace(
+        scheduler=SimpleNamespace(gr_trie_count=1),
         vllm_config=SimpleNamespace(
             additional_config={
                 "vllm_gr": {"gr": {"beam_width": [128] * 3, "candidate_width": [128] * 3}}
@@ -866,6 +867,7 @@ def test_gr_submission_disables_native_stop_ownership() -> None:
         return (Request.from_engine_core_request(owned, block_hasher=None),)
 
     engine = SimpleNamespace(
+        scheduler=SimpleNamespace(gr_trie_count=1),
         vllm_config=SimpleNamespace(
             additional_config={
                 "vllm_gr": {"gr": {"beam_width": [128] * 3, "candidate_width": [128] * 3}}

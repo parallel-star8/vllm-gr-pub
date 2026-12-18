@@ -187,6 +187,7 @@ def test_native_npu_admission_rejects_candidate_width_before_preprocessing(
     # must also apply the NPU-specific K/W guard before allocating requests.
     validate_gr_request(request, config=config)
     core = SimpleNamespace(
+        scheduler=SimpleNamespace(gr_trie_count=1),
         vllm_config=config,
         batch_queue=object(),
         batch_queue_size=2,
