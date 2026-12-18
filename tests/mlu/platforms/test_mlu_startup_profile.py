@@ -79,6 +79,7 @@ def test_mlu_child_prepares_native_hooks_before_gr_launch(
     config = _config()
     config.parallel_config = SimpleNamespace(data_parallel_size=1)
     native_entry, vendor_entry = Mock(), Mock()
+    vendor_entry.__globals__ = {"__name__": "vllm_mlu.mlu_hijack"}
     events = []
 
     def hijack(module: str) -> None:

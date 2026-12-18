@@ -80,7 +80,7 @@ from vllm_gr.v1.engine.beam_session_client import (
     abort_gr_session_sync,
     wait_gr_session_sync,
 )
-from vllm_gr.v1.engine.core import _handle_submit_gr_session
+from vllm_gr.v1.engine.core import GREngineCore
 from vllm_gr.v1.engine.core_client import (
     submit_gr_session_async as submit_gr_session_to_core_async,
 )
@@ -847,7 +847,7 @@ def test_backend_configuration_error_uses_request_error_channel() -> None:
         _handle_request_preproc_error=lambda native_request: errors.append(native_request),
     )
 
-    _handle_submit_gr_session(engine, request)
+    GREngineCore.submit_gr_session(engine, request)
 
     assert errors == [request.items[0].request]
 
@@ -881,7 +881,7 @@ def test_gr_submission_disables_native_stop_ownership() -> None:
     )
     publish_test_limits(engine.vllm_config, "cuda")
 
-    _handle_submit_gr_session(engine, request)
+    GREngineCore.submit_gr_session(engine, request)
 
     assert len(added) == 1
     assert added[0].sampling_params.ignore_eos

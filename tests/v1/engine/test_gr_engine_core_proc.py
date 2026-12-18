@@ -37,9 +37,10 @@ def test_gr_entry_prepares_vendor_once_without_calling_vendor_main() -> None:
     vendor = Mock()
 
     class Vendor:
-        def prepare_gr_engine_child(self) -> None:
+        def prepare_gr_engine_child(self) -> Mock:
             events.append("prepare")
             native.EngineCoreProc.run_engine_core = staticmethod(vendor)
+            return vendor
 
     platform = Vendor()
     with (
@@ -84,10 +85,43 @@ def test_unknown_vendor_and_recursive_target_fail_before_gr_launch() -> None:
         launch.assert_not_called()
 
 
+def test_child_hook_cannot_authorize_an_unrelated_entry() -> None:
+    for claimed in (None, Mock()):
+        platform = Mock(prepare_gr_engine_child=Mock(return_value=claimed))
+        unknown = Mock()
+        with (
+            patch("vllm_gr.platforms.get_current_gr_platform", return_value=platform),
+            patch.object(native.EngineCoreProc, "run_engine_core", staticmethod(unknown)),
+            patch.object(entry, "_run_gr_core") as launch,
+        ):
+            with pytest.raises(RuntimeError, match="unrecognized"):
+                entry.run_engine_core(vllm_config=_config())
+            launch.assert_not_called()
+            unknown.assert_not_called()
+            entry.run_engine_core()
+            unknown.assert_called_once()
+
+
+def test_failed_child_preparation_restores_outer_entry() -> None:
+    platform = Mock(prepare_gr_engine_child=Mock(side_effect=ValueError("vendor failed")))
+    original = Mock()
+    with (
+        patch("vllm_gr.platforms.get_current_gr_platform", return_value=platform),
+        patch.object(native.EngineCoreProc, "run_engine_core", staticmethod(entry.run_engine_core)),
+        patch.object(entry.run_engine_core, "_original_run_engine_core", original, create=True),
+    ):
+        with pytest.raises(ValueError, match="vendor failed"):
+            entry.run_engine_core(vllm_config=_config())
+        assert native.EngineCoreProc.run_engine_core is entry.run_engine_core
+        assert entry.validate_engine_core_entrypoint_patch() is None
+        original.assert_not_called()
+
+
 def test_missing_inherited_utility_invalidates_child_plan() -> None:
-    with patch.object(core_proc.GREngineCoreProc, "reload_trie", None):
-        assert entry.validate_engine_core_request_patch() is not None
-    assert entry.validate_engine_core_request_patch() is None
+    for method in ("reload_trie", "is_gr_session_retired", "submit_gr_session"):
+        with patch.object(core_proc.GREngineCoreProc, method, None):
+            assert entry.validate_engine_core_request_patch() is not None
+        assert entry.validate_engine_core_request_patch() is None
 
 
 @contextmanager
@@ -147,7 +181,7 @@ def _exercise_signals() -> None:
                 create.side_effect = construct
                 proc.run_busy_loop.side_effect = run
                 with patch.object(native, "SignalCallback", arm), pytest.raises(SystemExit) as exc:
-                    entry._run_gr_core(None, vllm_config=config)
+                    entry._run_gr_core(GRPlatform(), vllm_config=config)
                 assert exc.value.code == 0
                 assert proc.input_queue.empty()
                 assert dog.handle_failure.call_count == int(sig == signal.SIGTERM)
@@ -197,7 +231,7 @@ def test_cleanup_failure_surfaces_after_successful_loop() -> None:
         callback.return_value.stop.side_effect = RuntimeError("callback failed")
         proc.shutdown.side_effect = RuntimeError("later failure")
         with pytest.raises(RuntimeError, match="callback failed"):
-            entry._run_gr_core(None, vllm_config=_config())
+            entry._run_gr_core(GRPlatform(), vllm_config=_config())
         proc.shutdown.assert_called_once_with()
 
 
@@ -208,7 +242,7 @@ def test_runtime_failure_survives_notification_and_teardown_errors() -> None:
         callback.return_value.stop.side_effect = RuntimeError("callback failed")
         proc.shutdown.side_effect = RuntimeError("shutdown failed")
         with pytest.raises(ValueError, match="model failed"):
-            entry._run_gr_core(None, vllm_config=_config())
+            entry._run_gr_core(GRPlatform(), vllm_config=_config())
         proc._send_engine_dead.assert_called_once_with()
         callback.return_value.stop.assert_called_once_with()
         proc.shutdown.assert_called_once_with()
@@ -218,12 +252,12 @@ def test_startup_error_and_nonzero_exit_keep_original_status() -> None:
     with _child() as (proc, create, _):
         create.side_effect = ValueError("handshake")
         with pytest.raises(ValueError, match="handshake"):
-            entry._run_gr_core(None, vllm_config=_config())
+            entry._run_gr_core(GRPlatform(), vllm_config=_config())
         proc.shutdown.assert_not_called()
         create.side_effect = None
         proc.run_busy_loop.side_effect = SystemExit(7)
         with pytest.raises(SystemExit) as exc:
-            entry._run_gr_core(None, vllm_config=_config())
+            entry._run_gr_core(GRPlatform(), vllm_config=_config())
         assert exc.value.code == 7
         proc._send_engine_dead.assert_not_called()
         proc.shutdown.assert_called_once_with()
@@ -233,7 +267,7 @@ def test_partial_signal_install_restores_first_handler() -> None:
     with _child() as (_, create, _), patch.object(signal, "signal") as install:
         install.side_effect = [signal.SIG_DFL, RuntimeError("register"), None]
         with pytest.raises(RuntimeError, match="register"):
-            entry._run_gr_core(None, vllm_config=_config())
+            entry._run_gr_core(GRPlatform(), vllm_config=_config())
         assert install.call_args.args == (signal.SIGTERM, signal.SIG_DFL)
         create.assert_not_called()
 

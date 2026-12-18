@@ -18,7 +18,6 @@ from vllm_gr.v1.beam.batch_contracts import GRAdmissionError
 from vllm_gr.v1.engine.core import (
     GREngineCore,
     check_gr_pause,
-    dispatch_gr_engine_core_input,
     send_gr_rejection,
 )
 from vllm_gr.v1.engine.core_socket import process_input_sockets
@@ -97,7 +96,7 @@ class GREngineCoreProc(native.EngineCoreProc, GREngineCore):
             if request.items and self._reject_add_in_shutdown(request.items[0].request):
                 return
             try:
-                dispatch_gr_engine_core_input(self, request_type, request)
+                self.submit_gr_session(request)
             except GRAdmissionError as error:
                 send_gr_rejection(self, request.items[0].request, str(error))
             return

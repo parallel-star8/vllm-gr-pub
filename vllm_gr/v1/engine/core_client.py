@@ -128,7 +128,7 @@ class GRInprocClient(InprocClient):
         from vllm_gr.v1.core.sched.gr_scheduler import GRBatchRollbackError
 
         try:
-            self.engine_core._handle_submit_gr_session(batch_request)
+            self.engine_core.submit_gr_session(batch_request)
         except GRBatchRollbackError as exc:
             self._gr_engine_failure = exc
             raise EngineDeadError() from exc

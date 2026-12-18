@@ -108,12 +108,6 @@ def process_input_sockets(
                         self._handle_request_preproc_error(req)
                         continue
 
-                elif request_type == EngineCoreRequestType.SUBMIT_GR_SESSION:
-                    # Preserve the caller-formed batch as one queue item. The
-                    # busy-loop handler preprocesses and admits every member
-                    # before native scheduling can run.
-                    request = decoded_payload
-
                 elif request_type == EngineCoreRequestType.UTILITY:
                     request = decoded_payload
                     client_idx, call_id, method, args = request
@@ -122,6 +116,7 @@ def process_input_sockets(
                         continue
 
                 else:
+                    # Decoded GR batches reach the Core thread as one queue item.
                     request = decoded_payload
 
                     if request_type == EngineCoreRequestType.ABORT:

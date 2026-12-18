@@ -8,9 +8,9 @@ terminal result for the batch.
 ## How a batch runs
 
 The frontend prepares every prompt before submission. The socket thread
-queues the batch as one message. Both local execution paths validate the
-whole batch once on the Core thread and preprocess all members before the
-first native ADD.
+queues the batch as one message. Both local execution paths call
+`GREngineCore.submit_gr_session` on the Core thread. It validates the whole
+batch once and preprocesses all members before the first native ADD.
 
 During `GRSchedulerMixin.gr_batch_admission`, the scheduler checks live limits
 and accepts only the expected native requests in order. It publishes the

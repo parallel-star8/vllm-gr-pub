@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from dataclasses import asdict
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -11,10 +12,10 @@ from unittest.mock import Mock
 
 import pytest
 
+from tests.helpers.ascend_platform import AscendGRPlatform
 from tests.helpers.gr_config import (
     SchedulerConfigStub,
     engine_args_from_file,
-    publish_test_limits,
     test_platform,
 )
 from vllm_gr.config import (
@@ -56,6 +57,11 @@ def _gr_config(mode: str) -> GRConfig:
     return GRConfig(**common, constraint=ConstraintConfig(), beam_sid_stage_vocab=mode == "sid")
 
 
+def _platform(device: str) -> Any:
+    # Keep the published limits and the admission callback on the same backend.
+    return AscendGRPlatform() if device == "npu" else test_platform(device)
+
+
 def _host(device: str, use_v2: bool) -> SimpleNamespace:
     config = SimpleNamespace(
         additional_config={},
@@ -66,7 +72,7 @@ def _host(device: str, use_v2: bool) -> SimpleNamespace:
         compilation_config=SimpleNamespace(),
         use_v2_model_runner=use_v2,
     )
-    publish_test_limits(config, device)
+    config.additional_config["vllm_gr_limits"] = asdict(_platform(device).get_beam_limits(config))
     return config
 
 
@@ -95,6 +101,8 @@ def test_npu_v2_publishes_runner_generation_during_engine_config(
     from vllm_gr.engine import arg_utils_gr
 
     config = _host("npu", True)
+    # This case exercises the V2-only platform that requires CUSTOM attention.
+    config.model_config.hf_config = SimpleNamespace(num_key_value_heads=8, head_dim=128)
     options = {
         "beam_width": [4] * 3,
         "constraint_mode": "none",
@@ -176,7 +184,7 @@ def test_native_npu_admission_rejects_candidate_width_before_preprocessing(
     mode: str, candidate_width: int, dynamic_beam_widths: tuple[int, ...] | None
 ) -> None:
     from vllm_gr.v1.engine.beam_admission import validate_gr_request
-    from vllm_gr.v1.engine.core import _admit_gr_session
+    from vllm_gr.v1.engine.core import GREngineCore
 
     config = _host("npu", False)
     _gr_config(mode).write_to_vllm_config(config)
@@ -194,7 +202,7 @@ def test_native_npu_admission_rejects_candidate_width_before_preprocessing(
     )
 
     with pytest.raises(ValueError, match="candidate_width.*beam width"):
-        _admit_gr_session(core, request)
+        GREngineCore.submit_gr_session(core, request)
 
     core.preprocess_add_request.assert_not_called()
     core.add_request.assert_not_called()
@@ -240,7 +248,7 @@ def test_engine_config_preserves_supported_and_existing_paths(
     gr_config = _gr_config(mode)
     args = engine_args_from_file(tmp_path, gr_config_to_mapping(gr_config))
     monkeypatch.setattr(arg_utils_gr, "origin_create_engine_config", lambda *a: config)
-    monkeypatch.setattr(arg_utils_gr, "get_current_gr_platform", lambda: test_platform(device))
+    monkeypatch.setattr(arg_utils_gr, "get_current_gr_platform", lambda: _platform(device))
 
     assert arg_utils_gr.create_engine_config(args) is config
     effective = GRConfig.from_vllm_config(config)
@@ -255,7 +263,6 @@ pytestmark = pytest.mark.cpu_test
 @pytest.fixture(autouse=True)  # type: ignore[misc]
 def select_test_npu_platform(monkeypatch: pytest.MonkeyPatch) -> None:
     import vllm_gr.platforms
-    from tests.helpers.ascend_platform import AscendGRPlatform
 
     monkeypatch.setattr(
         vllm_gr.platforms, "get_current_gr_platform", lambda **kw: AscendGRPlatform()

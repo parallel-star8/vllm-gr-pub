@@ -51,7 +51,7 @@ class _FakeCore:
     def abort_requests(self, request_ids: Any) -> None:
         self.aborted.append(request_ids)
 
-    def _handle_submit_gr_session(self, batch_request: Any) -> None:
+    def submit_gr_session(self, batch_request: Any) -> None:
         self.submitted.append(batch_request)
 
     def shutdown(self) -> None:

@@ -566,7 +566,7 @@ def test_inproc_step_failure_reaches_the_caller_with_its_cause() -> None:
 
     core_client = object.__new__(GRInprocClient)
     core_client.engine_core = SimpleNamespace(
-        _handle_submit_gr_session=lambda batch: None,
+        submit_gr_session=lambda batch: None,
         step_fn=step_fn,
         post_step=lambda model_executed: None,
         abort_requests=lambda ids: None,

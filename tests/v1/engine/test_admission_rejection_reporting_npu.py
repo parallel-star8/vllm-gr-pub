@@ -16,6 +16,7 @@ from unittest.mock import Mock
 import pytest
 from vllm.sampling_params import SamplingParams
 from vllm.v1.engine import EngineCoreRequest, EngineCoreRequestType, FinishReason
+from vllm.v1.engine.core import EngineShutdownState
 
 from vllm_gr.config import (
     ConstraintBackendKind,
@@ -35,11 +36,6 @@ from vllm_gr.v1.beam.batch_contracts import (
     BeamOutputOptions,
     GRAdmissionError,
     admission_rejection,
-)
-from vllm_gr.v1.engine.core import (
-    _admit_gr_session,
-    _handle_submit_gr_session,
-    dispatch_gr_engine_core_input,
 )
 from vllm_gr.v1.engine.core_proc import GREngineCoreProc
 from vllm_gr.v1.engine.wire import register_engine_core_request_types
@@ -138,6 +134,7 @@ def _core(config: Any) -> Any:
     core.vllm_config = config
     core.batch_queue = deque(maxlen=2)
     core.batch_queue_size = 2
+    core.shutdown_state = EngineShutdownState.RUNNING
     core.input_queue = Queue()
     core.output_queue = Queue()
     if config.device_config.device == "npu":
@@ -166,13 +163,9 @@ def _core(config: Any) -> Any:
 
 def _dispatch(core: Any, request: BeamBatchRequest, path: str) -> None:
     if path == "submit":
-        _handle_submit_gr_session(core, request)
-        request_type, payload = core.input_queue.get_nowait()
+        core.submit_gr_session(request)
     else:
-        # The input-socket loop queues this decoded batch unchanged. Exercise
-        # the production busy-loop dispatch that consumes that queue item.
-        request_type, payload = EngineCoreRequestType.SUBMIT_GR_SESSION, request
-    assert dispatch_gr_engine_core_input(core, request_type, payload)
+        core._handle_client_request(EngineCoreRequestType.SUBMIT_GR_SESSION, request)
     assert core.input_queue.empty()
 
 
@@ -229,18 +222,12 @@ def test_npu_width_refusal_preserves_reason_without_preprocessing(
     assert core.output_queue.empty()
 
 
-@pytest.mark.parametrize("path", ["submit", "socket"])
-def test_inproc_npu_width_refusal_raises_admission_error(path: str) -> None:
+def test_inproc_npu_width_refusal_raises_admission_error() -> None:
     core = _core(_config())
     del core.output_queue
     request = _request()
     with pytest.raises(GRAdmissionError, match="candidate_width.*beam width") as caught:
-        if path == "submit":
-            _handle_submit_gr_session(core, request)
-            request_type, payload = core.input_queue.get_nowait()
-            dispatch_gr_engine_core_input(core, request_type, payload)
-        else:
-            _admit_gr_session(core, request)
+        core.submit_gr_session(request)
     assert str(caught.value) == REASON
     core._handle_request_preproc_error.assert_not_called()
     _assert_no_allocation(core)
@@ -262,10 +249,10 @@ def test_native_dynamic_candidate_capacity(monkeypatch: pytest.MonkeyPatch, cata
     with pytest.raises(
         GRAdmissionError, match="candidate_width=8 exceeds Beam workspace capacity 4"
     ):
-        _admit_gr_session(core, _request(8, widths))
+        core.submit_gr_session(_request(8, widths))
     _assert_no_allocation(core)
 
-    _admit_gr_session(core, _request(None, widths, per_parent=widths))
+    core.submit_gr_session(_request(None, widths, per_parent=widths))
     core.add_request.assert_called_once()
 
 
@@ -281,7 +268,7 @@ def test_catalog_free_per_parent_refusal_preserves_reason_and_owner(path: str, s
         with pytest.raises(
             GRAdmissionError, match="per_parent_beam_widths.*canonical NPU"
         ) as caught:
-            _admit_gr_session(core, request)
+            core.submit_gr_session(request)
         assert str(caught.value) == reason
     else:
         _dispatch(core, request, path)
@@ -319,7 +306,7 @@ def test_constrained_per_parent_capacity_refusal_precedes_allocation_and_recover
     if path == "inproc":
         del core.output_queue
         with pytest.raises(GRAdmissionError, match="per_parent_beam_widths.*max_top_k") as caught:
-            _admit_gr_session(core, request)
+            core.submit_gr_session(request)
         assert str(caught.value) == reason
     else:
         _dispatch(core, request, path)
@@ -335,7 +322,7 @@ def test_constrained_per_parent_capacity_refusal_precedes_allocation_and_recover
     # with the configured capacity is supported, including K != W at cap 8.
     supported = _request(None, None, per_parent=(4, capacity, 1))
     if path == "inproc":
-        _admit_gr_session(core, supported)
+        core.submit_gr_session(supported)
     else:
         _dispatch(core, supported, path)
         assert core.output_queue.empty()
@@ -407,7 +394,7 @@ def test_unrepresentable_npu_temperature_is_an_admission_rejection(
     if path == "inproc":
         del core.output_queue
         with pytest.raises(GRAdmissionError, match="temperature.*float32") as caught:
-            _admit_gr_session(core, request)
+            core.submit_gr_session(request)
         assert str(caught.value) == reason
     else:
         _dispatch(core, request, path)

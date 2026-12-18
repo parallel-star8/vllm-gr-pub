@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import replace
 from importlib import import_module
 from typing import TYPE_CHECKING
@@ -72,8 +73,17 @@ class MLUGRPlatform(GRPlatform, MLUPlatform):
 
         return apply_mlu_config_patch()
 
-    def prepare_gr_engine_child(self) -> None:
+    def prepare_gr_engine_child(self) -> Callable[..., object] | None:
+        from vllm.v1.engine.core import EngineCoreProc
+
         self.prepare_gr_engine()
+        entry = EngineCoreProc.run_engine_core
+        # The vendor registers its entry by side effect in mlu_hijack.
+        # Use the defining module even when functools.wraps copied vLLM's name.
+        module = getattr(entry, "__globals__", {}).get("__name__", "")
+        if module.startswith("vllm_mlu."):
+            return entry
+        return None
 
     def release_frontend_accelerator_memory(self, *, in_process: bool) -> None:
         if not in_process:

@@ -756,7 +756,7 @@ def test_mixed_batch_queue_rejection_is_atomic_and_service_recovers(
     from vllm.v1.engine import EngineCoreOutputs
     from vllm.v1.engine.output_processor import OutputProcessor
 
-    from tests.v1.engine.test_gr_admission_queue import worker_receipt
+    from tests.v1.engine.test_gr_admission_queue import enqueue_gr_batch, worker_receipt
     from vllm_gr.v1.beam.dispatch import GR_BATCH_RESULT_ATTR
     from vllm_gr.v1.engine.beam_session_client import (
         submit_gr_session_async,
@@ -814,7 +814,7 @@ def test_mixed_batch_queue_rejection_is_atomic_and_service_recovers(
                 submitted.append(request)
                 for item in request.items:
                     item.request.client_index = 3
-                core._handle_submit_gr_session(request)
+                enqueue_gr_batch(core, request)
                 core._process_input_queue()
                 if core.scheduler.has_requests():
                     finish_batch(request)

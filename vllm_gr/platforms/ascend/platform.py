@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
@@ -54,13 +55,15 @@ class AscendGRPlatform(GRPlatform, NPUPlatform):
         self.prepare_gr_engine_child()
         return count
 
-    def prepare_gr_engine_child(self) -> None:
+    def prepare_gr_engine_child(self) -> Callable[..., object] | None:
         from importlib import import_module
 
         from .config_compat import install_ascend_config_filter
 
-        import_module("vllm_ascend.patch.platform.patch_engine_core")
+        entry = import_module("vllm_ascend.patch.platform.patch_engine_core")
         install_ascend_config_filter()
+        # GR initializes Ascend config below and never enters vendor DP.
+        return entry._run_engine_core_patch_func
 
     def prepare_gr_core_config(self, vllm_config: VllmConfig) -> None:
         from vllm_ascend.ascend_config import init_ascend_config

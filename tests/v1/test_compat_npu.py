@@ -47,6 +47,7 @@ def _install_fake_ascend_config(
     monkeypatch.setitem(sys.modules, "vllm_ascend.ascend_config", config_module)
     entry = ModuleType("vllm_ascend.patch.platform.patch_engine_core")
     setattr(entry, "init_ascend_config", initialize)
+    setattr(entry, "_run_engine_core_patch_func", mock.Mock())
     worker = ModuleType("vllm_ascend.worker.worker")
     setattr(worker, "init_ascend_config", initialize)
     monkeypatch.setitem(sys.modules, entry.__name__, entry)
@@ -183,8 +184,6 @@ def test_ascend_child_activates_live_trie_capacity_before_first_core_initializat
     monkeypatch: pytest.MonkeyPatch, trie_count: int, beam: bool
 ) -> None:
     """Exercise child initialization without changing the native constructor."""
-    from queue import Queue
-
     import msgspec
     import vllm.v1.engine.core as native_core
 
@@ -212,7 +211,6 @@ def test_ascend_child_activates_live_trie_capacity_before_first_core_initializat
         self.vllm_config = vllm_config
         self.scheduler = Scheduler()
         self.model_executor = SimpleNamespace(collective_rpc=mock.Mock())
-        self.input_queue = Queue()
 
     monkeypatch.setattr(native_core.EngineCore, "__init__", native_init)
     monkeypatch.setattr(runtime_patch, "_LAST_BEAM_PATCH_REPORT", None)
@@ -251,7 +249,6 @@ def test_ascend_child_activates_live_trie_capacity_before_first_core_initializat
         )
         with pytest.raises(GRAdmissionError, match="trie_id"):
             _validate_gr_submission(core, bad)
-        assert core.input_queue.empty()
         good = msgspec.structs.replace(
             request,
             items=(
@@ -260,8 +257,6 @@ def test_ascend_child_activates_live_trie_capacity_before_first_core_initializat
             ),
         )
         _validate_gr_submission(core, good)
-        core._handle_submit_gr_session(good)
-        assert core.input_queue.get_nowait()[1] is good and core.input_queue.empty()
 
 
 @pytest.mark.l1  # type: ignore[misc]
@@ -275,8 +270,8 @@ def test_ascend_child_does_not_start_native_core_when_required_patching_fails(
     from vllm_gr import platforms
     from vllm_gr.v1.engine import engine_core_patch
 
-    _install_fake_ascend_config(monkeypatch, mock.Mock(), install=False)
-    native_entry = mock.Mock()
+    _, vendor = _install_fake_ascend_config(monkeypatch, mock.Mock(), install=False)
+    native_entry = vendor._run_engine_core_patch_func
     monkeypatch.setattr(EngineCoreProc, "run_engine_core", staticmethod(native_entry))
     monkeypatch.setattr(
         platforms, "get_current_gr_platform", mock.Mock(return_value=AscendGRPlatform())

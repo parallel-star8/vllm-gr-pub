@@ -80,7 +80,8 @@ platform class before loading the GR MLU platform.
 | `get_gr_scheduler_cls(native_scheduler_cls)` | Optionally select a [GR composition](../feature/async_scheduling.md#scheduler-selection) for a vendor scheduler. Standard async platforms need no override. |
 | `check_environment()` | Validate the supported runtime before engine creation. |
 | `prepare_gr_engine()` | Install necessary process compatibility hooks, such as Ascend spawn protection. |
-| `prepare_gr_engine_child()` | Prepare vendor startup in the spawned EngineCore before its native entrypoint is captured. The default does nothing. |
+| `prepare_gr_engine_child()` | Prepare vendor hooks and return the exact vendor callable that GR can replace. Default to `None` for native vLLM. |
+| `prepare_gr_core_config(config)` | Apply any required vendor initialization before GR constructs the local single-rank Core. |
 | `check_and_update_gr_config(config)` | Validate and finalize GR device settings after native configuration. |
 | `get_attn_backend_cls(...)` | Native platform seam: answer the Beam backend path for this engine's GR CUSTOM attention, defer to the vendor platform otherwise. |
 | `get_beam_limits(config)` / `validate_gr_request(config, request)` | Advertise portable admission limits and enforce the platform's authoritative request policy. |
