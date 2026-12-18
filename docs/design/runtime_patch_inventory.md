@@ -146,6 +146,13 @@ Owner: `vllm_gr/v1/engine/core_client.py, core_client_patch.py, beam_session_cli
 
 Installer: `vllm_gr.patch.install_engine_session_hooks`
 
+The static `EngineCoreClient.make_client` factory selects `GRInprocClient`
+for synchronous in-process engines with explicit GR configuration. This
+subclass creates one `GREngineCore` and owns Beam submission and failure
+handling. The native `InprocClient` class remains unchanged. Ordinary
+engines and multiprocess clients use the original factory. GR submission
+methods remain installed on `SyncMPClient` and `AsyncMPClient`.
+
 When frontend queue limits are enabled, `OutputProcessor` counts extra Beam
 members alongside native requests. The finish and abort hooks release their
 queue usage before native admission statistics are published.
@@ -183,9 +190,10 @@ Installer: `vllm_gr.patch.install_engine_session_hooks` calls
 `vllm_gr.v1.engine.engine_core_patch.patch_engine_core_process_entrypoint`.
 
 The internal `GREngineCore` subclass and the native constructor wrapper share
-`gr_core_startup`. Only one owns startup for an instance. The client factories
-still create native cores. The Worker readiness report includes the live Trie
-count. The Core binds the validated count to the Beam scheduler after optional
+`gr_core_startup`. Only one owns startup for an instance. The in-process GR
+client constructs the subclass. Multiprocess engines still use the native
+Core wrapper. The Worker readiness report includes the live Trie count.
+The Core binds the validated count to the Beam scheduler after optional
 User KV initialization. Startup failures are cleaned up by the constructor,
 before ownership passes to the client or child entry point.
 

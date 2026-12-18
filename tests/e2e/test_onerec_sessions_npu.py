@@ -222,8 +222,10 @@ def _run_sessions(work_dir: Path, *, constrained: bool, in_process: bool) -> Non
             enforce_eager=True,
         ) as llm,
     ):
-        expected_client = "InprocClient" if in_process else "SyncMPClient"
+        expected_client = "GRInprocClient" if in_process else "SyncMPClient"
         assert type(llm.llm_engine.engine_core).__name__ == expected_client
+        if expected_client == "GRInprocClient":
+            assert type(llm.llm_engine.engine_core.engine_core).__name__ == "GREngineCore"
         backend = llm.collective_rpc("session_backend")[0]
         assert (backend is None) is (not constrained), backend
         for count in _SESSION_SIZES:

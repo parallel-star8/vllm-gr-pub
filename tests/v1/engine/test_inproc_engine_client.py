@@ -9,15 +9,16 @@ import gc
 import weakref
 from types import SimpleNamespace
 from typing import Any, NoReturn
+from unittest.mock import Mock, patch
 
 import pytest
 
 pytest.importorskip("vllm")
 
-from vllm.v1.engine.core_client import InprocClient  # noqa: E402
+from vllm.v1.engine.core_client import EngineCoreClient, InprocClient  # noqa: E402
 from vllm.v1.engine.exceptions import EngineDeadError  # noqa: E402
 
-from vllm_gr.v1.engine.core_client import inproc_engine_failure
+from vllm_gr.v1.engine.core_client import GRInprocClient, inproc_engine_failure
 from vllm_gr.v1.engine.core_client_patch import apply_engine_client_patches
 
 
@@ -60,11 +61,9 @@ class _FakeCore:
 def _client(
     error: BaseException | None, core_type: type[_FakeCore] = _FakeCore
 ) -> tuple[Any, _FakeCore]:
-    apply_engine_client_patches()
     core = core_type(error)
-    client = object.__new__(InprocClient)
-    client.engine_core = core
-    client._finalizer = weakref.finalize(client, core.shutdown)
+    with patch("vllm_gr.v1.engine.core_client.GREngineCore", return_value=core):
+        client = GRInprocClient(Mock(), Mock(), False)
     return client, core
 
 
@@ -127,13 +126,13 @@ def test_a_dead_engine_does_not_affect_another_client() -> None:
 
 
 def test_installing_the_patches_twice_wraps_each_method_once() -> None:
-    names = ("get_output", "add_request", "abort_requests", "submit_gr_session", "shutdown")
+    native = dict(vars(InprocClient))
     apply_engine_client_patches()
-    first = {name: getattr(InprocClient, name) for name in names}
-    # Without the identity check, the second install would record the guard
-    # itself as the native method and every call would recurse.
+    factory = vars(EngineCoreClient)["make_client"]
     apply_engine_client_patches()
-    assert {name: getattr(InprocClient, name) for name in names} == first
+    assert vars(EngineCoreClient)["make_client"] is factory
+    assert vars(InprocClient) == native
+    assert not hasattr(InprocClient, "submit_gr_session")
 
     client, core = _client(RuntimeError("boom"))
     with pytest.raises(EngineDeadError):

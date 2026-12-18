@@ -491,11 +491,7 @@ def test_npu_spawn_patch_forces_spawn_only_when_npu_initialized(
     [
         ("AsyncMPClient", "submit_gr_session_async"),
         ("SyncMPClient", "submit_gr_session"),
-        ("InprocClient", "submit_gr_session"),
-        ("InprocClient", "get_output"),
-        ("InprocClient", "add_request"),
-        ("InprocClient", "abort_requests"),
-        ("InprocClient", "shutdown"),
+        ("EngineCoreClient", "make_client"),
     ],
 )  # type: ignore[misc]
 def test_client_validator_rejects_missing_client_patch(

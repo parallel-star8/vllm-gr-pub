@@ -488,11 +488,13 @@ def _run_onerec_scheduler(work_dir: Path) -> None:
         ) as llm,
     ):
         expected_client = (
-            "InprocClient"
+            "GRInprocClient"
             if os.environ.get("VLLM_ENABLE_V1_MULTIPROCESSING") == "0"
             else "SyncMPClient"
         )
         assert type(llm.llm_engine.engine_core).__name__ == expected_client
+        if expected_client == "GRInprocClient":
+            assert type(llm.llm_engine.engine_core.engine_core).__name__ == "GREngineCore"
         processes = (
             list(llm.llm_engine.engine_core.resources.engine_manager.processes)
             if expected_client == "SyncMPClient"

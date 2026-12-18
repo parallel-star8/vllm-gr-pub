@@ -122,6 +122,7 @@ patches:
   - vllm_gr.patch._validate_engine_session_hooks
   - tests/v1/beam/test_beam_request_unit.py
   - tests/v1/engine/test_gr_admission_queue.py
+  - tests/v1/engine/test_gr_inproc_client.py
   - tests/v1/engine/test_inproc_engine_client.py::test_async_beam_queue_admission_counts_all_members
   - tests/entrypoints/beam_search/test_beam_search_online_entry.py
   - tests/v1/engine/test_beam_admission_rejection_reporting.py
@@ -129,7 +130,7 @@ patches:
   process_roles:
   - main
   - api_server
-  target: EngineCore clients, AsyncLLM, and OutputProcessor queue counts, finish, and abort methods
+  target: EngineCoreClient.make_client, multiprocess Beam submission, AsyncLLM, and OutputProcessor queue counts, finish, and abort methods
   risk: critical
   contract: null
   removal_condition: vLLM exposes stable grouped request, control-message, and routing hooks

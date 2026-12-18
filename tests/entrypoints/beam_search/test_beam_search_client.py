@@ -539,7 +539,6 @@ def test_inproc_step_failure_reaches_the_caller_with_its_cause() -> None:
     also checks that the ``finally`` cleanup does not replace the
     EngineDeadError carrying the step failure with a new one.
     """
-    from vllm.v1.engine.core_client import InprocClient
     from vllm.v1.engine.exceptions import EngineDeadError
 
     from tests.helpers.beam_requests import make_batch_request
@@ -549,7 +548,7 @@ def test_inproc_step_failure_reaches_the_caller_with_its_cause() -> None:
         submit_gr_session_sync,
         wait_gr_session_sync,
     )
-    from vllm_gr.v1.engine.core_client_patch import apply_engine_client_patches
+    from vllm_gr.v1.engine.core_client import GRInprocClient
 
     oom = RuntimeError("CUDA out of memory (test)")
     calls = {"steps": 0, "retired_checks": 0}
@@ -565,8 +564,7 @@ def test_inproc_step_failure_reaches_the_caller_with_its_cause() -> None:
             raise AssertionError("cleanup is waiting for a session that cannot retire")
         return False
 
-    apply_engine_client_patches()
-    core_client = object.__new__(InprocClient)
+    core_client = object.__new__(GRInprocClient)
     core_client.engine_core = SimpleNamespace(
         _handle_submit_gr_session=lambda batch: None,
         step_fn=step_fn,

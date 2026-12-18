@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
-"""Host coverage for the GR Core before switching the native client factories."""
+"""Host coverage for explicit GR Core startup and shutdown."""
 
 from collections import deque
 from pathlib import Path

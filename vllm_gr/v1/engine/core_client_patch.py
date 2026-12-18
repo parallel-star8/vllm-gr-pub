@@ -2,21 +2,23 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 """Install atomic GR session transport and frontend lifecycle adapters."""
 
+from functools import wraps
+from inspect import signature
+from typing import Any
+
+from vllm.v1.engine.core_client import AsyncMPClient, EngineCoreClient, SyncMPClient
+
 from vllm_gr.v1.engine.beam_session_client import (
     _FRONTEND_NATIVE,
     async_llm_add_request,
     llm_engine_add_request,
 )
+from vllm_gr.v1.engine.core import has_gr_config
 from vllm_gr.v1.engine.core_client import (
-    _INPROC_NATIVE,
-    inproc_abort_requests,
-    inproc_add_request,
+    GRInprocClient,
 )
 from vllm_gr.v1.engine.core_client import inproc_engine_failure as inproc_engine_failure
 from vllm_gr.v1.engine.core_client import (
-    inproc_get_output,
-    inproc_shutdown,
-    inproc_submit_gr_session,
     submit_gr_session_async,
     sync_mp_submit_gr_session,
 )
@@ -29,23 +31,33 @@ def apply_request_type_patches() -> None:
     register_engine_core_request_types()
 
 
-def apply_engine_client_patches() -> None:
-    """Install V1 submission on every supported EngineCore transport."""
-    from vllm.v1.engine.core_client import AsyncMPClient, InprocClient, SyncMPClient
+_native_make_client = EngineCoreClient.make_client
+_client_signature = signature(_native_make_client)
 
+
+@wraps(_native_make_client)
+def _make_client(*args: Any, **kwargs: Any) -> EngineCoreClient:
+    """Intercept only synchronous, in-process GR. Preserve native MP arguments."""
+    params = _client_signature.bind(*args, **kwargs).arguments
+    if not params["multiprocess_mode"] and not params["asyncio_mode"]:
+        config = params["vllm_config"]
+        if has_gr_config(config):
+            return GRInprocClient(config, params["executor_class"], params["log_stats"])
+    return _native_make_client(*args, **kwargs)
+
+
+def apply_engine_client_patches() -> None:
+    """Route in-process GR at creation and retain native multiprocess clients."""
+    factory = vars(EngineCoreClient).get("make_client")
+    if not isinstance(factory, staticmethod) or factory.__func__ not in (
+        _native_make_client,
+        _make_client,
+    ):
+        raise RuntimeError("Unexpected EngineCoreClient.make_client override")
+    if factory.__func__ is _native_make_client:
+        EngineCoreClient.make_client = staticmethod(_make_client)
     AsyncMPClient.submit_gr_session_async = submit_gr_session_async
     SyncMPClient.submit_gr_session = sync_mp_submit_gr_session
-    InprocClient.submit_gr_session = inproc_submit_gr_session
-    for name, patched in (
-        ("get_output", inproc_get_output),
-        ("add_request", inproc_add_request),
-        ("abort_requests", inproc_abort_requests),
-        ("shutdown", inproc_shutdown),
-    ):
-        native = getattr(InprocClient, name)
-        if native is not patched:
-            _INPROC_NATIVE[name] = native
-            setattr(InprocClient, name, patched)
 
 
 def apply_async_llm_patches() -> None:
@@ -79,16 +91,12 @@ def apply_gr_session_patches() -> None:
 
 
 def validate_engine_clients_patch() -> str | None:
-    from vllm.v1.engine.core_client import AsyncMPClient, InprocClient, SyncMPClient
-
+    factory = vars(EngineCoreClient).get("make_client")
     valid = (
-        getattr(AsyncMPClient, "submit_gr_session_async", None) is submit_gr_session_async
+        isinstance(factory, staticmethod)
+        and factory.__func__ is _make_client
+        and getattr(AsyncMPClient, "submit_gr_session_async", None) is submit_gr_session_async
         and getattr(SyncMPClient, "submit_gr_session", None) is sync_mp_submit_gr_session
-        and getattr(InprocClient, "submit_gr_session", None) is inproc_submit_gr_session
-        and getattr(InprocClient, "get_output", None) is inproc_get_output
-        and getattr(InprocClient, "add_request", None) is inproc_add_request
-        and getattr(InprocClient, "abort_requests", None) is inproc_abort_requests
-        and getattr(InprocClient, "shutdown", None) is inproc_shutdown
     )
     return None if valid else "EngineCore client methods are not fully installed"
 
