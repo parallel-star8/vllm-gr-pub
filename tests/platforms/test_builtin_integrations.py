@@ -277,13 +277,11 @@ def test_ascend_default_kv_block_size(explicit: bool, hybrid: bool, expected: in
         cache_config=SimpleNamespace(block_size=64, user_specified_block_size=explicit),
         model_config=SimpleNamespace(is_hybrid=hybrid),
     )
-    with mock.patch("vllm_gr.platforms.ascend.config_compat.apply_engine_core_config_sanitizer"):
-        npu.check_and_update_gr_config(config)
+    npu.check_and_update_gr_config(config)
     assert config.cache_config.block_size == expected
 
 
 def test_npu_runtime_patches_preserve_order_and_sum_counts(monkeypatch: pytest.MonkeyPatch) -> None:
-    from vllm_gr.platforms.ascend import config_compat
     from vllm_gr.platforms.npu import spawn_patch
 
     events = []
@@ -293,11 +291,9 @@ def test_npu_runtime_patches_preserve_order_and_sum_counts(monkeypatch: pytest.M
         return True
 
     monkeypatch.setattr(spawn_patch, "apply_npu_spawn_patch", spawn)
-    monkeypatch.setattr(
-        config_compat, "apply_engine_core_config_sanitizer", lambda cls: events.append("sanitize")
-    )
+    monkeypatch.setattr(npu, "prepare_gr_engine_child", lambda: events.append("vendor"))
     assert npu.prepare_gr_engine() == 1
-    assert events == ["spawn", "sanitize"]
+    assert events == ["spawn", "vendor"]
 
 
 def test_cuda_environment_check_validates_platform_and_versions(

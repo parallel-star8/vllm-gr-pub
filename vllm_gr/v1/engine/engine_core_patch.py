@@ -1,272 +1,22 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
-
-"""EngineCore process startup and GR admission integration."""
+# Copyright contributors to the vLLM project
+# Adapted from https://github.com/vllm-project/vllm
+"""Select the GR process at the single native launch point."""
 
 from __future__ import annotations
 
-import time
-from functools import wraps
-from importlib import import_module
-from importlib.util import find_spec
+import gc
+import signal
 from inspect import unwrap
 
 from vllm.logger import init_logger
 
-from vllm_gr.v1.engine.wire import register_engine_core_request_types
+from vllm_gr.v1.engine.wire import (
+    register_engine_core_request_types as register_engine_core_request_types,
+)
 
 logger = init_logger(__name__)
-
-_ENGINE_STEP_PATCH_MARKER = "_vllm_gr_progress_step"
-_CLIENT_REQUEST_PATCH_MARKER = "_vllm_gr_gr_input_dispatch"
-_PIS_PATCH_MARKER = "_vllm_gr_process_input_sockets"
-_PAUSE_PATCH_MARKER = "_vllm_gr_pause_cache_guard"
-
-# Upstream EngineCoreProc.process_input_sockets captured before the adapter
-# is installed.  Parity tests inspect this object against the pinned vLLM.
-UPSTREAM_PROCESS_INPUT_SOCKETS = None
-
-
-def _wrap_kv_init_for_scheduler(original):
-    """Cover a first direct Core that loads GR inside native __init__."""
-    if getattr(original, "_gr_scheduler_selection", False):
-        return original
-
-    @wraps(original)
-    def initialize(self, vllm_config):
-        # The running constructor predates our __init__ wrapper. This method
-        # is looked up after plugin loading and before get_scheduler_cls().
-        if not getattr(self, "_gr_scheduler_checked", False):
-            # Native init has already created the executor. The caller cannot
-            # shut it down if scheduler selection prevents construction.
-            try:
-                from vllm_gr.config.scheduler import select_gr_scheduler
-
-                select_gr_scheduler(vllm_config)
-                self._gr_scheduler_checked = True
-            except Exception:
-                try:
-                    self.model_executor.shutdown()
-                except Exception:
-                    logger.exception(
-                        "Failed to shut down executor after scheduler selection failed"
-                    )
-                raise
-        return original(self, vllm_config)
-
-    setattr(initialize, "_gr_scheduler_selection", True)
-    return initialize
-
-
-def make_patched_engine_init(original):
-    """Validate User KV startup and publish runtime state before accepting requests."""
-    if getattr(original, "_gr_trie_capacity_patch", False):
-        return original
-
-    @wraps(original)
-    def initialize(self, *args, **kwargs):
-        from vllm_gr.v1.engine.core import GREngineCore, gr_core_startup, has_gr_config
-
-        runtime = args[0] if args else kwargs.get("vllm_config")
-        # Explicit GR cores own startup, even when a plugin already wrapped the parent.
-        if isinstance(self, GREngineCore) or not has_gr_config(runtime):
-            return original(self, *args, **kwargs)
-        with gr_core_startup(self, runtime):
-            original(self, *args, **kwargs)
-
-    setattr(initialize, "_gr_trie_capacity_patch", True)
-    return initialize
-
-
-def make_patched_pause_scheduler(original):
-    if getattr(original, _PAUSE_PATCH_MARKER, False):
-        return original
-
-    @wraps(original)
-    def pause_scheduler(self, mode="abort", clear_cache=True, reset_connector=True):
-        from vllm_gr.v1.engine.core import GREngineCore, check_gr_pause
-
-        if not isinstance(self, GREngineCore):
-            check_gr_pause(self.scheduler, mode, clear_cache)
-        return original(self, mode=mode, clear_cache=clear_cache, reset_connector=reset_connector)
-
-    setattr(pause_scheduler, _PAUSE_PATCH_MARKER, True)
-    return pause_scheduler
-
-
-def make_patched_process_engine_step(original_step):
-    """Preserve V1 progress-aware backoff while forwarding native outputs."""
-
-    if getattr(original_step, _ENGINE_STEP_PATCH_MARKER, False):
-        return original_step
-
-    # The pinned MUSA 0.32 runtime predates the native engine watchdog.
-    watchdog_module = "vllm.utils.watch_dog"
-    watchdog = import_module(watchdog_module) if find_spec(watchdog_module) is not None else None
-
-    @wraps(original_step)
-    def patched_process_engine_step(self):
-        if not hasattr(self.scheduler, "gr_progress"):
-            return original_step(self)
-        if watchdog is not None:
-            watchdog.get_watch_dog().feed()
-        progress_before = self.scheduler.gr_progress
-        outputs, model_executed = self.step_fn()
-        for output in outputs.items() if outputs else ():
-            self.output_queue.put_nowait(output)
-        self.post_step(model_executed)
-
-        if (
-            not model_executed
-            and self.scheduler.has_requests()
-            and self.scheduler.gr_progress == progress_before
-            and not getattr(self, "batch_queue", None)
-        ):
-            time.sleep(0.001)
-
-        return model_executed
-
-    setattr(patched_process_engine_step, _ENGINE_STEP_PATCH_MARKER, True)
-    return patched_process_engine_step
-
-
-def make_patched_handle_client_request(original):
-    """Dispatch GR wire types and isolate expected ADD admission rejections.
-
-    The socket adapter queues each complete GR batch without admitting it.
-    This wrapper admits the batch on the core thread, where Scheduler
-    failures can be returned to the requesting client. Native ADD keeps
-    upstream shutdown and DP handling.
-    """
-    if getattr(original, _CLIENT_REQUEST_PATCH_MARKER, False):
-        return original
-
-    @wraps(original)
-    def patched_handle_client_request(self, request_type, request, *args, **kwargs):
-        from vllm.v1.engine import EngineCoreRequestType
-
-        from vllm_gr.v1.beam.batch_contracts import GRAdmissionError
-        from vllm_gr.v1.engine.core import (
-            dispatch_gr_engine_core_input,
-            send_gr_rejection,
-        )
-
-        if (
-            request_type == EngineCoreRequestType.SUBMIT_GR_SESSION
-            and request.items
-            and self._reject_add_in_shutdown(request.items[0].request)
-        ):
-            return None
-
-        try:
-            if dispatch_gr_engine_core_input(self, request_type, request):
-                return None
-        except GRAdmissionError as error:
-            if request_type != EngineCoreRequestType.SUBMIT_GR_SESSION:
-                raise
-            native_request = request.items[0].request
-            logger.warning(
-                "Rejecting GR batch %s during admission: %s",
-                request.batch_id,
-                error,
-            )
-            send_gr_rejection(self, native_request, str(error))
-            return None
-        if request_type == EngineCoreRequestType.ADD:
-            # Admission runs here, after the socket thread has queued ADD.
-            # Preserve upstream shutdown/DP handling and catch only explicit
-            # GR rejections. Internal failures still reach the fatal handler.
-            try:
-                return original(self, request_type, request, *args, **kwargs)
-            except GRAdmissionError as error:
-                native_request, _request_wave = request
-                logger.warning(
-                    "Rejecting request %s during GR admission: %s",
-                    native_request.request_id,
-                    error,
-                )
-                # A bare error output is indistinguishable from an engine
-                # fault at the frontend, which then reports the rejection as
-                # a server error. Carry the reason with the terminal status.
-                send_gr_rejection(self, native_request, str(error))
-                return None
-        return original(self, request_type, request, *args, **kwargs)
-
-    setattr(patched_handle_client_request, _CLIENT_REQUEST_PATCH_MARKER, True)
-    return patched_handle_client_request
-
-
-# ---------------------------------------------------------------------------
-# Child-process patch applicator — called from patched run_engine_core
-# ---------------------------------------------------------------------------
-
-
-def apply_engine_core_request_patches() -> None:
-    """Install V1 session admission and native request dispatch."""
-    from vllm.v1.engine.core import DPEngineCoreProc, EngineCore, EngineCoreProc
-
-    from vllm_gr.v1.engine.hot_update import install_core_hot_update_hooks
-
-    install_core_hot_update_hooks(EngineCore)
-
-    from vllm_gr.v1.engine.core import (
-        _handle_submit_gr_session,
-        is_gr_session_retired,
-    )
-    from vllm_gr.v1.engine.core_socket import process_input_sockets
-
-    logger.info("[vllm-gr] apply_engine_core_child_patches called.")
-
-    register_engine_core_request_types()
-
-    EngineCore.__init__ = make_patched_engine_init(EngineCore.__init__)
-    EngineCore._initialize_kv_caches = _wrap_kv_init_for_scheduler(EngineCore._initialize_kv_caches)
-    for core in (EngineCore, EngineCoreProc):
-        core.pause_scheduler = make_patched_pause_scheduler(core.pause_scheduler)
-
-    EngineCore.is_gr_session_retired = is_gr_session_retired
-    EngineCore._handle_submit_gr_session = _handle_submit_gr_session
-    EngineCoreProc._handle_submit_gr_session = _handle_submit_gr_session
-
-    # Narrow GR dispatch on the busy-loop request handler so in-process
-    # EngineCore and any GR type that misses the socket adapter still land.
-    EngineCoreProc._handle_client_request = make_patched_handle_client_request(
-        EngineCoreProc._handle_client_request
-    )
-    DPEngineCoreProc._handle_client_request = make_patched_handle_client_request(
-        DPEngineCoreProc._handle_client_request
-    )
-
-    # vLLM-version adapter: capture the upstream loop once, then install ours.
-    global UPSTREAM_PROCESS_INPUT_SOCKETS
-    current_pis = EngineCoreProc.process_input_sockets
-    if UPSTREAM_PROCESS_INPUT_SOCKETS is None and current_pis is not process_input_sockets:
-        UPSTREAM_PROCESS_INPUT_SOCKETS = current_pis
-    EngineCoreProc.process_input_sockets = process_input_sockets
-    setattr(EngineCoreProc.process_input_sockets, _PIS_PATCH_MARKER, True)
-
-    # Preserve V1 progress-aware backoff without legacy step chaining.
-    EngineCoreProc._process_engine_step = make_patched_process_engine_step(
-        EngineCoreProc._process_engine_step
-    )
-
-    EngineCore._patched_for_beam_requests = True
-    EngineCoreProc._patched_for_beam_requests = True
-    logger.debug("Engine-core request patches applied.")
-
-
-def apply_engine_core_child_patches() -> None:
-    """Compatibility helper that installs all EngineCore-side capabilities.
-
-    This is called by the process-entry wrapper in a freshly spawned
-    interpreter. Each capability has its own idempotent applicator so a
-    partially initialized process can be checked and repaired explicitly.
-    """
-
-    apply_engine_core_request_patches()
-
-
-# Re-entry guard to detect recursive calls
 _run_engine_core_active = False
 
 
@@ -277,152 +27,230 @@ def _has_gr_entrypoint(entrypoint: object) -> bool:
     )
 
 
-def patch_engine_core_process_entrypoint() -> None:
-    """Wrap the EngineCore process entrypoint for spawn-based runtimes."""
-    from vllm.v1.engine.core import EngineCoreProc
-
-    # Keep a later plugin wrapped around GR and preserve the native delegate.
-    current_run_engine_core = EngineCoreProc.run_engine_core
-    if _has_gr_entrypoint(current_run_engine_core):
-        return
-    setattr(run_engine_core, "_original_run_engine_core", current_run_engine_core)
-    EngineCoreProc.run_engine_core = run_engine_core
-
-
-def run_engine_core(
-    *args,
-    dp_rank: int = 0,
-    local_dp_rank: int = 0,
-    **kwargs,
-):
-    """Wrapper for EngineCoreProc.run_engine_core that applies patches
-    before the engine starts.  This is a module-level function so that
-    multiprocessing 'spawn' can pickle it by qualified name.
-
-    In the spawned child process, all modules are freshly imported, so
-    platform preparation resolves the native entry point before GR installs
-    its EngineCore hooks and delegates to it.
-    """
-    global _run_engine_core_active
-
-    # Re-entry guard: detect if we're already inside run_engine_core
-    if _run_engine_core_active:
-        raise RuntimeError(
-            "run_engine_core re-entry detected. Check that "
-            "engine_core_patch.patch_engine_core_process_entrypoint() saved the original "
-            "EngineCoreProc.run_engine_core before installing the wrapper."
-        )
-
-    from vllm.v1.engine.core import EngineCoreProc
-
-    from vllm_gr.platforms import get_current_gr_platform
-
-    current_entry = EngineCoreProc.run_engine_core
-    wrapper_installed = _has_gr_entrypoint(current_entry)
-    if wrapper_installed:
-        original_run = getattr(run_engine_core, "_original_run_engine_core", None)
-    else:
-        original_run = current_entry
-    if not callable(original_run) or _has_gr_entrypoint(original_run):
+def _check_delegate(delegate):
+    if not callable(delegate) or _has_gr_entrypoint(delegate):
         raise RuntimeError("EngineCore process entrypoint has no callable native delegate")
+    return delegate
 
-    integration = get_current_gr_platform(required=False)
-    if integration is not None:
-        # A plugin can import GR before vendor child hooks are installed. Expose
-        # the saved native entry while those hooks capture their own delegate.
-        if wrapper_installed:
-            EngineCoreProc.run_engine_core = staticmethod(original_run)
-        try:
-            integration.prepare_gr_engine_child()
-            prepared_entry = EngineCoreProc.run_engine_core
-            original_run = (
-                getattr(run_engine_core, "_original_run_engine_core", None)
-                if _has_gr_entrypoint(prepared_entry)
-                else prepared_entry
-            )
-            if not callable(original_run) or _has_gr_entrypoint(original_run):
-                raise RuntimeError("EngineCore child preparation left no callable native delegate")
-            if wrapper_installed:
-                setattr(run_engine_core, "_original_run_engine_core", original_run)
-        finally:
-            if wrapper_installed:
-                EngineCoreProc.run_engine_core = staticmethod(current_entry)
 
-    # Validate that original_run looks like a real function from vllm
-    # (Skip validation for test mocks)
-    if hasattr(original_run, "__module__"):
-        original_module = original_run.__module__
-        expected_module = "vllm.v1.engine.core"
-        # Skip warning for unittest mocks (used in tests)
-        if original_module not in (expected_module, "unittest.mock", "mock"):
-            logger.warning(
-                "Unexpected module for original run_engine_core: %s (expected %s). "
-                "Proceeding anyway, but this may indicate an issue.",
-                original_module,
-                expected_module,
-            )
+def patch_engine_core_process_entrypoint() -> None:
+    """Keep one importable spawn target and any later cooperative wrapper."""
+    from vllm.v1.engine.core import EngineCoreProc
 
-    # Set re-entry guard and apply patches
+    current = EngineCoreProc.run_engine_core
+    if _has_gr_entrypoint(current):
+        return
+    setattr(run_engine_core, "_original_run_engine_core", _check_delegate(current))
+    EngineCoreProc.run_engine_core = staticmethod(run_engine_core)
+
+
+def _prepare_child(integration):
+    from vllm.v1.engine.core import EngineCoreProc
+
+    current = EngineCoreProc.run_engine_core
+    installed = _has_gr_entrypoint(current)
+    # Spawn reimports this module. Only consult saved state when the GR
+    # wrapper is actually bound in this interpreter.
+    delegate = _check_delegate(
+        getattr(run_engine_core, "_original_run_engine_core", None) if installed else current
+    )
+    if integration is None:
+        return delegate
+    if installed:
+        EngineCoreProc.run_engine_core = staticmethod(delegate)
+    try:
+        integration.prepare_gr_engine_child()
+        prepared = EngineCoreProc.run_engine_core
+        if _has_gr_entrypoint(prepared):
+            prepared = getattr(run_engine_core, "_original_run_engine_core", None)
+        delegate = _check_delegate(prepared)
+        if installed:
+            setattr(run_engine_core, "_original_run_engine_core", delegate)
+        return delegate
+    finally:
+        if installed:
+            EngineCoreProc.run_engine_core = staticmethod(current)
+
+
+def run_engine_core(*args, dp_rank: int = 0, local_dp_rank: int = 0, **kwargs):
+    """Resolve vendor hooks locally before selecting exactly one child entry."""
+    global _run_engine_core_active
+    if _run_engine_core_active:
+        raise RuntimeError("run_engine_core re-entry detected")
+
     _run_engine_core_active = True
     try:
-        # Use the shared initialization mechanism with an EngineCore-only
-        # plan. In a spawned child this repairs targets that became importable
-        # only after the frontend initialized without importing API modules.
+        from vllm_gr.platforms import get_current_gr_platform
+        from vllm_gr.v1.engine.core import has_gr_config
+
+        integration = get_current_gr_platform(required=False)
+        delegate = _prepare_child(integration)
+        config = kwargs.get("vllm_config")
+        if config is None or not has_gr_config(config):
+            return delegate(*args, dp_rank=dp_rank, local_dp_rank=local_dp_rank, **kwargs)
+
+        if config.parallel_config.data_parallel_size != 1 or dp_rank != 0:
+            raise ValueError("GR EngineCore requires data_parallel_size=1 and dp_rank=0")
         from vllm_gr.patch import initialize_engine_core_beam_patches
+        from vllm_gr.platforms.interface import GRPlatform
+
+        # A vendor target may perform mandatory work before creating a Core.
+        # Only bypass it when the integration provides a child preparation hook.
+        if getattr(delegate, "__module__", None) != "vllm.v1.engine.core" and (
+            integration is None
+            or type(integration).prepare_gr_engine_child is GRPlatform.prepare_gr_engine_child
+        ):
+            raise RuntimeError("GR cannot bypass an unrecognized EngineCore process entrypoint")
 
         initialize_engine_core_beam_patches()
-        original_run(
-            *args,
-            dp_rank=dp_rank,
-            local_dp_rank=local_dp_rank,
-            **kwargs,
-        )
+        _run_gr_core(integration, *args, **kwargs)
     finally:
         _run_engine_core_active = False
+
+
+def _run_gr_core(integration, *args, **kwargs):
+    """Mirror vLLM 0.34 single-rank bootstrap. Keep its handshake and busy loop."""
+    from vllm.v1.engine import EngineCoreRequestType
+    from vllm.v1.engine import core as native
+
+    from vllm_gr.v1.engine.core_proc import GREngineCoreProc
+
+    config = kwargs["vllm_config"]
+    if logging_config := getattr(config, "logging_config", None):
+        native.configure_logging(logging_config)
+    native.maybe_register_config_serialize_by_value()
+    native.set_process_title("EngineCore")
+    native.maybe_init_worker_tracer("vllm.engine_core", "engine_core", "EngineCore")
+    native.decorate_logs()
+    parallel = config.parallel_config
+    if parallel.numa_bind:
+        native.numa_utils.log_current_affinity_state("EngineCore")
+
+    proc: GREngineCoreProc | None = None
+    callback = None
+    requested = clean_shutdown = False
+    previous = {}
+    cleanup_errors = []
+
+    def wakeup():
+        if proc is not None:
+            proc.input_queue.put_nowait((EngineCoreRequestType.WAKEUP, None))
+
+    def request_shutdown(signum, frame):
+        nonlocal requested
+        if requested:
+            return
+        requested = True
+        if signum == signal.SIGTERM and hasattr(native, "get_watch_dog"):
+            native.get_watch_dog().handle_failure(signal.Signals(signum).name)
+        if proc is not None and proc.shutdown_state == native.EngineShutdownState.RUNNING:
+            proc.shutdown_state = native.EngineShutdownState.REQUESTED
+        if callback is not None:
+            callback.trigger()
+
+    def cleanup(action, *params):
+        try:
+            action(*params)
+        except BaseException as exc:
+            logger.exception("GR process cleanup failed for %s", action)
+            cleanup_errors.append(exc)
+
+    try:
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            previous[sig] = signal.signal(sig, request_shutdown)
+        if integration is not None:
+            integration.prepare_gr_core_config(config)
+        parallel.data_parallel_index = 0
+        parallel.reconfigure_for_independent_dp_rank()
+        proc = GREngineCoreProc(*args, engine_index=0, **kwargs)
+        if requested:
+            proc.shutdown_state = native.EngineShutdownState.REQUESTED
+        callback = native.SignalCallback(wakeup)
+        if hasattr(native, "start_watch_dog"):
+            native.start_watch_dog("engine_0", config.watchdog_config, logger)
+        proc.run_busy_loop()
+    except SystemExit as exc:
+        clean_shutdown = (
+            exc.code in (None, 0)
+            and proc is not None
+            and proc.shutdown_state == native.EngineShutdownState.SHUTTING_DOWN
+            and not proc.has_work()
+            and config.shutdown_timeout == 0
+        )
+        raise
+    except Exception:
+        if proc is None:
+            logger.exception("GR EngineCore failed to start")
+        else:
+            logger.exception("GR EngineCore encountered a fatal error")
+            try:
+                proc._send_engine_dead()
+            except Exception:
+                logger.exception("Unable to notify the client of GR EngineCore failure")
+        raise
+    finally:
+        for sig, handler in previous.items():
+            cleanup(signal.signal, sig, handler)
+        if callback is not None:
+            cleanup(callback.stop)
+        if proc is not None:
+            cleanup(proc.shutdown)
+        if clean_shutdown:
+            from vllm.platforms import current_platform
+
+            if current_platform.is_rocm():
+                cleanup(gc.freeze)
+    # Reached only when no exception or exit code was already propagating.
+    if cleanup_errors:
+        raise cleanup_errors[0]
 
 
 def validate_engine_core_entrypoint_patch() -> str | None:
     from vllm.v1.engine.core import EngineCoreProc
 
-    if not _has_gr_entrypoint(EngineCoreProc.run_engine_core):
+    if not isinstance(
+        vars(EngineCoreProc).get("run_engine_core"), staticmethod
+    ) or not _has_gr_entrypoint(EngineCoreProc.run_engine_core):
         return "EngineCore process entrypoint wrapper is not installed"
+    delegate = getattr(run_engine_core, "_original_run_engine_core", None)
+    if not callable(delegate) or _has_gr_entrypoint(delegate):
+        return "Invalid EngineCore process entrypoint delegate"
     return None
 
 
 def validate_engine_core_request_patch() -> str | None:
-    from vllm.v1.engine.core import EngineCore, EngineCoreProc
-
+    from vllm_gr.v1.engine import hot_update
     from vllm_gr.v1.engine.core import (
+        GREngineCore,
         _handle_submit_gr_session,
         is_gr_session_retired,
     )
+    from vllm_gr.v1.engine.core_proc import GREngineCoreProc
     from vllm_gr.v1.engine.core_socket import process_input_sockets
 
-    valid = (
-        getattr(EngineCore, "_handle_submit_gr_session", None) is _handle_submit_gr_session
-        and getattr(EngineCore.__init__, "_gr_trie_capacity_patch", False)
-        and getattr(EngineCore._initialize_kv_caches, "_gr_scheduler_selection", False)
-        and getattr(EngineCoreProc, "_handle_submit_gr_session", None) is _handle_submit_gr_session
-        and getattr(EngineCore, "is_gr_session_retired", None) is is_gr_session_retired
-        and getattr(EngineCoreProc._process_engine_step, _ENGINE_STEP_PATCH_MARKER, False)
-        and getattr(EngineCoreProc._handle_client_request, _CLIENT_REQUEST_PATCH_MARKER, False)
-        and getattr(EngineCore.pause_scheduler, _PAUSE_PATCH_MARKER, False)
-        and getattr(EngineCoreProc.pause_scheduler, _PAUSE_PATCH_MARKER, False)
-        and EngineCoreProc.process_input_sockets is process_input_sockets
-        and getattr(EngineCoreProc.process_input_sockets, _PIS_PATCH_MARKER, False)
-    )
-    return None if valid else "EngineCore GR session dispatch is not fully installed"
+    methods = {
+        "_handle_submit_gr_session": _handle_submit_gr_session,
+        "is_gr_session_retired": is_gr_session_retired,
+        "service_status": hot_update.service_status,
+        "pause": hot_update.pause,
+        "resume": hot_update.resume,
+        "reload_trie": hot_update.reload_trie,
+    }
+    if not all(
+        getattr(cls, key, None) is fn
+        for cls in (GREngineCore, GREngineCoreProc)
+        for key, fn in methods.items()
+    ):
+        return "GR Core service methods are not fully installed"
+    if GREngineCoreProc.process_input_sockets is not process_input_sockets or not all(
+        callable(vars(GREngineCoreProc).get(key))
+        for key in ("_handle_client_request", "_process_engine_step", "pause_scheduler")
+    ):
+        return "GR Core process dispatch is incomplete"
+    return None
 
 
 def validate_engine_core_request_group() -> str | None:
     from vllm_gr.v1.engine.wire import validate_request_types_patch
 
-    failures = tuple(
-        detail
-        for detail in (
-            validate_request_types_patch(),
-            validate_engine_core_request_patch(),
-        )
-        if detail is not None
-    )
-    return "; ".join(failures) or None
+    return validate_request_types_patch() or validate_engine_core_request_patch()

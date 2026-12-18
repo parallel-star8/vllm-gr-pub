@@ -83,7 +83,6 @@ def test_runtime_patch_order_preserves_ascend_initialization(
     import vllm_gr.patch as runtime_patch
     import vllm_gr.platforms as table
     from tests.helpers.ascend_platform import AscendGRPlatform
-    from vllm_gr.platforms.ascend import config_compat
     from vllm_gr.platforms.npu import spawn_patch
 
     monkeypatch.setattr(table, "get_current_gr_platform", AscendGRPlatform)
@@ -93,9 +92,9 @@ def test_runtime_patch_order_preserves_ascend_initialization(
         call_order.append("npu_spawn")
         return 1
 
-    def sanitize(cls: object) -> int:
-        call_order.append("sanitize")
-        return 1
+    monkeypatch.setattr(
+        AscendGRPlatform, "prepare_gr_engine_child", lambda self: call_order.append("vendor")
+    )
 
     def apply_beam(integration: AscendGRPlatform) -> int:
         assert isinstance(integration, AscendGRPlatform)
@@ -108,18 +107,13 @@ def test_runtime_patch_order_preserves_ascend_initialization(
         apply_npu_spawn,
     )
     monkeypatch.setattr(
-        config_compat,
-        "apply_engine_core_config_sanitizer",
-        sanitize,
-    )
-    monkeypatch.setattr(
         runtime_patch,
         "_apply_gr_beam_patches",
         apply_beam,
     )
 
     assert runtime_patch._apply_patches(force=True) == 2
-    assert call_order == ["npu_spawn", "sanitize", "beam"]
+    assert call_order == ["npu_spawn", "vendor", "beam"]
 
 
 def test_optional_patch_count_tracks_actual_installation(
@@ -243,7 +237,7 @@ def test_engine_core_child_uses_minimal_authoritative_initialization_path(
 
     engine_core_patch.run_engine_core()
 
-    assert calls == ["initialize", "run"]
+    assert calls == ["run"]
     platform.prepare_gr_engine_child.assert_called_once_with()
     platform.prepare_gr_engine.assert_not_called()
 
@@ -292,7 +286,7 @@ def test_engine_core_child_prepares_vendor_delegate_before_capture(
 
     engine_core_patch.run_engine_core(dp_rank=1)
 
-    assert calls == ["prepare", "initialize", "vendor", "native"]
+    assert calls == ["prepare", "vendor", "native"]
     if wrapper_installed:
         assert EngineCoreProc.run_engine_core is engine_core_patch.run_engine_core
         assert engine_core_patch.run_engine_core._original_run_engine_core is not native_entry
@@ -353,7 +347,7 @@ def test_engine_core_child_preserves_outer_plugin_wrapper(
 
     EngineCoreProc.run_engine_core(dp_rank=1)
 
-    expected = ["outer", "prepare", "initialize"]
+    expected = ["outer", "prepare"]
     if prepare_vendor_wrapper:
         expected.append("vendor")
     assert calls == [*expected, "native"]

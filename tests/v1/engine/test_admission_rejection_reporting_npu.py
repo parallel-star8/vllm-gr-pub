@@ -15,7 +15,6 @@ from unittest.mock import Mock
 import pytest
 from vllm.sampling_params import SamplingParams
 from vllm.v1.engine import EngineCoreRequest, EngineCoreRequestType, FinishReason
-from vllm.v1.engine.core import EngineCoreProc
 
 from vllm_gr.config import (
     ConstraintBackendKind,
@@ -41,6 +40,7 @@ from vllm_gr.v1.engine.core import (
     _handle_submit_gr_session,
     dispatch_gr_engine_core_input,
 )
+from vllm_gr.v1.engine.core_proc import GREngineCoreProc
 from vllm_gr.v1.engine.wire import register_engine_core_request_types
 
 REASON = "NPU unconstrained beam_search requires candidate_width to match each stage's beam width"
@@ -131,7 +131,7 @@ def _request(
 def _core(config: Any) -> Any:
     # Retain upstream's actual preprocessing ERROR implementation and its
     # output encoder. No model, native request or Worker allocation is needed.
-    core: Any = object.__new__(EngineCoreProc)
+    core: Any = object.__new__(GREngineCoreProc)
     core.vllm_config = config
     core.batch_queue = deque(maxlen=2)
     core.batch_queue_size = 2

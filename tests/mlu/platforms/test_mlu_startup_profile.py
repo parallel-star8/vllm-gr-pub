@@ -25,7 +25,10 @@ def platform_and_scheduler(monkeypatch: pytest.MonkeyPatch) -> tuple[Any, Mock]:
     vendor = ModuleType("vllm_mlu.platforms.mlu")
     setattr(vendor, "MLUPlatform", VendorPlatform)
     monkeypatch.setitem(sys.modules, vendor.__name__, vendor)
-    module = run_path(str(REPO_ROOT / "vllm_gr/platforms/mlu/platform.py"))
+    module = run_path(
+        str(REPO_ROOT / "vllm_gr/platforms/mlu/platform.py"),
+        run_name="vllm_gr.platforms.mlu.platform",
+    )
     platform = module["MLUGRPlatform"]()
     resolve_scheduler = Mock(return_value=sentinel.gr_scheduler_cls)
     monkeypatch.setattr(platform, "get_gr_scheduler_cls", resolve_scheduler)
@@ -61,6 +64,44 @@ def _config(**overrides: object) -> SimpleNamespace:
             get_scheduler_cls=Mock(return_value=sentinel.native_scheduler_cls),
         ),
     )
+
+
+def test_mlu_child_prepares_native_hooks_before_gr_launch(
+    platform_and_scheduler: tuple[Any, Mock], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from vllm.v1.engine.core import EngineCoreProc
+
+    from vllm_gr import platforms
+    from vllm_gr.platforms.mlu import config_patch
+    from vllm_gr.v1.engine import engine_core_patch as entry
+
+    platform, _ = platform_and_scheduler
+    config = _config()
+    config.parallel_config = SimpleNamespace(data_parallel_size=1)
+    native_entry, vendor_entry = Mock(), Mock()
+    events = []
+
+    def hijack(module: str) -> None:
+        assert module == "vllm_mlu.mlu_hijack"
+        assert EngineCoreProc.run_engine_core is native_entry
+        events.append("vendor")
+        monkeypatch.setattr(EngineCoreProc, "run_engine_core", staticmethod(vendor_entry))
+
+    monkeypatch.setattr(platforms, "get_current_gr_platform", Mock(return_value=platform))
+    monkeypatch.setitem(platform.prepare_gr_engine.__globals__, "import_module", hijack)
+    monkeypatch.setattr(config_patch, "apply_mlu_config_patch", lambda: events.append("config"))
+    monkeypatch.setattr(EngineCoreProc, "run_engine_core", staticmethod(native_entry))
+    monkeypatch.setattr(entry.run_engine_core, "_original_run_engine_core", None, raising=False)
+    launch = Mock(side_effect=lambda *args, **kwargs: events.append("launch"))
+    monkeypatch.setattr(entry, "_run_gr_core", launch)
+    entry.patch_engine_core_process_entrypoint()
+    EngineCoreProc.run_engine_core(vllm_config=config)
+    assert events == ["vendor", "config", "launch"]
+    launch.assert_called_once_with(platform, vllm_config=config)
+    assert EngineCoreProc.run_engine_core is entry.run_engine_core
+    assert entry.validate_engine_core_entrypoint_patch() is None
+    native_entry.assert_not_called()
+    vendor_entry.assert_not_called()
 
 
 def test_accepts_mlu_profile_with_unset_npu_mode(platform_and_scheduler: tuple[Any, Mock]) -> None:

@@ -93,7 +93,6 @@ def test_npu_v2_publishes_runner_generation_during_engine_config(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, encoding: str
 ) -> None:
     from vllm_gr.engine import arg_utils_gr
-    from vllm_gr.platforms.ascend import config_compat
 
     config = _host("npu", True)
     options = {
@@ -114,7 +113,6 @@ def test_npu_v2_publishes_runner_generation_during_engine_config(
     )
     monkeypatch.setattr(arg_utils_gr, "origin_create_engine_config", lambda *a: config)
     monkeypatch.setattr(arg_utils_gr, "get_current_gr_platform", lambda: test_platform("npu"))
-    monkeypatch.setattr(config_compat, "apply_engine_core_config_sanitizer", Mock())
     result = arg_utils_gr.create_engine_config(args)
     assert result.additional_config["vllm_gr_limits"]["runner_generation"] == "v2"
     assert GRConfig.from_vllm_config(result).attention_backend is GRAttentionBackend.CUSTOM
@@ -237,14 +235,12 @@ def test_engine_config_preserves_supported_and_existing_paths(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, device: str, use_v2: bool, mode: str
 ) -> None:
     from vllm_gr.engine import arg_utils_gr
-    from vllm_gr.platforms.ascend import config_compat
 
     config = _host(device, use_v2)
     gr_config = _gr_config(mode)
     args = engine_args_from_file(tmp_path, gr_config_to_mapping(gr_config))
     monkeypatch.setattr(arg_utils_gr, "origin_create_engine_config", lambda *a: config)
     monkeypatch.setattr(arg_utils_gr, "get_current_gr_platform", lambda: test_platform(device))
-    monkeypatch.setattr(config_compat, "apply_engine_core_config_sanitizer", Mock())
 
     assert arg_utils_gr.create_engine_config(args) is config
     effective = GRConfig.from_vllm_config(config)

@@ -23,17 +23,13 @@ from vllm_gr.v1.attention.backends.beam_attn import BeamAttentionBackend
 from vllm_gr.v1.core.sched.gr_scheduler import GRAsyncScheduler
 from vllm_gr.v1.engine import worker_readiness
 from vllm_gr.v1.engine.core import GREngineCore
-from vllm_gr.v1.engine.engine_core_patch import (
-    make_patched_engine_init,
-    make_patched_process_engine_step,
-)
+from vllm_gr.v1.engine.core_proc import GREngineCoreProc
 
 pytestmark = [pytest.mark.cpu_test, pytest.mark.l2]
 
 
 def test_cooperative_core_initialization(tmp_path: Path) -> None:
-    proc = type("Proc", (EngineCoreProc, GREngineCore), {})
-    assert proc.__mro__[1:4] == (EngineCoreProc, GREngineCore, EngineCore)
+    assert GREngineCoreProc.__mro__[1:4] == (EngineCoreProc, GREngineCore, EngineCore)
     for platform in (False, True):
         runtime, kv, structured = _scheduler_inputs(tmp_path)
         if platform:
@@ -53,6 +49,8 @@ def test_cooperative_core_initialization(tmp_path: Path) -> None:
             patch.object(
                 worker_readiness, "verify_engine_backend_readiness", return_value=3
             ) as ready,
+            # Leave timeout overrides visible to other engines in the test process.
+            patch("vllm.v1.engine.core.enable_envs_cache"),
             patch("vllm.v1.engine.core.freeze_gc_heap"),
             patch.object(EngineCore, "shutdown") as shutdown,
         ):
@@ -98,7 +96,7 @@ def test_custom_attention_uses_one_readiness_rpc_without_beam() -> None:
         core.model_executor = executor
         core.scheduler = SimpleNamespace()
 
-    with patch.object(EngineCore, "__init__", make_patched_engine_init(native)):
+    with patch.object(EngineCore, "__init__", native):
         core = GREngineCore(value, Mock(), False)
     executor.collective_rpc.assert_called_once_with(worker_readiness.worker_backend_readiness)
     assert not hasattr(core.scheduler, "gr_trie_count")
@@ -142,7 +140,7 @@ def test_readiness_failure_closes_core_once(tmp_path: Path) -> None:
             raise RuntimeError("cleanup failed")
 
         with (
-            patch.object(EngineCore, "__init__", make_patched_engine_init(native)),
+            patch.object(EngineCore, "__init__", native),
             patch.object(EngineCore, "shutdown", close),
             pytest.raises(RuntimeError, match="worker reports" if fault == "invalid" else fault),
         ):
@@ -182,20 +180,19 @@ def test_reject_unsupported_scheduler_before_allocating_executor(tmp_path: Path)
 
 
 def test_plain_native_core_skips_gr_startup() -> None:
-    runtime = SimpleNamespace(additional_config={})
-    native = Mock()
-    initialize = make_patched_engine_init(native)
-    assert make_patched_engine_init(initialize) is initialize
-    core = SimpleNamespace()
-    with patch.object(worker_readiness, "verify_engine_backend_readiness") as ready:
-        initialize(core, vllm_config=runtime)
-    native.assert_called_once_with(core, vllm_config=runtime)
-    ready.assert_not_called()
-    assert not hasattr(core, "_gr_scheduler_checked")
+    from vllm_gr.patch import install_engine_session_hooks
+
+    original = vars(EngineCore).copy()
+    proc = vars(EngineCoreProc).copy()
+    install_engine_session_hooks()
+    assert vars(EngineCore) == original
+    assert all(vars(EngineCoreProc)[k] is v for k, v in proc.items() if k != "run_engine_core")
+    assert not hasattr(EngineCore, "_handle_submit_gr_session")
 
 
 def test_native_scheduler_keeps_its_own_step() -> None:
-    engine = SimpleNamespace(scheduler=SimpleNamespace())
-    native = Mock(return_value=True)
-    assert make_patched_process_engine_step(native)(engine) is True
-    native.assert_called_once_with(engine)
+    engine = object.__new__(GREngineCoreProc)
+    engine.scheduler = SimpleNamespace()
+    with patch.object(EngineCoreProc, "_process_engine_step", return_value=True) as native:
+        assert engine._process_engine_step() is True
+    native.assert_called_once_with()

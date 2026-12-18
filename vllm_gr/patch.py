@@ -179,7 +179,7 @@ def _engine_core_beam_patches() -> tuple[BeamPatch, ...]:
         _module_patch(
             "engine_core_requests",
             "vllm_gr.v1.engine.engine_core_patch",
-            "apply_engine_core_request_patches",
+            "register_engine_core_request_types",
             "validate_engine_core_request_group",
         ),
     )

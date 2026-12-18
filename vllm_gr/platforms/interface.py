@@ -85,6 +85,9 @@ class GRPlatform(Platform):
     def prepare_gr_engine_child(self) -> None:
         """Prepare native hooks before the spawned EngineCore captures its delegate."""
 
+    def prepare_gr_core_config(self, vllm_config: VllmConfig) -> None:
+        """Run vendor configuration before constructing a local GR process."""
+
     def release_frontend_accelerator_memory(self, *, in_process: bool) -> None:
         """Release idle frontend allocator cache after native shutdown and GC."""
         from vllm_gr.utils.accelerator import release_accelerator_memory

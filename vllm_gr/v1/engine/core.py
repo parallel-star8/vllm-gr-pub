@@ -6,8 +6,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from collections.abc import Mapping
 from copy import copy
 from typing import Any
 
@@ -60,19 +59,6 @@ def has_gr_config(runtime: Any) -> bool:
     return isinstance(additional, Mapping) and GR_CONFIG_KEY in additional
 
 
-def _bind_gr_runtime(engine: Any) -> None:
-    from vllm_gr.v1.engine.worker_readiness import verify_engine_backend_readiness
-
-    config = GRConfig.from_vllm_config(engine.vllm_config)
-    trie_count = verify_engine_backend_readiness(engine)
-    if config.user_kv.enabled:
-        from vllm_gr.v1.engine.user_kv_init import init_user_kv_cache
-
-        init_user_kv_cache(engine, config)
-    if config.beam_max_width is not None:
-        engine.scheduler.bind_gr_trie_count(trie_count)
-
-
 def _release_partial_core(engine: Any) -> None:
     # Native shutdown expects all three objects. Construction can fail
     # after executor creation but before the scheduler has been assigned.
@@ -87,35 +73,6 @@ def _release_partial_core(engine: Any) -> None:
                 getattr(resource, method)()
             except Exception:
                 logger.exception("Could not release %s after Core startup failure", attr)
-
-
-@contextmanager
-def gr_core_startup(engine: Any, runtime: Any) -> Iterator[None]:
-    """Share one initialization boundary with the current native creation paths."""
-    if GRConfig.from_vllm_config(runtime).user_kv.enabled:
-        from vllm_gr.config.execution import validate_user_kv_startup
-        from vllm_gr.platforms import get_current_gr_platform
-
-        validate_user_kv_startup(runtime, get_current_gr_platform(required=False))
-    select_gr_scheduler(runtime)
-    engine._gr_scheduler_checked = True
-
-    try:
-        yield
-    except BaseException:
-        _release_partial_core(engine)
-        raise
-
-    try:
-        _bind_gr_runtime(engine)
-    except BaseException:
-        # Neither the client finalizer nor the child entry point owns this
-        # instance until construction has returned.
-        try:
-            engine.shutdown()
-        except Exception:
-            logger.exception("Failed to close Core after GR startup failure")
-        raise
 
 
 def check_gr_pause(scheduler: Any, mode: str, clear_cache: bool) -> None:
@@ -299,8 +256,8 @@ def dispatch_gr_engine_core_input(self, request_type, payload) -> bool:
     """Handle vLLM-GR EngineCore request types.
 
     Returns True when the type is owned by GR and has been consumed, so
-    callers skip upstream ADD/ABORT/generic enqueue.  Used by the socket
-    adapter and by the ``_handle_client_request`` wrap so GR messages are
+    callers skip upstream ADD/ABORT/generic enqueue.  Used by the GR
+    process request handler so GR messages are
     never logged as unrecognized.
     """
     from vllm.v1.engine import EngineCoreRequestType
@@ -332,10 +289,41 @@ class GREngineCore(EngineCore):
         if not has_gr_config(vllm_config):
             raise ValueError("GREngineCore requires a resolved GR configuration")
         self._gr_shutdown_started = False
-        with gr_core_startup(self, vllm_config):
+        if GRConfig.from_vllm_config(vllm_config).user_kv.enabled:
+            from vllm_gr.config.execution import validate_user_kv_startup
+            from vllm_gr.platforms import get_current_gr_platform
+
+            validate_user_kv_startup(vllm_config, get_current_gr_platform(required=False))
+        select_gr_scheduler(vllm_config)
+        try:
             super().__init__(
                 vllm_config, executor_class, log_stats, executor_fail_callback, include_finished_set
             )
+        except BaseException:
+            _release_partial_core(self)
+            raise
+
+        try:
+            self._bind_gr_runtime()
+        except BaseException:
+            try:
+                self.shutdown()
+            except Exception:
+                logger.exception("Failed to close Core after GR startup failure")
+            raise
+        self._gr_core_ready = True
+
+    def _bind_gr_runtime(self) -> None:
+        from vllm_gr.v1.engine.worker_readiness import verify_engine_backend_readiness
+
+        config = GRConfig.from_vllm_config(self.vllm_config)
+        trie_count = verify_engine_backend_readiness(self)
+        if config.user_kv.enabled:
+            from vllm_gr.v1.engine.user_kv_init import init_user_kv_cache
+
+            init_user_kv_cache(self, config)
+        if config.beam_max_width is not None:
+            self.scheduler.bind_gr_trie_count(trie_count)
 
     def pause_scheduler(self, mode="abort", clear_cache=True, reset_connector=True):
         check_gr_pause(self.scheduler, mode, clear_cache)

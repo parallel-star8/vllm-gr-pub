@@ -85,10 +85,6 @@ def apply_gr_session_patches() -> None:
     apply_engine_client_patches()
     apply_async_llm_patches()
 
-    from vllm_gr.v1.engine.engine_core_patch import apply_engine_core_child_patches
-
-    apply_engine_core_child_patches()
-
 
 def validate_engine_clients_patch() -> str | None:
     factory = vars(EngineCoreClient).get("make_client")

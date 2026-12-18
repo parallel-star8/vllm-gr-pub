@@ -181,42 +181,30 @@ the wrong handler.
 
 Scope: `core`; backend ID: `null`
 
-Owner: `vllm_gr/v1/engine/core.py, core_socket.py, engine_core_patch.py, and hot_update.py`
+Owner: `vllm_gr/v1/engine/core.py, core_proc.py, core_socket.py, engine_core_patch.py, and hot_update.py`
 
 Shared helpers: `vllm_gr/v1/engine/user_kv_init.py` and `vllm_gr/v1/engine/worker_readiness.py`
 
 Installer: `vllm_gr.patch.install_engine_session_hooks` calls
-`vllm_gr.v1.engine.engine_core_patch.apply_engine_core_request_patches` and
 `vllm_gr.v1.engine.engine_core_patch.patch_engine_core_process_entrypoint`.
 
-The internal `GREngineCore` subclass and the native constructor wrapper share
-`gr_core_startup`. Only one owns startup for an instance. The in-process GR
-client constructs the subclass. Multiprocess engines still use the native
-Core wrapper. The Worker readiness report includes the live Trie count.
-The Core binds the validated count to the Beam scheduler after optional
-User KV initialization. Startup failures are cleaned up by the constructor,
-before ownership passes to the client or child entry point.
+Only `EngineCoreProc.run_engine_core` is replaced on the native Core classes.
+An ordinary configuration calls the prepared native or vendor delegate once.
+Local GR processes require DP size 1 and rank 0. Both synchronous and asynchronous
+clients use the native manager, handshake, busy loop and shutdown state machine.
 
-A direct EngineCore can first load GR inside the native constructor. The
-new constructor wrapper only handles subsequent calls. In that first call,
-`EngineCore._initialize_kv_caches` selects the Beam scheduler before native
-scheduler lookup. The wrapper skips selection if the constructor already
-performed it.
+`GREngineCoreProc(EngineCoreProc, GREngineCore)` runs the same startup checks as
+the in-process GR client before READY. The GR Core selects the scheduler, checks
+opt-in User KV settings, verifies Worker readiness and binds live Trie capacity.
+A failed constructor releases its own resources. After construction, the child
+entry owns signal handling, failure notification and cleanup. Direct construction
+of native `EngineCore` does not activate GR.
 
-With `gr.user_kv.enabled`, the constructor also checks static requirements
-before native startup, including for direct EngineCore callers. After Worker
-readiness, `vllm_gr/v1/engine/user_kv_init.py` checks native KV storage and
-binds the directory with the Ascend V2 policy for exact TND Prefill and xllm
-Beam Decode FULL captures at B=1. The policy reads bounds and shapes from live
-graphs. A shape or binding miss for a managed request produces a terminal
-failure receipt with zero sampled tokens. Already issued stages drain before
-Worker retirement releases the session.
-
-The spawned GR entrypoint calls `prepare_gr_engine_child()` with the native
-delegate exposed so the platform can prepare it before GR installs EngineCore
-hooks. MLU uses this hook to prepare vendor startup. The default hook does
-nothing. If an outer plugin wraps the GR entrypoint through `__wrapped__`, GR
-keeps that wrapper installed and delegates only to the prepared native entry.
+The spawned entry exposes its delegate during `prepare_gr_engine_child()`.
+It restores cooperative outer wrappers afterwards. MLU prepares its vendor
+hooks here. Ascend initializes its native config through `prepare_gr_core_config`
+with GR transport fields temporarily filtered out. Unsupported vendor targets
+fail before GR model loading.
 
 Beam readiness requires a live EngineCore BatchQueue and at least two
 configured slots. A bounded queue must hold all configured slots.
@@ -226,7 +214,7 @@ Risk: `critical`; process roles: `engine_core`
 EngineCore admits grouped submissions and routes their terminal results and
 retirement acknowledgements. Native socket dispatch and output collection must
 keep ordinary requests progressing alongside GR work.
-The native pause methods reject a cache clear while keeping an active GR
+The GR pause methods reject a cache clear while keeping an active GR
 session before changing the pause state.
 
 Worker readiness records the Backend/Impl classes constructed by native Attention

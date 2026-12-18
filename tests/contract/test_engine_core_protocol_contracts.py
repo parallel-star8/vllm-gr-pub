@@ -174,15 +174,13 @@ def _socket_loop(monkeypatch, implementation="gr", *, coordinator=False, optiona
     """Real ZMQ transport; only poll termination is supplied by the test."""
     from vllm.v1.engine.core import EngineCoreProc
 
-    import vllm_gr.v1.engine.engine_core_patch as ecp
+    from vllm_gr.v1.engine.core_proc import GREngineCoreProc
+    from vllm_gr.v1.engine.wire import register_engine_core_request_types
 
-    ecp.apply_engine_core_request_patches()
+    register_engine_core_request_types()
     loop = (
-        ecp.UPSTREAM_PROCESS_INPUT_SOCKETS
-        if implementation == "native"
-        else EngineCoreProc.process_input_sockets
-    )
-    assert loop is not None
+        EngineCoreProc if implementation == "native" else GREngineCoreProc
+    ).process_input_sockets
     stop = Event()
     ready = Event()
     errors = []
@@ -198,7 +196,7 @@ def _socket_loop(monkeypatch, implementation="gr", *, coordinator=False, optiona
         def register(self, *args):
             return self.poller.register(*args)
 
-        def poll(self):
+        def poll(self, timeout=None):
             while not stop.is_set():
                 events = self.poller.poll(20)
                 if events:
@@ -207,6 +205,7 @@ def _socket_loop(monkeypatch, implementation="gr", *, coordinator=False, optiona
 
     monkeypatch.setattr(zmq, "Poller", StoppablePoller)
     engine = _transport_engine(optional_features)
+    engine._gr_stop_input = stop
     identity = b"engine-1"
     sockets = []
     with zmq.Context() as context:

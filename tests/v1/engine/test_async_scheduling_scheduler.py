@@ -7,6 +7,7 @@ import json
 import multiprocessing
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import replace
+from pathlib import Path
 from types import MethodType, SimpleNamespace
 from typing import Any
 
@@ -76,7 +77,9 @@ def _scheduler_config() -> SchedulerConfig:
     )
 
 
-def _scheduler_inputs(tmp_path, *, beam=True, prefix_caching=False, scheduler_config=None):
+def _scheduler_inputs(
+    tmp_path: Path, *, beam: bool = True, prefix_caching: bool = False, scheduler_config: Any = None
+) -> tuple[Any, Any, Any]:
     if current_platform.device_type == "npu":
         pytest.skip("V1 async scheduler tests are temporarily disabled on NPU")
 
@@ -134,7 +137,7 @@ def _scheduler_inputs(tmp_path, *, beam=True, prefix_caching=False, scheduler_co
     return config, kv, structured_output
 
 
-def _make_scheduler(tmp_path, **kwargs):
+def _make_scheduler(tmp_path: Path, **kwargs: Any) -> Any:
     config, kv, structured_output = _scheduler_inputs(tmp_path, **kwargs)
     select_gr_scheduler(config)
     scheduler_cls = config.scheduler_config.get_scheduler_cls()
@@ -160,12 +163,13 @@ def _first_direct_engine_core(tmp_path, case):
     import vllm.v1.engine.core as core
 
     from vllm_gr.v1.core.sched.gr_scheduler import GRAsyncScheduler
-    from vllm_gr.v1.engine.engine_core_patch import apply_engine_core_request_patches
+    from vllm_gr.v1.engine.core import GREngineCore
+    from vllm_gr.v1.engine.wire import register_engine_core_request_types
 
     config, kv, structured = _scheduler_inputs(tmp_path)
     original = config.scheduler_config
     assert original.scheduler_cls is None
-    assert not getattr(core.EngineCore.__init__, "_gr_trie_capacity_patch", False)
+    original_init = core.EngineCore.__init__
 
     executor = Mock()
     if case == "platform":
@@ -183,34 +187,52 @@ def _first_direct_engine_core(tmp_path, case):
 
         original.scheduler_cls = Scheduler
     if case == "shutdown-error":
+        original.scheduler_cls = None
+        structured.clear_backend = Mock()
         executor.shutdown.side_effect = RuntimeError("shutdown failed")
 
-    # Discover the GR installer only inside the first native constructor.
+    factory = Mock(return_value=executor)
+    # Discover the wire registration only inside the native constructor.
     with (
         patch.object(plugins, "plugins_loaded", False),
+        patch("vllm_gr.platforms.interface.GRPlatform.validate_user_kv_startup"),
         patch(
             "vllm_gr.platforms.interface.GRPlatform.get_gr_scheduler_cls",
             return_value=_ProfiledGRScheduler if case == "platform" else None,
         ),
         patch.object(
-            plugins, "load_plugins_by_group", return_value={"gr": apply_engine_core_request_patches}
+            plugins,
+            "load_plugins_by_group",
+            return_value={"gr": register_engine_core_request_types},
         ),
         patch.object(core.EngineCore, "_initialize_kv_caches", lambda self, vllm_config: kv),
         patch.object(core.EngineCore, "_initialize_effective_attention_block_size"),
         patch.object(core, "StructuredOutputManager", return_value=structured),
         patch.object(core, "measure_encoder_output_widths"),
+        patch(
+            "vllm_gr.v1.engine.worker_readiness.verify_engine_backend_readiness", return_value=2
+        ) as ready,
     ):
+        if case == "shutdown-error":
+            ready.side_effect = RuntimeError("readiness failed")
+            with pytest.raises(RuntimeError, match="readiness failed"):
+                GREngineCore(config, factory, log_stats=False)
+            executor.shutdown.assert_called_once_with()
+            return
         if case not in ("supported", "platform"):
             error = (
                 "enable_chunked_prefill" if case == "user-kv" else "GR Beam requires the standard"
             )
             with pytest.raises(ValueError, match=error):
-                core.EngineCore(config, lambda _: executor, log_stats=False)
-            executor.shutdown.assert_called_once_with()
+                GREngineCore(config, factory, log_stats=False)
+            factory.assert_not_called()
             return
-        engine = core.EngineCore(config, lambda _: executor, log_stats=False)
+        engine = GREngineCore(config, factory, log_stats=False)
     executor.shutdown.assert_not_called()
-    assert engine._gr_scheduler_checked
+    assert core.EngineCore.__init__ is original_init
+    factory.assert_called_once_with(config)
+    ready.assert_called_once_with(engine)
+    assert engine.scheduler.gr_trie_count == 2
     assert type(engine.scheduler) is (
         _ProfiledGRScheduler if case == "platform" else GRAsyncScheduler
     )

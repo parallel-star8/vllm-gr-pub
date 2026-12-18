@@ -48,13 +48,24 @@ class AscendGRPlatform(GRPlatform, NPUPlatform):
     def prepare_gr_engine(self) -> int:
         from vllm_gr.platforms.npu.spawn_patch import apply_npu_spawn_patch
 
-        spawn_count = int(apply_npu_spawn_patch())
-        from vllm.v1.engine.core import EngineCoreProc
+        count = int(apply_npu_spawn_patch())
+        # Ascend captures the current run_engine_core in a module global.
+        # Import it before GR installs the shared spawn target.
+        self.prepare_gr_engine_child()
+        return count
 
-        from .config_compat import apply_engine_core_config_sanitizer
+    def prepare_gr_engine_child(self) -> None:
+        from importlib import import_module
 
-        apply_engine_core_config_sanitizer(EngineCoreProc)
-        return spawn_count
+        from .config_compat import install_ascend_config_filter
+
+        import_module("vllm_ascend.patch.platform.patch_engine_core")
+        install_ascend_config_filter()
+
+    def prepare_gr_core_config(self, vllm_config: VllmConfig) -> None:
+        from vllm_ascend.ascend_config import init_ascend_config
+
+        init_ascend_config(vllm_config)
 
     def check_and_update_gr_config(self, config) -> None:
         cache, model = config.cache_config, config.model_config
@@ -71,12 +82,6 @@ class AscendGRPlatform(GRPlatform, NPUPlatform):
         gr = GRConfig.from_vllm_config(config)
         if gr.beam_max_width is not None or gr.attention_backend is GRAttentionBackend.CUSTOM:
             self.validate_gr_request(config, None)
-        # Native plugin initialization can replace the process entrypoint again.
-        from vllm.v1.engine.core import EngineCoreProc
-
-        from .config_compat import apply_engine_core_config_sanitizer
-
-        apply_engine_core_config_sanitizer(EngineCoreProc)
 
     def get_beam_limits(self, config):
         from vllm_gr.config import GRConfig

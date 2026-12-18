@@ -128,19 +128,12 @@ def test_core_hot_update_utility_contracts(monkeypatch: pytest.MonkeyPatch) -> N
     ]
     assert _parameter_names(EngineCoreProc.resume_scheduler) == ["self"]
 
-    class Core(EngineCoreProc):
-        pass
+    from vllm_gr.v1.engine.core_proc import GREngineCoreProc
 
-    native_pause, native_resume = Core.pause_scheduler, Core.resume_scheduler
-    hot_update.install_core_hot_update_hooks(Core)
-    installed = {
-        name: getattr(Core, name) for name in ("service_status", "pause", "resume", "reload_trie")
-    }
-    hot_update.install_core_hot_update_hooks(Core)
-    assert all(getattr(Core, name) is method for name, method in installed.items())
-    assert Core.pause_scheduler is native_pause and Core.resume_scheduler is native_resume
-
-    core = object.__new__(Core)
+    for name in ("service_status", "pause", "resume", "reload_trie"):
+        assert getattr(GREngineCoreProc, name) is getattr(hot_update, name)
+    assert GREngineCoreProc.resume_scheduler is EngineCoreProc.resume_scheduler
+    core = object.__new__(GREngineCoreProc)
     pending = Future()
     native_pause_call = Mock(return_value=pending)
     native_resume_call = Mock()

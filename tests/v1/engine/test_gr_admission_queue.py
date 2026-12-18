@@ -15,7 +15,7 @@ from vllm.utils.hashing import sha256
 from vllm.v1.core import kv_cache_utils
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher
 from vllm.v1.engine import EngineCoreOutput, EngineCoreRequestType, FinishReason
-from vllm.v1.engine.core import EngineCore, EngineCoreProc, EngineShutdownState
+from vllm.v1.engine.core import EngineShutdownState
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 
@@ -46,10 +46,9 @@ from vllm_gr.v1.core.sched.beam_async_scheduler import (
     consume_gr_retirement,
 )
 from vllm_gr.v1.core.sched.beam_session import GRResourceStatus, GRSessionStatus
-from vllm_gr.v1.engine.core import _handle_submit_gr_session
-from vllm_gr.v1.engine.engine_core_patch import (
-    apply_engine_core_request_patches,
-)
+from vllm_gr.v1.engine.core import GREngineCore, _handle_submit_gr_session
+from vllm_gr.v1.engine.core_proc import GREngineCoreProc
+from vllm_gr.v1.engine.wire import register_engine_core_request_types
 
 scheduler = _scheduler_fixture
 
@@ -83,8 +82,8 @@ def bare_core(scheduler, cls, trie_count=1):
 
 @pytest.fixture
 def core(scheduler, request):
-    apply_engine_core_request_patches()
-    core = bare_core(scheduler, EngineCoreProc, getattr(request, "param", 2))
+    register_engine_core_request_types()
+    core = bare_core(scheduler, GREngineCoreProc, getattr(request, "param", 2))
     core.input_queue = Queue()
     core.output_queue = Queue()
     core.aborts_queue = Queue()
@@ -563,7 +562,7 @@ def test_native_add_failure_still_escapes_without_publishing_gr_state(
 
 
 def test_inprocess_admission_error_propagates_to_caller(scheduler):
-    core = bare_core(scheduler, EngineCore)
+    core = bare_core(scheduler, GREngineCore)
     with pytest.raises(GRAdmissionError, match="total native KV capacity"):
         _handle_submit_gr_session(core, batch("bad", prompt=65))
     assert not scheduler.requests

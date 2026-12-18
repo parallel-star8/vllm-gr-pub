@@ -153,26 +153,22 @@ patches:
 - id: GR-PATCH-009
   scope: core
   backend_id: null
-  owner: vllm_gr/v1/engine/core.py, core_socket.py, engine_core_patch.py, and hot_update.py
+  owner: vllm_gr/v1/engine/core.py, core_proc.py, core_socket.py, engine_core_patch.py, and hot_update.py
   shared_helpers: vllm_gr/v1/engine/user_kv_init.py, vllm_gr/v1/engine/worker_readiness.py
   installer: vllm_gr.patch.install_engine_session_hooks invokes
-    vllm_gr.v1.engine.engine_core_patch.apply_engine_core_request_patches and
     vllm_gr.v1.engine.engine_core_patch.patch_engine_core_process_entrypoint
-  activation: the shared EngineCore plan detects incomplete request
-    dispatch or Trie-capacity initialization. GREngineCore and the native constructor wrapper
-    share gr_core_startup without repeating readiness. The lifecycle owner handles startup failure
-    cleanup and binds the live Trie count from Worker readiness to the Beam scheduler.
-    The constructor checks opt-in User KV settings before native startup.
-    When plugin loading occurs inside the first native constructor, KV initialization selects the Beam scheduler
-    before the native scheduler lookup.
+  activation: select GREngineCoreProc for a local single-rank GR configuration.
+    Ordinary configurations call the prepared native or vendor delegate once.
+    GREngineCore owns scheduler selection, opt-in User KV checks, startup failure
+    cleanup and binding the live Trie count to the Beam scheduler.
     Before accepting requests it verifies actual Worker readiness, including the concrete Backend/Impl classes and
     resolved decode modes without an execution binding. After readiness and native KV validation, it binds Ascend
     B=1 history with the live Ascend V2 TND Prefill bounds and xllm Beam Decode FULL shapes.
     Hot-update utilities remain independent of the optional management listener.
-    Native pause rejects clearing the KV cache while keeping active GR sessions, before changing pause state.
+    GR pause rejects clearing the KV cache while keeping active GR sessions, before changing pause state.
     The spawned entrypoint exposes its native delegate during prepare_gr_engine_child() and preserves any outer
     plugin wrapper that already wraps GR through __wrapped__.
-    MLU uses this hook to prepare vendor startup; the default hook does nothing.
+    MLU prepares vendor startup. Ascend filters GR keys during native config validation.
     Beam readiness requires a live BatchQueue with at least two configured slots.
     Any finite capacity must be at least the configured queue size.
   validator_or_test:
@@ -180,6 +176,7 @@ patches:
   - vllm_gr.v1.engine.engine_core_patch.validate_engine_core_entrypoint_patch
   - tests/patch/test_patch_initialization.py::test_engine_core_child_prepares_vendor_delegate_before_capture
   - tests/v1/engine/test_gr_engine_core.py
+  - tests/v1/engine/test_gr_engine_core_proc.py
   - tests/platforms/test_worker_readiness.py::test_live_batch_queue_gate_precedes_worker_rpc
   - tests/patch/test_patch_initialization.py::test_engine_core_child_preserves_outer_plugin_wrapper
   - tests/v1/engine/test_gr_async_scheduler.py
@@ -194,13 +191,10 @@ patches:
   - tests/platforms/test_worker_readiness.py
   process_roles:
   - engine_core
-  target: vllm.v1.engine.core.EngineCoreProc.run_engine_core and request handlers,
-    EngineCore.__init__/_initialize_kv_caches/service_status/pause/resume/reload_trie,
-    and pause_scheduler on EngineCore and EngineCoreProc
+  target: vllm.v1.engine.core.EngineCoreProc.run_engine_core
   risk: critical
   contract: engine-core-signatures
-  removal_condition: vLLM exposes stable control-message, request-dispatch, and named management utility extension
-    points
+  removal_condition: vLLM provides a configurable local EngineCore process class and startup hook
 - id: GR-PATCH-010
   scope: core
   backend_id: null
