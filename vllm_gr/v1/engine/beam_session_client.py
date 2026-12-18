@@ -19,6 +19,7 @@ from vllm_gr.v1.beam.batch_contracts import (
     BeamBatchResult,
     BeamOutputSequence,
     BeamRequestOutput,
+    GRAdmissionError,
     validate_terminal_beam_batch_result,
 )
 
@@ -92,6 +93,14 @@ def _terminal_result(request: BeamBatchRequest, output: Any) -> BeamBatchResult:
 
 def submit_gr_session_sync(engine: Any, request: BeamBatchRequest) -> SyncGRSessionHandle:
     native_request = request.items[0].request
+    # Native OutputProcessor treats an existing ID as a streaming update.
+    # A fixed-membership batch cannot take over that output route.
+    from vllm_gr.v1.engine.core_client import GRInprocClient
+
+    if isinstance(engine.engine_core, GRInprocClient) and native_request.request_id in getattr(
+        engine.output_processor, "request_states", {}
+    ):
+        raise GRAdmissionError(f"GR request already exists: {native_request.request_id}")
     engine.output_processor.add_request(native_request, None)
     try:
         engine.engine_core.submit_gr_session(request)

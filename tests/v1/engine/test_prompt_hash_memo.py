@@ -3,6 +3,7 @@
 """GR prompt hash reuse preserves the native vLLM hashing contract."""
 
 from collections import deque
+from contextlib import nullcontext
 from copy import copy
 from types import SimpleNamespace
 from typing import Any, cast
@@ -32,7 +33,7 @@ _SEED = b"a" * 32
 class _Core:
     """Preprocessing and hashing remain native."""
 
-    scheduler = SimpleNamespace(gr_trie_count=1)
+    scheduler = SimpleNamespace(gr_trie_count=1, gr_batch_admission=lambda *_: nullcontext())
 
     def __init__(self) -> None:
         if not hasattr(native_engine, "PrefixHashConfig"):

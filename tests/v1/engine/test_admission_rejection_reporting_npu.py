@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from collections import deque
+from contextlib import nullcontext
 from pathlib import Path
 from queue import Queue
 from types import SimpleNamespace
@@ -131,14 +132,19 @@ def _request(
 def _core(config: Any) -> Any:
     # Retain upstream's actual preprocessing ERROR implementation and its
     # output encoder. No model, native request or Worker allocation is needed.
+    from vllm_gr.v1.beam.admission import engine_request_validator
+
     core: Any = object.__new__(GREngineCoreProc)
     core.vllm_config = config
     core.batch_queue = deque(maxlen=2)
     core.batch_queue_size = 2
     core.input_queue = Queue()
     core.output_queue = Queue()
+    if config.device_config.device == "npu":
+        core._gr_validate_platform_request = engine_request_validator(config)
     core.scheduler = SimpleNamespace(
         gr_trie_count=1,
+        gr_batch_admission=lambda *_: nullcontext(),
         requests={},
         _gr_v1_sessions={},
         _gr_v1_request_sessions={},
@@ -146,7 +152,11 @@ def _core(config: Any) -> Any:
     )
     core.preprocess_add_request = Mock(
         side_effect=lambda request: (
-            SimpleNamespace(request_id=request.request_id, sampling_params=request.sampling_params),
+            SimpleNamespace(
+                request_id=request.request_id,
+                sampling_params=request.sampling_params,
+                abort_immediately=False,
+            ),
         )
     )
     core.add_request = Mock()

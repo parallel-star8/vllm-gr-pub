@@ -192,7 +192,7 @@ def test_ascend_child_activates_live_trie_capacity_before_first_core_initializat
     from tests.helpers.ascend_platform import AscendGRPlatform
     from tests.helpers.beam_requests import make_multi_batch_request
     from vllm_gr.v1.beam.batch_contracts import GRAdmissionError
-    from vllm_gr.v1.engine.core import GREngineCore
+    from vllm_gr.v1.engine.core import GREngineCore, _validate_gr_submission
 
     config = config_host(
         {"vllm_gr": {"gr": {"beam_width": [128] * 3, "candidate_width": [128] * 3}}}
@@ -250,7 +250,7 @@ def test_ascend_child_activates_live_trie_capacity_before_first_core_initializat
             items=(request.items[0], msgspec.structs.replace(request.items[1], trie_id=trie_count)),
         )
         with pytest.raises(GRAdmissionError, match="trie_id"):
-            core._handle_submit_gr_session(bad)
+            _validate_gr_submission(core, bad)
         assert core.input_queue.empty()
         good = msgspec.structs.replace(
             request,
@@ -259,6 +259,7 @@ def test_ascend_child_activates_live_trie_capacity_before_first_core_initializat
                 request.items[1],
             ),
         )
+        _validate_gr_submission(core, good)
         core._handle_submit_gr_session(good)
         assert core.input_queue.get_nowait()[1] is good and core.input_queue.empty()
 

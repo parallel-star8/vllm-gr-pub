@@ -867,7 +867,7 @@ def test_gr_submission_disables_native_stop_ownership() -> None:
         return (Request.from_engine_core_request(owned, block_hasher=None),)
 
     engine = SimpleNamespace(
-        scheduler=SimpleNamespace(gr_trie_count=1),
+        scheduler=SimpleNamespace(gr_trie_count=1, gr_batch_admission=lambda *_: nullcontext()),
         vllm_config=SimpleNamespace(
             additional_config={
                 "vllm_gr": {"gr": {"beam_width": [128] * 3, "candidate_width": [128] * 3}}

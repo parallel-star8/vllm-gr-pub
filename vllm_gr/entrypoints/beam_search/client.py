@@ -165,7 +165,12 @@ class BeamSearchClient:
         except EngineDeadError:
             raise
         except Exception as exc:
-            _run_sync_cleanup(lambda: abort(request.batch_id), request.batch_id)
+            from vllm_gr.v1.engine.core_client import GRInprocClient
+
+            # A synchronous in-process failure has already unwound admission
+            # and frontend routing. Aborting by ID could cancel an older owner.
+            if not isinstance(getattr(self.engine, "engine_core", None), GRInprocClient):
+                _run_sync_cleanup(lambda: abort(request.batch_id), request.batch_id)
             raise failure_exception(_submission_failure(exc)) from exc
         return BeamSearchSession(
             batch_id=request.batch_id,

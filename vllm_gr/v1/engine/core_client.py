@@ -125,7 +125,13 @@ class GRInprocClient(InprocClient):
 
     def submit_gr_session(self, batch_request: BeamBatchRequest) -> None:
         self._ensure_alive()
-        self.engine_core._handle_submit_gr_session(batch_request)
+        from vllm_gr.v1.core.sched.gr_scheduler import GRBatchRollbackError
+
+        try:
+            self.engine_core._handle_submit_gr_session(batch_request)
+        except GRBatchRollbackError as exc:
+            self._gr_engine_failure = exc
+            raise EngineDeadError() from exc
 
     def abort_requests(self, request_ids: list[str]) -> None:
         if inproc_engine_failure(self) is None:

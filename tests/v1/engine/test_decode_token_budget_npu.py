@@ -260,6 +260,7 @@ def test_npu_budget_rejection_before_native_add_then_valid_request_completes(cor
     bad = _oversized_core_request()
     if via_socket:
         core._handle_submit_gr_session(bad)
+        core._process_input_queue()
         assert core.input_queue.empty()
     else:
         core._handle_client_request(EngineCoreRequestType.SUBMIT_GR_SESSION, bad)
@@ -304,6 +305,7 @@ def test_npu_budget_rejection_preserves_inflight_owner(core):
     pending = set(session._in_flight_dispatches)
     bad = _oversized_core_request()
     core._handle_submit_gr_session(bad)
+    core._process_input_queue()
     assert core.input_queue.empty()
     assert_one_error(core, bad.batch_id, client=bad.items[0].request.client_index)
     assert scheduler._gr_v1_sessions == {"active": session}

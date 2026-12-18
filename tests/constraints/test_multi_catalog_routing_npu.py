@@ -194,23 +194,18 @@ def test_npu_startup_publishes_the_loaded_backend_count_not_a_config_guess(count
 
 @pytest.mark.parametrize("count", [1, 2])
 @pytest.mark.parametrize("bad_root", ["outside", -1, True])
-def test_npu_core_rejects_invalid_later_member_before_queueing_and_accepts_retry(
+def test_npu_core_rejects_invalid_later_member_before_registration_and_accepts_retry(
     count: int, bad_root: Any
 ) -> None:
-    from queue import Queue
-
     import msgspec
 
     from tests.helpers.beam_requests import make_multi_batch_request
     from tests.helpers.gr_config import publish_test_limits
     from vllm_gr.v1.beam.batch_contracts import GRAdmissionError
-    from vllm_gr.v1.engine.core import _handle_submit_gr_session
-    from vllm_gr.v1.engine.wire import register_engine_core_request_types
+    from vllm_gr.v1.engine.core import _validate_gr_submission
 
-    register_engine_core_request_types()
     core = SimpleNamespace(
         scheduler=SimpleNamespace(gr_trie_count=count),
-        input_queue=Queue(),
         vllm_config=SimpleNamespace(
             device_config=SimpleNamespace(device="npu"), additional_config={}
         ),
@@ -227,8 +222,7 @@ def test_npu_core_rejects_invalid_later_member_before_queueing_and_accepts_retry
         ),
     )
     with pytest.raises(GRAdmissionError, match="trie_id"):
-        _handle_submit_gr_session(core, bad)
-    assert core.input_queue.empty()
+        _validate_gr_submission(core, bad)
     good = msgspec.structs.replace(
         request,
         items=(
@@ -236,6 +230,4 @@ def test_npu_core_rejects_invalid_later_member_before_queueing_and_accepts_retry
             request.items[1],
         ),
     )
-    _handle_submit_gr_session(core, good)
-    assert core.input_queue.get_nowait()[1] is good
-    assert core.input_queue.empty()
+    _validate_gr_submission(core, good)

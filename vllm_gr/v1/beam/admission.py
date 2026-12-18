@@ -120,24 +120,34 @@ def validate_beam_batch(request: BeamBatchRequest, limits: BeamLimits) -> None:
         raise ValueError(error)
 
 
-def validate_gr_device_config(config: Any, request: BeamBatchRequest | None = None) -> None:
+def validate_gr_device_config(
+    config: Any,
+    request: BeamBatchRequest | None = None,
+    *,
+    platform_validator: Callable[[BeamBatchRequest], None] | None = None,
+) -> None:
     """Check execution support without importing a device runtime."""
     limits = beam_limits(config)
     gr = GRConfig.from_vllm_config(config)
     if gr.beam_sid_stage_vocab and not limits.supports_sid_stage_vocab:
         raise ValueError("The admitted GR platform does not support beam.sid_stage_vocab")
-    from vllm_gr.platforms import get_current_gr_platform
+    if platform_validator is not None and request is not None:
+        # Worker readiness already bound the engine's active platform.
+        platform_validator(request)
+    else:
+        from vllm_gr.platforms import get_current_gr_platform
 
-    try:
-        platform = get_current_gr_platform()
-    except UnsupportedBackendError:
-        platform = None
-    same_platform = (
-        platform is not None
-        and limits.platform_class == f"{type(platform).__module__}.{type(platform).__qualname__}"
-    )
-    if same_platform and platform is not None:
-        platform.validate_gr_request(config, request)
+        try:
+            platform = get_current_gr_platform()
+        except UnsupportedBackendError:
+            platform = None
+        same_platform = (
+            platform is not None
+            and limits.platform_class
+            == f"{type(platform).__module__}.{type(platform).__qualname__}"
+        )
+        if same_platform and platform is not None:
+            platform.validate_gr_request(config, request)
     if configured_constraint_mode(gr) is ConstraintMode.NONE and not limits.supports_unconstrained:
         raise ValueError("The admitted GR platform does not support unconstrained beam_search")
     if (
