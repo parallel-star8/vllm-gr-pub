@@ -15,6 +15,7 @@ import pytest
 from vllm.v1.engine import EngineCoreRequestType
 from vllm.v1.engine import core as native
 
+from vllm_gr.config import GRAttentionBackend, GRConfig
 from vllm_gr.platforms.interface import GRPlatform
 from vllm_gr.v1.engine import core_proc
 from vllm_gr.v1.engine import engine_core_patch as entry
@@ -33,6 +34,7 @@ def _config() -> Any:
 
 def test_gr_entry_prepares_vendor_once_without_calling_vendor_main() -> None:
     config = _config()
+    GRConfig(beam_max_width=2).write_to_vllm_config(config)
     events: list[str] = []
     vendor = Mock()
 
@@ -62,6 +64,44 @@ def test_gr_entry_prepares_vendor_once_without_calling_vendor_main() -> None:
             with pytest.raises(ValueError, match="data_parallel_size"):
                 entry.run_engine_core(vllm_config=config, dp_rank=rank)
         launch.assert_called_once()
+
+
+def test_native_dp_with_disabled_beam_preserves_rank_and_delegate() -> None:
+    config = _config()
+    config.parallel_config.data_parallel_size = 2
+    GRConfig().write_to_vllm_config(config)
+    delegate = Mock()
+    with (
+        patch("vllm_gr.platforms.get_current_gr_platform", return_value=GRPlatform()),
+        patch.object(native.EngineCoreProc, "run_engine_core", staticmethod(delegate)),
+        patch("vllm_gr.patch.initialize_engine_core_beam_patches") as install,
+        patch.object(entry, "_run_gr_core") as launch,
+    ):
+        for rank in (0, 1):
+            result = entry.run_engine_core(
+                "address", vllm_config=config, dp_rank=rank, local_dp_rank=0
+            )
+            assert result is delegate.return_value
+            delegate.assert_called_once_with(
+                "address", vllm_config=config, dp_rank=rank, local_dp_rank=0
+            )
+            delegate.reset_mock()
+        install.assert_not_called()
+        launch.assert_not_called()
+
+
+def test_custom_attention_without_beam_still_requires_single_rank() -> None:
+    config = _config()
+    config.parallel_config.data_parallel_size = 2
+    GRConfig(attention_backend=GRAttentionBackend.CUSTOM).write_to_vllm_config(config)
+    delegate = Mock()
+    with (
+        patch("vllm_gr.platforms.get_current_gr_platform", return_value=GRPlatform()),
+        patch.object(native.EngineCoreProc, "run_engine_core", staticmethod(delegate)),
+        pytest.raises(ValueError, match="data_parallel_size"),
+    ):
+        entry.run_engine_core(vllm_config=config)
+    delegate.assert_not_called()
 
 
 def test_unknown_vendor_and_recursive_target_fail_before_gr_launch() -> None:
@@ -235,6 +275,19 @@ def test_cleanup_failure_surfaces_after_successful_loop() -> None:
         proc.shutdown.assert_called_once_with()
 
 
+@pytest.mark.parametrize("code", [None, 0])  # type: ignore[misc]
+def test_normal_system_exit_surfaces_shutdown_failure(code: int | None) -> None:
+    with _child() as (proc, _, _), patch.object(native, "SignalCallback") as callback:
+        proc.shutdown_state = native.EngineShutdownState.SHUTTING_DOWN
+        proc.run_busy_loop.side_effect = SystemExit(code)
+        proc.shutdown.side_effect = RuntimeError("shutdown failed")
+        with pytest.raises(RuntimeError, match="shutdown failed"):
+            entry._run_gr_core(GRPlatform(), vllm_config=_config())
+        callback.return_value.stop.assert_called_once_with()
+        proc.shutdown.assert_called_once_with()
+        proc._send_engine_dead.assert_not_called()
+
+
 def test_runtime_failure_survives_notification_and_teardown_errors() -> None:
     with _child() as (proc, create, _), patch.object(native, "SignalCallback") as callback:
         proc.run_busy_loop.side_effect = ValueError("model failed")
@@ -256,6 +309,7 @@ def test_startup_error_and_nonzero_exit_keep_original_status() -> None:
         proc.shutdown.assert_not_called()
         create.side_effect = None
         proc.run_busy_loop.side_effect = SystemExit(7)
+        proc.shutdown.side_effect = RuntimeError("shutdown failed")
         with pytest.raises(SystemExit) as exc:
             entry._run_gr_core(GRPlatform(), vllm_config=_config())
         assert exc.value.code == 7

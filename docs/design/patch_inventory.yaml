@@ -159,6 +159,9 @@ patches:
     vllm_gr.v1.engine.engine_core_patch.patch_engine_core_process_entrypoint
   activation: select GREngineCoreProc for a local single-rank GR configuration.
     Ordinary configurations call the prepared native or vendor delegate once.
+    Data-parallel engines without Beam, CUSTOM attention or User KV retain that
+    delegate and both rank arguments even when they carry a GR snapshot.
+    A cleanup failure takes precedence over a successful process exit.
     GREngineCore owns scheduler selection, opt-in User KV checks, startup failure
     cleanup and binding the live Trie count to the Beam scheduler.
     Before accepting requests it verifies actual Worker readiness, including the concrete Backend/Impl classes and

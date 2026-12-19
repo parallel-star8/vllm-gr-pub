@@ -68,6 +68,21 @@ def _resolve_child_entrypoint(platform):
             EngineCoreProc.run_engine_core = staticmethod(current)
 
 
+def _use_native_dp(config) -> bool:
+    """A GR snapshot can accompany an ordinary data-parallel engine."""
+    if config.parallel_config.data_parallel_size <= 1:
+        return False
+
+    from vllm_gr.config import GRAttentionBackend, GRConfig
+
+    gr = GRConfig.from_vllm_config(config)
+    return (
+        gr.beam_max_width is None
+        and gr.attention_backend is not GRAttentionBackend.CUSTOM
+        and not gr.user_kv.enabled
+    )
+
+
 def run_engine_core(*args, dp_rank: int = 0, local_dp_rank: int = 0, **kwargs):
     """Resolve vendor hooks locally before selecting exactly one child entry."""
     global _run_engine_core_active
@@ -82,7 +97,7 @@ def run_engine_core(*args, dp_rank: int = 0, local_dp_rank: int = 0, **kwargs):
         integration = get_current_gr_platform(required=False)
         delegate, vendor_entry = _resolve_child_entrypoint(integration)
         config = kwargs.get("vllm_config")
-        if config is None or not has_gr_config(config):
+        if config is None or not has_gr_config(config) or _use_native_dp(config):
             return delegate(*args, dp_rank=dp_rank, local_dp_rank=local_dp_rank, **kwargs)
 
         if config.parallel_config.data_parallel_size != 1 or dp_rank != 0:
@@ -126,6 +141,7 @@ def _run_gr_core(integration, *args, **kwargs):
 
     proc: GREngineCoreProc | None = None
     callback = None
+    normal_exit: SystemExit | None = None
     requested = clean_shutdown = False
     previous = {}
     cleanup_errors = []
@@ -167,14 +183,17 @@ def _run_gr_core(integration, *args, **kwargs):
             native.start_watch_dog("engine_0", config.watchdog_config, logger)
         proc.run_busy_loop()
     except SystemExit as exc:
+        if exc.code not in (None, 0):
+            raise
+        # vLLM signals normal loop completion with SystemExit. Defer it until
+        # cleanup has succeeded so a teardown failure reaches the parent.
+        normal_exit = exc
         clean_shutdown = (
-            exc.code in (None, 0)
-            and proc is not None
+            proc is not None
             and proc.shutdown_state == native.EngineShutdownState.SHUTTING_DOWN
             and not proc.has_work()
             and config.shutdown_timeout == 0
         )
-        raise
     except Exception:
         if proc is None:
             logger.exception("GR EngineCore failed to start")
@@ -197,9 +216,10 @@ def _run_gr_core(integration, *args, **kwargs):
 
             if current_platform.is_rocm():
                 cleanup(gc.freeze)
-    # Reached only when no exception or exit code was already propagating.
     if cleanup_errors:
         raise cleanup_errors[0]
+    if normal_exit is not None:
+        raise normal_exit
 
 
 def validate_engine_core_entrypoint_patch() -> str | None:

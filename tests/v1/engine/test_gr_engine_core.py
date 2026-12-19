@@ -96,7 +96,10 @@ def test_custom_attention_uses_one_readiness_rpc_without_beam() -> None:
         core.model_executor = executor
         core.scheduler = SimpleNamespace()
 
-    with patch.object(EngineCore, "__init__", native):
+    with (
+        patch.object(EngineCore, "__init__", native),
+        patch("vllm_gr.v1.beam.admission.engine_request_validator", return_value=None),
+    ):
         core = GREngineCore(value, Mock(), False)
     executor.collective_rpc.assert_called_once_with(worker_readiness.worker_backend_readiness)
     assert not hasattr(core.scheduler, "gr_trie_count")
