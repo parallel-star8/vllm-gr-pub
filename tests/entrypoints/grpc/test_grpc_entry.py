@@ -704,12 +704,14 @@ def test_trie_selection_over_grpc(binary: bool, method: str, device: str) -> Non
 def test_invalid_trie_uses_core_admission_and_service_recovers(
     trie_count: int, method: str, device: str
 ) -> None:
+    from vllm_gr.config import GRConfig
     from vllm_gr.v1.engine.core import _validate_gr_submission
 
     async def run() -> None:
         async with connection() as (stub, backend, submitted, servicer):
             backend.vllm_config = SimpleNamespace(device_config=SimpleNamespace(device=device))
             publish_test_limits(backend.vllm_config, device)
+            GRConfig(beam_max_width=2).write_to_vllm_config(backend.vllm_config)
             original_submit = backend.submit_gr_session
             core = SimpleNamespace(
                 scheduler=SimpleNamespace(gr_trie_count=trie_count),

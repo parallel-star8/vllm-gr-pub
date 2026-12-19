@@ -269,7 +269,8 @@ def test_gr_admission_keeps_native_preprocessing_and_wire_request_ownership(
     from vllm_gr.v1.engine import beam_admission
 
     core = _core(monkeypatch)
-    monkeypatch.setattr(execution, "validate_gr_execution_config", Mock())
+    monkeypatch.setattr(execution, "require_beam_config", Mock())
+    monkeypatch.setattr(execution, "validate_gr_execution_runtime", Mock())
     monkeypatch.setattr(beam_admission, "validate_gr_device_config", Mock())
     monkeypatch.setattr(beam_admission, "validate_gr_request", Mock())
     batch = make_batch_request(prompt_token_ids=[1, 2, 3, 4])

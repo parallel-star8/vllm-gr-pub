@@ -201,6 +201,7 @@ def test_npu_core_rejects_invalid_later_member_before_registration_and_accepts_r
 
     from tests.helpers.beam_requests import make_multi_batch_request
     from tests.helpers.gr_config import publish_test_limits
+    from vllm_gr.config import GRConfig
     from vllm_gr.v1.beam.batch_contracts import GRAdmissionError
     from vllm_gr.v1.engine.core import _validate_gr_submission
 
@@ -210,6 +211,7 @@ def test_npu_core_rejects_invalid_later_member_before_registration_and_accepts_r
             device_config=SimpleNamespace(device="npu"), additional_config={}
         ),
     )
+    GRConfig(beam_max_width=4).write_to_vllm_config(core.vllm_config)
     publish_test_limits(core.vllm_config, "npu")
     request = make_multi_batch_request()
     bad = msgspec.structs.replace(

@@ -99,12 +99,15 @@ def send_gr_rejection(
 
 
 def _validate_gr_submission(self, batch_request) -> None:
+    from vllm_gr.config.execution import require_beam_config
     from vllm_gr.v1.engine.beam_admission import validate_gr_request
 
     try:
+        # A non-Beam Core uses the native scheduler, which has no Trie capacity.
+        require_beam_config(self.vllm_config)
         validate_gr_request(
             batch_request,
-            config=getattr(self, "vllm_config", None),
+            config=self.vllm_config,
             trie_count=self.scheduler.gr_trie_count,
         )
     except ValueError as error:
@@ -193,7 +196,7 @@ class GREngineCore(EngineCore):
             send_gr_rejection(self, engine_requests[0], error.message, error=error)
             return
         try:
-            from vllm_gr.config.execution import validate_gr_execution_config
+            from vllm_gr.config.execution import validate_gr_execution_runtime
             from vllm_gr.platforms.errors import GRDeviceRequestError
             from vllm_gr.v1.engine.beam_admission import validate_gr_device_config
 
@@ -201,7 +204,7 @@ class GREngineCore(EngineCore):
             # Deployment configuration stays on the preprocessing error path: an
             # engine started with the wrong settings is a server fault, not
             # something the caller can fix by resending.
-            validate_gr_execution_config(self.vllm_config)
+            validate_gr_execution_runtime(self.vllm_config)
             validate_gr_device_config(
                 self.vllm_config,
                 batch_request,

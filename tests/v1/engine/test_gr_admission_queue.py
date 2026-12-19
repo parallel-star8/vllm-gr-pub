@@ -65,7 +65,8 @@ def batch(name, *, prompt=7, n=3, client=3):
 def bare_core(scheduler, cls, trie_count=1):
     """Keep the actual preprocessing, dispatch, ADD and ERROR implementations."""
     core = object.__new__(cls)
-    scheduler.bind_gr_trie_count(trie_count)
+    if trie_count is not None:
+        scheduler.bind_gr_trie_count(trie_count)
     core.scheduler = scheduler
     core.vllm_config = scheduler.vllm_config
     core.batch_queue = deque(maxlen=2)
@@ -791,6 +792,59 @@ def test_batch_scope_rejects_reentry_or_wrong_member(core, monkeypatch, fault):
     assert not scheduler.requests and not scheduler.waiting
     assert not scheduler._gr_v1_sessions and not scheduler._gr_v1_request_sessions
     assert not scheduler.finished_req_ids
+
+
+@pytest.mark.l2
+@pytest.mark.parametrize("inproc", [True, False])
+@pytest.mark.parametrize("paused", [True, False])
+def test_disabled_beam_rejects_session_and_preserves_ordinary_add(core, tmp_path, inproc, paused):
+    from tests.v1.engine.test_async_scheduling_scheduler import _make_scheduler
+    from vllm_gr.config import GRAttentionBackend, GRConfig
+
+    scheduler = _make_scheduler(tmp_path, beam=False)
+    GRConfig(attention_backend=GRAttentionBackend.CUSTOM).write_to_vllm_config(
+        scheduler.vllm_config
+    )
+    if inproc:
+        core = bare_core(scheduler, GREngineCore, trie_count=None)
+    else:
+        core.scheduler = scheduler
+        core.vllm_config = scheduler.vllm_config
+    core.reject_new_requests = paused
+    request = batch("disabled")
+    if inproc:
+        with pytest.raises(GRAdmissionError, match="beam_width"):
+            core.submit_gr_session(request)
+    else:
+        core._handle_client_request(EngineCoreRequestType.SUBMIT_GR_SESSION, request)
+        if paused:
+            _, outputs = core.output_queue.get_nowait()
+            assert outputs.outputs[0].error.code == "engine_paused"
+        else:
+            assert_one_error(core, "disabled")
+    assert not scheduler.requests
+
+    core.reject_new_requests = False
+    ordinary = packed_request(batch("ordinary", n=1).items[0].request)
+    prepared = core.preprocess_add_request(ordinary)
+    if inproc:
+        core.add_request(*prepared)
+    else:
+        core._handle_client_request(EngineCoreRequestType.ADD, prepared)
+    assert scheduler.schedule().num_scheduled_tokens == {"ordinary": 7}
+
+
+@pytest.mark.l2
+def test_missing_trie_capacity_is_an_engine_failure(core):
+    core.scheduler._gr_trie_count = None
+    local = bare_core(core.scheduler, GREngineCore, trie_count=None)
+    with pytest.raises(RuntimeError, match="Trie count is not initialized"):
+        local.submit_gr_session(batch("not-ready"))
+    core._handle_client_request(EngineCoreRequestType.SUBMIT_GR_SESSION, batch("not-ready"))
+    _, outputs = core.output_queue.get_nowait()
+    assert outputs.outputs[0].finish_reason is FinishReason.ERROR
+    assert not outputs.outputs[0].kv_transfer_params
+    assert not core.scheduler.requests
 
 
 @pytest.mark.l2
