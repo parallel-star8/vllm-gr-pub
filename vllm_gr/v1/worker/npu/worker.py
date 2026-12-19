@@ -10,10 +10,10 @@ from vllm_ascend.worker.worker import NPUWorker
 from vllm_gr.config import GRAttentionBackend, GRConfig
 from vllm_gr.config.parser import ASCEND_KV_PLAN_KEY
 from vllm_gr.logger import init_logger
-from vllm_gr.v1.engine.worker_readiness import worker_backend_readiness
 from vllm_gr.v1.worker.gr_context import get_beam_graph_runtime_stats
 from vllm_gr.v1.worker.gr_gc import freeze_gc_after_warmup
 from vllm_gr.v1.worker.hot_update import reload_trie
+from vllm_gr.v1.worker.readiness import worker_backend_readiness
 
 logger = init_logger(__name__)
 _STARTUP_FAILURE_MESSAGE = (

@@ -28,7 +28,7 @@ from vllm.v1.worker.workspace import (
     reset_workspace_manager,
 )
 
-from vllm_gr.v1.engine.worker_readiness import worker_backend_readiness
+from vllm_gr.v1.worker.readiness import worker_backend_readiness
 
 from . import require_v2_model_runner
 from .memory import npu_memory_snapshot, profile_non_kv_memory

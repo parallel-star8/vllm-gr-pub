@@ -263,7 +263,7 @@ def test_generation_horizon_checks_actual_request_and_capacity(
     device: str, capacity: int, steps: int, error: str | None
 ) -> None:
     from vllm_gr.config import GRConfig
-    from vllm_gr.v1.engine.beam_admission import (
+    from vllm_gr.v1.beam.admission import (
         validate_gr_device_config,
         validate_gr_request,
     )
@@ -298,7 +298,7 @@ def test_v2_extended_generation_is_independent_of_legacy_reorder_capacity(
     entry: str, capacity: int
 ) -> None:
     from vllm_gr.config import GRConfig
-    from vllm_gr.v1.engine.beam_admission import validate_gr_device_config
+    from vllm_gr.v1.beam.admission import validate_gr_device_config
 
     parallel = SimpleNamespace()
     model = SimpleNamespace(
@@ -331,7 +331,7 @@ def test_remote_frontend_uses_admitted_kv_geometry_and_runner() -> None:
 
     from tests.helpers.ascend_platform import AscendGRPlatform
     from vllm_gr.config import GRConfig
-    from vllm_gr.v1.engine.beam_admission import validate_gr_device_config
+    from vllm_gr.v1.beam.admission import validate_gr_device_config
 
     config = SimpleNamespace(
         additional_config={},
@@ -357,7 +357,7 @@ def test_remote_frontend_uses_admitted_kv_geometry_and_runner() -> None:
 )
 def test_extended_generation_rejects_invalid_model_geometry(heads: Any, head_size: Any) -> None:
     from vllm_gr.config import GRConfig
-    from vllm_gr.v1.engine.beam_admission import validate_gr_device_config
+    from vllm_gr.v1.beam.admission import validate_gr_device_config
 
     config = SimpleNamespace(
         additional_config={},
@@ -378,7 +378,7 @@ def test_extended_generation_admission_does_not_require_model_geometry(
     device: str, capacity: int, missing_model: bool
 ) -> None:
     from vllm_gr.config import GRConfig
-    from vllm_gr.v1.engine.beam_admission import validate_gr_device_config
+    from vllm_gr.v1.beam.admission import validate_gr_device_config
 
     config = SimpleNamespace(additional_config={}, device_config=SimpleNamespace(device=device))
     if not missing_model:
@@ -393,7 +393,7 @@ def test_extended_generation_admission_does_not_require_model_geometry(
 @pytest.mark.parametrize("steps", [4, 5, 6])
 def test_bounded_generic_support_preserves_sid_stage_capacity(steps: int) -> None:
     from vllm_gr.config import GRConfig
-    from vllm_gr.v1.engine.beam_admission import (
+    from vllm_gr.v1.beam.admission import (
         validate_gr_device_config,
         validate_gr_request,
     )
@@ -429,7 +429,7 @@ def test_bounded_generic_support_preserves_catalog_depth(steps: int) -> None:
         GRConfig,
         write_canonical_gr_config,
     )
-    from vllm_gr.v1.engine.beam_admission import validate_gr_request
+    from vllm_gr.v1.beam.admission import validate_gr_request
 
     config = SimpleNamespace(additional_config={}, device_config=SimpleNamespace(device="npu"))
     gr_config = GRConfig(
@@ -468,7 +468,7 @@ def test_bounded_generic_support_preserves_dynamic_schedule_contract(
     from vllm.exceptions import VLLMValidationError
 
     from vllm_gr.sampling_params import BeamSearchParams
-    from vllm_gr.v1.engine.beam_admission import validate_gr_request
+    from vllm_gr.v1.beam.admission import validate_gr_request
 
     error_type = VLLMValidationError if entry == "public" else ValueError
     with pytest.raises(error_type, match="dynamic_beam_widths"):
@@ -484,7 +484,7 @@ def test_bounded_generic_support_preserves_dynamic_schedule_contract(
 def test_native_request_candidate_width_is_checked_at_device_admission(
     device: str, candidate_width: int | None, widths: tuple[int, ...] | None
 ) -> None:
-    from vllm_gr.v1.engine.beam_admission import (
+    from vllm_gr.v1.beam.admission import (
         validate_gr_device_config,
         validate_gr_request,
     )
@@ -531,7 +531,7 @@ def test_native_request_candidate_width_is_checked_at_device_admission(
 
 
 def test_npu_device_validation_accepts_partial_non_beam_config() -> None:
-    from vllm_gr.v1.engine.beam_admission import validate_gr_device_config
+    from vllm_gr.v1.beam.admission import validate_gr_device_config
 
     validate_gr_device_config(SimpleNamespace(device_config=SimpleNamespace(device="npu")))
 

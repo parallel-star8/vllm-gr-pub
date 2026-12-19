@@ -86,15 +86,15 @@ Risk: `high`; process roles: `main`, `engine_core`, `worker`
 
 Scope: `core`; backend ID: `null`
 
-Owner: `vllm_gr/v1/engine/logprobs_patch.py`
+Owner: `vllm_gr/v1/engine/compat/logprobs.py`
 
-Installer: `vllm_gr.v1.engine.logprobs_patch.patch_flat_logprobs`
+Installer: `vllm_gr.v1.engine.compat.logprobs.patch_flat_logprobs`
 
 Risk: `medium`; process roles: `offline_frontend`, `api_server`
 
 The frontend appends flattened log probabilities through the GR implementation
 of the native fast-append method in
-[logprobs_patch.py](../../vllm_gr/v1/engine/logprobs_patch.py).
+[logprobs.py](../../vllm_gr/v1/engine/compat/logprobs.py).
 Its arguments and the upstream flattened representation must stay compatible.
 The patch test checks offsets, ranks, and decoded tokens for empty and nonempty
 entries and omitted optional columns.
@@ -142,7 +142,7 @@ and publishes compact Beam admission limits before Worker startup.
 
 Scope: `core`; backend ID: `null`
 
-Owner: `vllm_gr/v1/engine/core_client.py, core_client_patch.py, beam_session_client.py, and output_processor.py`
+Owner: `vllm_gr/v1/engine/compat/creation.py, compat/frontend.py and compat/output_processor.py`
 
 Installer: `vllm_gr.patch.install_engine_session_hooks`
 
@@ -150,8 +150,10 @@ The static `EngineCoreClient.make_client` factory selects `GRInprocClient`
 for synchronous in-process engines with explicit GR configuration. This
 subclass creates one `GREngineCore` and owns Beam submission and failure
 handling. The native `InprocClient` class remains unchanged. Ordinary
-engines and multiprocess clients use the original factory. GR submission
-methods remain installed on `SyncMPClient` and `AsyncMPClient`.
+engines and multiprocess clients use the original factory. BeamSearchClient and
+AsyncBeamSearchClient own session lifetimes and use explicit send helpers
+with native MP clients. The native frontend wrappers roll back ordinary
+request registrations after a failed hand-off.
 
 When frontend queue limits are enabled, `OutputProcessor` counts extra Beam
 members alongside native requests. The finish and abort hooks release their
@@ -163,30 +165,16 @@ Client extensions submit a whole Beam session and route its wait, abort and
 release operations. A rejected submission must preserve the identity that the
 frontend uses to complete the request.
 
-### GR-PATCH-008 — EngineCoreRequestType Extension
-
-Scope: `core`; backend ID: `null`
-
-Owner: `vllm_gr/v1/engine/wire.py`
-
-Installer: `vllm_gr.v1.engine.wire.register_engine_core_request_types`
-
-Risk: `critical`; process roles: `api_server`, `engine_core`
-
-GR adds a wire discriminator for grouped session submission to the native
-request type. An upstream enum value collision could send a valid message to
-the wrong handler.
-
 ### GR-PATCH-009 — EngineCore Lifecycle and Socket Processing
 
 Scope: `core`; backend ID: `null`
 
-Owner: `vllm_gr/v1/engine/core.py, core_proc.py, core_socket.py, engine_core_patch.py, and hot_update.py`
+Owner: `vllm_gr/v1/engine/core.py, core_proc.py, compat/sockets.py, compat/creation.py, compat/process.py, and hot_update.py`
 
-Shared helpers: `vllm_gr/v1/engine/user_kv_init.py` and `vllm_gr/v1/engine/worker_readiness.py`
+Shared helpers: `vllm_gr/v1/core/user_kv_cache.py` and `vllm_gr/v1/engine/startup.py`
 
 Installer: `vllm_gr.patch.install_engine_session_hooks` calls
-`vllm_gr.v1.engine.engine_core_patch.patch_engine_core_process_entrypoint`.
+`vllm_gr.v1.engine.compat.creation.patch_engine_core_process_entrypoint`.
 
 Only `EngineCoreProc.run_engine_core` is replaced on the native Core classes.
 An ordinary configuration calls the prepared native or vendor delegate once.
@@ -344,6 +332,7 @@ installer and no entry in the checked list above.
 
 | ID | Historical target | Why it was removed |
 | --- | --- | --- |
+| GR-PATCH-008 | EngineCoreRequestType | The GR decoder handles 0x0a and delegates native bytes to vLLM. Startup checks for collisions. |
 | `GR-PATCH-006` | `OpenAIServingModels.__init__` | Legacy Catalog serving patch and its tests were removed; canonical V1 constraints load in the worker |
 | `GR-PATCH-014` | `LMCache RequestTracker, ReqMeta, and LMCacheConnectorV1Impl` | Experimental LMCache integration removed; no supported version pin or vLLM 0.30 validation |
 | `GR-PATCH-017` | Ascend worker memory profiling | Allocator counters are available directly from the runtime. |

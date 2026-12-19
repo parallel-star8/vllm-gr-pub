@@ -18,9 +18,9 @@ from vllm_gr import platforms
 from vllm_gr.config.models import GRConfig, UserKVConfig
 from vllm_gr.engine import arg_utils
 from vllm_gr.platforms.interface import GRPlatform, UnspecifiedGRPlatform
-from vllm_gr.v1.engine import worker_readiness
+from vllm_gr.v1.core.user_kv_cache import init_user_kv_cache
+from vllm_gr.v1.engine import startup as worker_readiness
 from vllm_gr.v1.engine.core import GREngineCore
-from vllm_gr.v1.engine.user_kv_init import init_user_kv_cache
 
 pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
 

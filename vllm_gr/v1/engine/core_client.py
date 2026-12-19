@@ -5,55 +5,62 @@ import logging
 import traceback
 import weakref
 from collections.abc import Callable
-from typing import Any
+from typing import Any, cast
 
 from vllm.config import VllmConfig
 from vllm.v1.engine import EngineCoreOutputs, EngineCoreRequest, EngineCoreRequestType
-from vllm.v1.engine.core_client import InprocClient
+from vllm.v1.engine.core_client import AsyncMPClient, InprocClient, SyncMPClient
 from vllm.v1.engine.exceptions import EngineDeadError
 from vllm.v1.executor import Executor
 
 from vllm_gr.v1.beam.batch_contracts import BeamBatchRequest
 from vllm_gr.v1.engine.core import GREngineCore
+from vllm_gr.v1.engine.protocol import GRRequestType
 
 logger = logging.getLogger(__name__)
 
+# vLLM 0.34 annotates _send_input with the native enum. Both MP clients
+# serialize only .value. Keep that version dependency local to the senders.
+_SUBMIT_FRAME = cast(EngineCoreRequestType, GRRequestType.SUBMIT_GR_SESSION)
 
-async def submit_gr_session_async(self, batch_request: BeamBatchRequest) -> None:
+
+async def async_mp_submit_gr_session(
+    client: AsyncMPClient, batch_request: BeamBatchRequest
+) -> None:
     """Submit the whole GR session once; Decode stages stay inside EngineCore."""
     requests = tuple(item.request for item in batch_request.items)
     if not requests:
         raise ValueError("GR batch session must not be empty")
     for request in requests:
-        request.client_index = self.client_index
-        if hasattr(self, "current_wave"):
-            request.current_wave = self.current_wave
-    ensure_stats_task = getattr(self, "_ensure_stats_update_task", None)
+        request.client_index = client.client_index
+        if hasattr(client, "current_wave"):
+            request.current_wave = client.current_wave
+    ensure_stats_task = getattr(client, "_ensure_stats_update_task", None)
     if ensure_stats_task is not None:
         ensure_stats_task()
     engine = None
-    if hasattr(self, "get_core_engine_for_request"):
-        engine = self.get_core_engine_for_request(requests[0])
-    to_await = self._send_input(EngineCoreRequestType.SUBMIT_GR_SESSION, batch_request, engine)
-    if hasattr(self, "first_req_send_socket") and not self.engines_running:
+    if hasattr(client, "get_core_engine_for_request"):
+        engine = client.get_core_engine_for_request(requests[0])
+    to_await = client._send_input(_SUBMIT_FRAME, batch_request, engine)
+    if hasattr(client, "first_req_send_socket") and not client.engines_running:
         import msgspec
 
-        await self.first_req_send_socket.send(msgspec.msgpack.encode(("FIRST_REQ", engine)))
+        await client.first_req_send_socket.send(msgspec.msgpack.encode(("FIRST_REQ", engine)))
     await to_await
-    self._ensure_output_queue_task()
+    client._ensure_output_queue_task()
 
 
-def sync_mp_submit_gr_session(self: Any, batch_request: BeamBatchRequest) -> None:
+def sync_mp_submit_gr_session(client: SyncMPClient, batch_request: BeamBatchRequest) -> None:
     requests = tuple(item.request for item in batch_request.items)
     if not requests:
         raise ValueError("GR batch session must not be empty")
     for request in requests:
-        request.client_index = getattr(self, "client_index", 0)
-        if hasattr(self, "current_wave"):
-            request.current_wave = self.current_wave
-    if getattr(self, "is_dp", False):
-        self.engines_running = True
-    self._send_input(EngineCoreRequestType.SUBMIT_GR_SESSION, batch_request)
+        request.client_index = getattr(client, "client_index", 0)
+        if hasattr(client, "current_wave"):
+            request.current_wave = client.current_wave
+    if getattr(client, "is_dp", False):
+        client.engines_running = True
+    client._send_input(_SUBMIT_FRAME, batch_request)
 
 
 def inproc_engine_failure(client: Any) -> BaseException | None:

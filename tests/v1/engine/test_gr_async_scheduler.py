@@ -27,6 +27,12 @@ from vllm.v1.engine import (
 from tests.helpers.beam_requests import make_batch_request, make_multi_batch_request
 from tests.helpers.gr_config import publish_test_limits
 from vllm_gr.config.models import UserKVConfig
+from vllm_gr.entrypoints.beam_search.client import (
+    abort_gr_session_async,
+    abort_gr_session_sync,
+    wait_gr_session_sync,
+)
+from vllm_gr.entrypoints.beam_search.protocol import SyncGRSessionHandle
 from vllm_gr.platforms.ascend.user_kv import AscendUserKVGraphPolicy
 from vllm_gr.user_kv import USER_KV_EXTRA_ARG, UserKVRef, history_token_digest
 from vllm_gr.v1.beam.batch_contracts import (
@@ -45,6 +51,7 @@ from vllm_gr.v1.beam.dispatch import (
     GRStageKind,
     GRWorkerResult,
 )
+from vllm_gr.v1.beam.result import read_terminal_result as _terminal_result
 from vllm_gr.v1.core.sched.beam_async_scheduler import (
     _admit_owner,
     _first_prefill_cache_pins,
@@ -73,21 +80,14 @@ from vllm_gr.v1.core.sched.gr_scheduler import (
     _sync_gr_sessions_after_native_finish,
 )
 from vllm_gr.v1.core.user_kv_cache import UserKVCache
-from vllm_gr.v1.engine.beam_session_client import (
-    SyncGRSessionHandle,
-    _terminal_result,
-    abort_gr_session_async,
-    abort_gr_session_sync,
-    wait_gr_session_sync,
-)
 from vllm_gr.v1.engine.core import GREngineCore
 from vllm_gr.v1.engine.core_client import (
-    submit_gr_session_async as submit_gr_session_to_core_async,
+    async_mp_submit_gr_session as submit_gr_session_to_core_async,
 )
 from vllm_gr.v1.engine.core_client import (
     sync_mp_submit_gr_session,
 )
-from vllm_gr.v1.engine.wire import register_engine_core_request_types
+from vllm_gr.v1.engine.core_proc import GREngineCoreProc
 
 
 class _RequestStub:
@@ -847,7 +847,9 @@ def test_backend_configuration_error_uses_request_error_channel() -> None:
         _handle_request_preproc_error=lambda native_request: errors.append(native_request),
     )
 
-    GREngineCore.submit_gr_session(engine, request)
+    core = object.__new__(GREngineCoreProc)
+    core.__dict__.update(vars(engine))
+    core.submit_gr_session(request)
 
     assert errors == [request.items[0].request]
 
@@ -861,10 +863,10 @@ def test_gr_submission_disables_native_stop_ownership() -> None:
     source.sampling_params.stop_token_ids = [2]
     added: list[Any] = []
 
-    def preprocess(owned: EngineCoreRequest) -> tuple[Request]:
+    def preprocess(owned: EngineCoreRequest) -> tuple[Request, int]:
         assert owned is not source
         assert owned.sampling_params is not source.sampling_params
-        return (Request.from_engine_core_request(owned, block_hasher=None),)
+        return (Request.from_engine_core_request(owned, block_hasher=None), 7)
 
     engine = SimpleNamespace(
         scheduler=SimpleNamespace(gr_trie_count=1, gr_batch_admission=lambda *_: nullcontext()),
@@ -877,15 +879,18 @@ def test_gr_submission_disables_native_stop_ownership() -> None:
         batch_queue=deque(maxlen=2),
         batch_queue_size=2,
         preprocess_add_request=preprocess,
-        add_request=lambda processed: added.append(processed),
+        add_request=lambda processed, wave: added.append((processed, wave)),
     )
     publish_test_limits(engine.vllm_config, "cuda")
 
-    GREngineCore.submit_gr_session(engine, request)
+    core = object.__new__(GREngineCore)
+    core.__dict__.update(vars(engine))
+    core.submit_gr_session(request)
 
     assert len(added) == 1
-    assert added[0].sampling_params.ignore_eos
-    assert added[0].sampling_params.stop_token_ids == []
+    assert added[0][1] == 7
+    assert added[0][0].sampling_params.ignore_eos
+    assert added[0][0].sampling_params.stop_token_ids == []
     assert source.sampling_params.stop_token_ids == [2]
 
 
@@ -1078,7 +1083,6 @@ def test_sync_wait_uses_the_native_external_output_id() -> None:
 
 
 def test_sync_mp_submit_defaults_the_missing_client_index() -> None:
-    register_engine_core_request_types()
     request = make_batch_request()
     sent = []
     client = SimpleNamespace(
@@ -1094,7 +1098,6 @@ def test_sync_mp_submit_defaults_the_missing_client_index() -> None:
 
 
 def test_async_dp_submit_starts_stats_task_before_first_request() -> None:
-    register_engine_core_request_types()
     request = make_batch_request()
     events: list[tuple[Any, ...]] = []
 

@@ -705,7 +705,7 @@ def test_invalid_trie_uses_core_admission_and_service_recovers(
     trie_count: int, method: str, device: str
 ) -> None:
     from vllm_gr.config import GRConfig
-    from vllm_gr.v1.engine.core import _validate_gr_submission
+    from vllm_gr.v1.beam.request_processor import BeamRequestProcessor
 
     async def run() -> None:
         async with connection() as (stub, backend, submitted, servicer):
@@ -720,7 +720,9 @@ def test_invalid_trie_uses_core_admission_and_service_recovers(
 
             async def submit(request: Any) -> Any:
                 # Exercise the real Core admission boundary against the loaded count.
-                _validate_gr_submission(core, request)
+                BeamRequestProcessor(core.vllm_config, Mock()).validate_request(
+                    request, core.scheduler.gr_trie_count
+                )
                 return await original_submit(request)
 
             backend.submit_gr_session = submit
@@ -759,11 +761,11 @@ def test_mixed_batch_queue_rejection_is_atomic_and_service_recovers(
     from vllm.v1.engine.output_processor import OutputProcessor
 
     from tests.v1.engine.test_gr_admission_queue import enqueue_gr_batch, worker_receipt
-    from vllm_gr.v1.beam.dispatch import GR_BATCH_RESULT_ATTR
-    from vllm_gr.v1.engine.beam_session_client import (
+    from vllm_gr.entrypoints.beam_search.client import (
         submit_gr_session_async,
         wait_gr_session_async,
     )
+    from vllm_gr.v1.beam.dispatch import GR_BATCH_RESULT_ATTR
 
     core = grpc_admission_core
     import torch

@@ -35,9 +35,10 @@ def process_input_sockets(
     from vllm.v1.engine import EngineCoreRequest
     from vllm.v1.fault_tolerance.engine_core_sentinel import FT_UTILITY_METHOD
 
-    from vllm_gr.v1.engine.codec import (
+    from vllm_gr.v1.engine.protocol import (
         build_engine_core_decoders,
         decode_engine_core_payload,
+        decode_request_type,
     )
 
     self._gr_input_thread = threading.current_thread()
@@ -86,7 +87,7 @@ def process_input_sockets(
                 if type_frame.buffer == b"READY":
                     assert input_socket == coord_socket
                     continue
-                request_type = EngineCoreRequestType(bytes(type_frame.buffer))
+                request_type = decode_request_type(bytes(type_frame.buffer))
                 decoded_payload = decode_engine_core_payload(
                     decoders,
                     request_type,

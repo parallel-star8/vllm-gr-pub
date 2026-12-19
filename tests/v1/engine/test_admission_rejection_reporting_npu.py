@@ -15,7 +15,7 @@ from unittest.mock import Mock
 
 import pytest
 from vllm.sampling_params import SamplingParams
-from vllm.v1.engine import EngineCoreRequest, EngineCoreRequestType, FinishReason
+from vllm.v1.engine import EngineCoreRequest, FinishReason
 from vllm.v1.engine.core import EngineShutdownState
 
 from vllm_gr.config import (
@@ -37,16 +37,11 @@ from vllm_gr.v1.beam.batch_contracts import (
     GRAdmissionError,
     admission_rejection,
 )
+from vllm_gr.v1.engine.core import GREngineCore
 from vllm_gr.v1.engine.core_proc import GREngineCoreProc
-from vllm_gr.v1.engine.wire import register_engine_core_request_types
+from vllm_gr.v1.engine.protocol import GRRequestType
 
 REASON = "NPU unconstrained beam_search requires candidate_width to match each stage's beam width"
-
-
-@pytest.fixture(scope="module", autouse=True)
-def _register_gr_request_types() -> None:
-    # These tests bypass normal EngineCore startup, so initialize their wire ABI explicitly.
-    register_engine_core_request_types()
 
 
 def _config(
@@ -125,12 +120,12 @@ def _request(
     )
 
 
-def _core(config: Any) -> Any:
+def _core(config: Any, *, inproc: bool = False) -> Any:
     # Retain upstream's actual preprocessing ERROR implementation and its
     # output encoder. No model, native request or Worker allocation is needed.
     from vllm_gr.v1.beam.admission import engine_request_validator
 
-    core: Any = object.__new__(GREngineCoreProc)
+    core: Any = object.__new__(GREngineCore if inproc else GREngineCoreProc)
     core.vllm_config = config
     core.batch_queue = deque(maxlen=2)
     core.batch_queue_size = 2
@@ -154,10 +149,13 @@ def _core(config: Any) -> Any:
                 sampling_params=request.sampling_params,
                 abort_immediately=False,
             ),
+            0,
         )
     )
     core.add_request = Mock()
-    core._handle_request_preproc_error = Mock(wraps=core._handle_request_preproc_error)
+    core._handle_request_preproc_error = Mock(
+        wraps=getattr(core, "_handle_request_preproc_error", None)
+    )
     return core
 
 
@@ -165,7 +163,7 @@ def _dispatch(core: Any, request: BeamBatchRequest, path: str) -> None:
     if path == "submit":
         core.submit_gr_session(request)
     else:
-        core._handle_client_request(EngineCoreRequestType.SUBMIT_GR_SESSION, request)
+        core._handle_client_request(GRRequestType.SUBMIT_GR_SESSION, request)
     assert core.input_queue.empty()
 
 
@@ -223,8 +221,7 @@ def test_npu_width_refusal_preserves_reason_without_preprocessing(
 
 
 def test_inproc_npu_width_refusal_raises_admission_error() -> None:
-    core = _core(_config())
-    del core.output_queue
+    core = _core(_config(), inproc=True)
     request = _request()
     with pytest.raises(GRAdmissionError, match="candidate_width.*beam width") as caught:
         core.submit_gr_session(request)
@@ -240,8 +237,7 @@ def test_native_dynamic_candidate_capacity(monkeypatch: pytest.MonkeyPatch, cata
     from vllm_gr.v1.beam.admission import engine_request_validator
 
     config = _config(catalog=catalog, capacity=8)
-    core = _core(config)
-    del core.output_queue
+    core = _core(config, inproc=True)
     monkeypatch.setattr("vllm_gr.platforms.get_current_gr_platform", AscendGRPlatform)
     core._gr_validate_platform_request = engine_request_validator(config)
     widths = (2, 4, 2)
@@ -260,11 +256,10 @@ def test_native_dynamic_candidate_capacity(monkeypatch: pytest.MonkeyPatch, cata
 @pytest.mark.parametrize("path", ["submit", "socket", "inproc"])
 @pytest.mark.parametrize("sid", [False, True])
 def test_catalog_free_per_parent_refusal_preserves_reason_and_owner(path: str, sid: bool) -> None:
-    core = _core(_config(sid=sid))
+    core = _core(_config(sid=sid), inproc=path == "inproc")
     request = _request(None, None, per_parent=(4, 2, 1))
     reason = "NPU per_parent_beam_widths requires an enabled canonical NPU constraint table"
     if path == "inproc":
-        del core.output_queue
         with pytest.raises(
             GRAdmissionError, match="per_parent_beam_widths.*canonical NPU"
         ) as caught:
@@ -293,7 +288,7 @@ def test_catalog_free_per_parent_refusal_preserves_reason_and_owner(path: str, s
 def test_constrained_per_parent_capacity_refusal_precedes_allocation_and_recovers(
     path: str, capacity: int, overflow: int, overflow_stages: str
 ) -> None:
-    core = _core(_config(catalog=True, capacity=capacity))
+    core = _core(_config(catalog=True, capacity=capacity), inproc=path == "inproc")
     # The first step must produce the initial retained width. Keep that
     # independent shared invariant valid while exceeding the table later.
     schedules = {
@@ -304,7 +299,6 @@ def test_constrained_per_parent_capacity_refusal_precedes_allocation_and_recover
     request = _request(None, None, per_parent=schedules[overflow_stages])
     reason = f"NPU per_parent_beam_widths exceeds constraint_table.max_top_k={capacity}"
     if path == "inproc":
-        del core.output_queue
         with pytest.raises(GRAdmissionError, match="per_parent_beam_widths.*max_top_k") as caught:
             core.submit_gr_session(request)
         assert str(caught.value) == reason
@@ -385,14 +379,13 @@ def test_supported_admission_paths_are_preserved(path: str, mode: str) -> None:
 def test_unrepresentable_npu_temperature_is_an_admission_rejection(
     path: str, temperature: float
 ) -> None:
-    core = _core(_config())
+    core = _core(_config(), inproc=path == "inproc")
     request = _request(4, (4, 4, 4), temperature)
     reason = (
         "NPU unconstrained beam_search requires positive temperature "
         "to be representable as a finite nonzero float32 value"
     )
     if path == "inproc":
-        del core.output_queue
         with pytest.raises(GRAdmissionError, match="temperature.*float32") as caught:
             core.submit_gr_session(request)
         assert str(caught.value) == reason

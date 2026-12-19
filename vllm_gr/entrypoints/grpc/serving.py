@@ -25,6 +25,8 @@ from vllm_gr.sampling_params import BeamSearchParams
 from vllm_gr.v1.beam.admission import (
     beam_limits,
     validate_gr_device_config,
+    validate_gr_generation_budget,
+    validate_gr_request,
 )
 from vllm_gr.v1.beam.batch_contracts import (
     ADMISSION_REJECTED_CODE,
@@ -37,10 +39,6 @@ from vllm_gr.v1.beam.batch_contracts import (
     BeamOutputOptions,
     BeamSequenceColumns,
     sequence_columns,
-)
-from vllm_gr.v1.engine.beam_admission import (
-    validate_gr_generation_budget,
-    validate_gr_request,
 )
 
 from .generated import vllm_engine_pb2 as pb

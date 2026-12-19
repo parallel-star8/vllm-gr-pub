@@ -13,7 +13,7 @@ import pytest
 from tests.helpers.worker_readiness import config, worker_with_attention
 from vllm_gr.config import GRConfig
 from vllm_gr.v1.attention.backends.beam_attn import BeamAttentionBackend
-from vllm_gr.v1.engine import worker_readiness as readiness
+from vllm_gr.v1.engine import startup as readiness
 
 pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
 

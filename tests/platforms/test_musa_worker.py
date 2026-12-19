@@ -38,7 +38,7 @@ class NativeWorker:
 
 for name, attributes in (
     ("vllm_musa.worker", {"MTGPUWorker": NativeWorker}),
-    ("vllm_gr.v1.engine.worker_readiness", {"worker_backend_readiness": None}),
+    ("vllm_gr.v1.worker.readiness", {"worker_backend_readiness": None}),
     ("vllm_gr.v1.worker.gr_context", {"get_beam_graph_runtime_stats": None}),
     ("vllm_gr.v1.worker.gr_gc", {"freeze_gc_after_warmup": None}),
     ("vllm_gr.v1.worker.hot_update", {"reload_trie": None}),

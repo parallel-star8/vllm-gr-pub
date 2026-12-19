@@ -141,7 +141,7 @@ def patch_admission_rejection_reporting():
     from vllm.entrypoints.generate.base.serving import GenerateBaseServing
     from vllm.exceptions import VLLMValidationError
 
-    from vllm_gr.v1.engine.output_processor import (
+    from vllm_gr.v1.engine.compat.output_processor import (
         _CLIENT_REQUEST_ID,
         take_admission_rejection,
     )
@@ -190,7 +190,7 @@ def patch_client_request_id():
     from vllm.entrypoints.serve.engine.serving import BaseServing
     from vllm.v1.engine.output_processor import OutputProcessor
 
-    from vllm_gr.v1.engine.output_processor import (
+    from vllm_gr.v1.engine.compat.output_processor import (
         _CLIENT_REQUEST_ID,
         remember_client_request_id,
     )
@@ -266,7 +266,7 @@ def patch_batch_and_fork() -> None:
 
 def patch_engine_core_process_entrypoint() -> None:
     """Compatibility entry point for installing the spawned EngineCore wrapper."""
-    from vllm_gr.v1.engine.engine_core_patch import (
+    from vllm_gr.v1.engine.compat.creation import (
         patch_engine_core_process_entrypoint as install_core_entrypoint,
     )
 

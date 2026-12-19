@@ -19,7 +19,7 @@ from vllm.v1.engine import core as native
 from vllm_gr.config import GRAttentionBackend, GRConfig
 from vllm_gr.platforms.interface import GRPlatform
 from vllm_gr.v1.engine import core_proc
-from vllm_gr.v1.engine import engine_core_patch as entry
+from vllm_gr.v1.engine.compat import creation as entry
 
 pytestmark = [pytest.mark.cpu_test, pytest.mark.l2]
 

@@ -4,10 +4,10 @@
 
 from vllm.v1.worker.gpu_worker import Worker
 
-from vllm_gr.v1.engine.worker_readiness import worker_backend_readiness
 from vllm_gr.v1.worker.gr_context import get_beam_graph_runtime_stats
 from vllm_gr.v1.worker.gr_gc import freeze_gc_after_warmup
 from vllm_gr.v1.worker.hot_update import reload_trie
+from vllm_gr.v1.worker.readiness import worker_backend_readiness
 
 
 class CudaGRWorker(Worker):

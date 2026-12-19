@@ -32,8 +32,8 @@ from vllm_gr.v1.beam.batch_contracts import (
     admission_rejected,
     admission_rejection,
 )
-from vllm_gr.v1.engine import output_processor
-from vllm_gr.v1.engine.output_processor import (
+from vllm_gr.v1.engine.compat import output_processor
+from vllm_gr.v1.engine.compat.output_processor import (
     make_patched_process_outputs,
     note_admission_rejections,
     take_admission_rejection,

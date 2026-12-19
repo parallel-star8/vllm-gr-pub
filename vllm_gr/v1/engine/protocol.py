@@ -6,12 +6,32 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from enum import Enum
 from typing import Any
 
 from vllm.v1.engine import EngineCoreRequest, EngineCoreRequestType
 from vllm.v1.serial_utils import MsgpackDecoder
 
 from vllm_gr.v1.beam.batch_contracts import BeamBatchRequest
+
+
+class GRRequestType(Enum):
+    SUBMIT_GR_SESSION = b"\x0a"
+
+
+def decode_request_type(value: bytes) -> EngineCoreRequestType | GRRequestType:
+    if value == GRRequestType.SUBMIT_GR_SESSION.value:
+        return GRRequestType.SUBMIT_GR_SESSION
+    return EngineCoreRequestType(value)
+
+
+def validate_gr_wire_values() -> str | None:
+    # 06..09 are retired messages. Never reinterpret them after an upgrade.
+    reserved = {b"\x06", b"\x07", b"\x08", b"\x09", GRRequestType.SUBMIT_GR_SESSION.value}
+    for kind in EngineCoreRequestType:
+        if kind.value in reserved:
+            return f"Upstream {kind.name} conflicts with reserved GR byte {kind.value!r}"
+    return None
 
 
 @dataclass(frozen=True)
@@ -33,13 +53,13 @@ def build_engine_core_decoders(oob_tensor_provider: Any) -> EngineCoreDecoders:
 
 def decode_engine_core_payload(
     decoders: EngineCoreDecoders,
-    request_type: EngineCoreRequestType,
+    request_type: EngineCoreRequestType | GRRequestType,
     data_frames: Any,
 ) -> Any:
     """Decode payload frames using the schema selected by request type."""
     if request_type == EngineCoreRequestType.ADD:
         decoder = decoders.add_request
-    elif request_type == EngineCoreRequestType.SUBMIT_GR_SESSION:
+    elif request_type == GRRequestType.SUBMIT_GR_SESSION:
         decoder = decoders.submit_gr_session
     else:
         decoder = decoders.generic

@@ -17,12 +17,12 @@ from vllm.v1.core import kv_cache_utils
 from vllm.v1.engine.core import EngineCore
 
 from tests.helpers.beam_requests import make_batch_request
-from vllm_gr.v1.engine.core import GREngineCore
-from vllm_gr.v1.engine.prompt_hash_memo import (
+from vllm_gr.v1.core.prompt_hash_memo import (
     _entry_charge,
     _PromptHashMemo,
     preprocess_gr_prompt,
 )
+from vllm_gr.v1.engine.core import GREngineCore
 
 pytestmark = [pytest.mark.l1, pytest.mark.cpu_test]
 
@@ -33,6 +33,8 @@ _SEED = b"a" * 32
 class _Core:
     """Preprocessing and hashing remain native."""
 
+    beam_processor = GREngineCore.beam_processor
+    _prepare_gr_batch = GREngineCore._prepare_gr_batch
     scheduler = SimpleNamespace(gr_trie_count=1, gr_batch_admission=lambda *_: nullcontext())
 
     def __init__(self) -> None:
@@ -266,7 +268,7 @@ def test_gr_admission_keeps_native_preprocessing_and_wire_request_ownership(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from vllm_gr.config import execution
-    from vllm_gr.v1.engine import beam_admission
+    from vllm_gr.v1.beam import admission as beam_admission
 
     core = _core(monkeypatch)
     monkeypatch.setattr(execution, "require_beam_config", Mock())

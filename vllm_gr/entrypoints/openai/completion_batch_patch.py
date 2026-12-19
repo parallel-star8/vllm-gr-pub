@@ -36,9 +36,9 @@ from vllm_gr.v1.beam.admission import (
     active_sequence_limit,
     beam_limits,
     decode_budget_error,
+    validate_gr_batch_size,
 )
 from vllm_gr.v1.beam.batch_contracts import SUPPORTED_BEAM_BATCH_SIZES
-from vllm_gr.v1.engine.beam_admission import validate_gr_batch_size
 
 if TYPE_CHECKING:
     from fastapi import Request

@@ -542,12 +542,6 @@ def test_inproc_step_failure_reaches_the_caller_with_its_cause() -> None:
     from vllm.v1.engine.exceptions import EngineDeadError
 
     from tests.helpers.beam_requests import make_batch_request
-    from vllm_gr.v1.engine.beam_session_client import (
-        abort_gr_session_sync,
-        release_gr_session_sync,
-        submit_gr_session_sync,
-        wait_gr_session_sync,
-    )
     from vllm_gr.v1.engine.core_client import GRInprocClient
 
     oom = RuntimeError("CUDA out of memory (test)")
@@ -580,11 +574,6 @@ def test_inproc_step_failure_reaches_the_caller_with_its_cause() -> None:
         ),
     )
     engine.step = lambda: core_client.get_output().outputs
-    engine.submit_gr_session = lambda request: submit_gr_session_sync(engine, request)
-    engine.wait_gr_session = lambda sid, handle: wait_gr_session_sync(engine, sid, handle)
-    engine.abort_gr_session = lambda sid: abort_gr_session_sync(engine, sid)
-    engine.release_gr_session = lambda sid: release_gr_session_sync(engine, sid)
-
     frontend = BeamSearchClient(SimpleNamespace(llm_engine=engine))
     frontend.prepare_request = lambda call: make_batch_request()
     with pytest.raises(EngineDeadError) as raised:

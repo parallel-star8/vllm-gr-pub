@@ -66,7 +66,7 @@ def test_ascend_v2_attention_report_preserves_class_paths() -> None:
     pytest.importorskip("vllm_ascend", reason="Ascend runtime is not installed")
     from tests.helpers.worker_readiness import config, worker_with_attention
     from vllm_gr.v1.attention.backends.ascend_v2 import AscendBeamAttentionBackend
-    from vllm_gr.v1.engine import worker_readiness as readiness
+    from vllm_gr.v1.engine import startup as readiness
 
     value = config()
     instance = worker_with_attention(value, AscendBeamAttentionBackend)

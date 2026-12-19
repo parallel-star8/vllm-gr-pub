@@ -45,7 +45,7 @@ def test_flat_logprobs_patch_preserves_offsets_and_optional_columns(
 ) -> None:
     from vllm.logprobs import FlatLogprobs
 
-    from vllm_gr.v1.engine.logprobs_patch import (
+    from vllm_gr.v1.engine.compat.logprobs import (
         patch_flat_logprobs,
         validate_flat_logprobs_patch,
     )
@@ -210,7 +210,7 @@ def test_engine_core_child_uses_minimal_authoritative_initialization_path(
     import vllm_gr.patch as runtime_patch
     from vllm_gr import platforms
     from vllm_gr.platforms.interface import GRPlatform
-    from vllm_gr.v1.engine import engine_core_patch
+    from vllm_gr.v1.engine.compat import creation as engine_core_patch
 
     calls: list[str] = []
 
@@ -252,7 +252,7 @@ def test_engine_core_child_prepares_vendor_delegate_before_capture(
 
     import vllm_gr.patch as runtime_patch
     from vllm_gr import platforms
-    from vllm_gr.v1.engine import engine_core_patch
+    from vllm_gr.v1.engine.compat import creation as engine_core_patch
 
     calls: list[str] = []
 
@@ -302,7 +302,7 @@ def test_engine_core_child_preserves_outer_plugin_wrapper(
 
     import vllm_gr.patch as runtime_patch
     from vllm_gr import platforms
-    from vllm_gr.v1.engine import engine_core_patch
+    from vllm_gr.v1.engine.compat import creation as engine_core_patch
 
     calls: list[str] = []
 
@@ -413,6 +413,42 @@ def test_engine_patch_plan_keeps_native_scheduler_classes_unchanged() -> None:
         assert getattr(cls, name) is method, f"{cls.__name__}.{name}"
 
 
+@pytest.mark.l1  # type: ignore[misc]
+def test_session_hooks_leave_upstream_session_api_untouched() -> None:
+    from vllm.v1.engine import EngineCoreRequestType
+    from vllm.v1.engine.async_llm import AsyncLLM
+    from vllm.v1.engine.core_client import AsyncMPClient, SyncMPClient
+    from vllm.v1.engine.llm_engine import LLMEngine
+
+    from vllm_gr.patch import install_engine_session_hooks
+
+    members = dict(EngineCoreRequestType.__members__)
+    for _ in range(2):
+        install_engine_session_hooks()
+        for cls in (LLMEngine, AsyncLLM):
+            for operation in ("submit", "wait", "abort", "release"):
+                assert not hasattr(cls, f"{operation}_gr_session")
+        assert not hasattr(SyncMPClient, "submit_gr_session")
+        assert not hasattr(AsyncMPClient, "submit_gr_session_async")
+        assert EngineCoreRequestType.__members__ == members
+        assert "SUBMIT_GR_SESSION" not in members
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize("value", [b"\x06", b"\x0a"])  # type: ignore[misc]
+def test_gr_wire_collision_stops_core_startup(
+    monkeypatch: pytest.MonkeyPatch, value: bytes
+) -> None:
+    from enum import Enum
+
+    from vllm_gr.v1.engine import protocol
+    from vllm_gr.v1.engine.compat.creation import check_engine_core_requests
+
+    monkeypatch.setattr(protocol, "EngineCoreRequestType", Enum("Future", {"NEW": value}))
+    with pytest.raises(RuntimeError, match="conflicts with reserved GR byte"):
+        check_engine_core_requests()
+
+
 def test_npu_spawn_patch_wraps_upstream_force_spawn_and_both_bindings(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -483,8 +519,6 @@ def test_npu_spawn_patch_forces_spawn_only_when_npu_initialized(
 @pytest.mark.parametrize(
     ("class_name", "method_name"),
     [
-        ("AsyncMPClient", "submit_gr_session_async"),
-        ("SyncMPClient", "submit_gr_session"),
         ("EngineCoreClient", "make_client"),
     ],
 )  # type: ignore[misc]
@@ -493,7 +527,7 @@ def test_client_validator_rejects_missing_client_patch(
 ) -> None:
     from vllm.v1.engine import core_client
 
-    from vllm_gr.v1.engine.core_client_patch import (
+    from vllm_gr.v1.engine.compat.creation import (
         apply_engine_client_patches,
         validate_engine_clients_patch,
     )
@@ -501,13 +535,12 @@ def test_client_validator_rejects_missing_client_patch(
     apply_engine_client_patches()
     assert validate_engine_clients_patch() is None
     monkeypatch.delattr(getattr(core_client, class_name), method_name)
-    assert validate_engine_clients_patch() == "EngineCore client methods are not fully installed"
+    assert validate_engine_clients_patch() == "GR client factory is not installed"
 
 
 @pytest.mark.parametrize(
     ("class_name", "method_name"),
     [
-        ("AsyncLLM", "submit_gr_session"),
         ("AsyncLLM", "_add_request"),
         ("LLMEngine", "add_request"),
     ],
@@ -518,7 +551,7 @@ def test_async_llm_validator_rejects_missing_merged_submission(
     from vllm.v1.engine.async_llm import AsyncLLM
     from vllm.v1.engine.llm_engine import LLMEngine
 
-    from vllm_gr.v1.engine.core_client_patch import (
+    from vllm_gr.v1.engine.compat.frontend import (
         apply_async_llm_patches,
         validate_async_llm_patch,
     )

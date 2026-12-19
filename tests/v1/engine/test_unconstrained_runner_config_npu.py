@@ -27,7 +27,7 @@ from vllm_gr.config import (
     GRConfig,
     gr_config_to_mapping,
 )
-from vllm_gr.v1.engine.beam_admission import validate_gr_device_config
+from vllm_gr.v1.beam.admission import validate_gr_device_config
 
 
 def _gr_config(mode: str) -> GRConfig:
@@ -183,7 +183,7 @@ def test_npu_v2_accepts_request_before_native_preprocessing(mode: str) -> None:
 def test_native_npu_admission_rejects_candidate_width_before_preprocessing(
     mode: str, candidate_width: int, dynamic_beam_widths: tuple[int, ...] | None
 ) -> None:
-    from vllm_gr.v1.engine.beam_admission import validate_gr_request
+    from vllm_gr.v1.beam.admission import validate_gr_request
     from vllm_gr.v1.engine.core import GREngineCore
 
     config = _host("npu", False)
@@ -202,7 +202,9 @@ def test_native_npu_admission_rejects_candidate_width_before_preprocessing(
     )
 
     with pytest.raises(ValueError, match="candidate_width.*beam width"):
-        GREngineCore.submit_gr_session(core, request)
+        engine = object.__new__(GREngineCore)
+        engine.__dict__.update(vars(core))
+        engine.submit_gr_session(request)
 
     core.preprocess_add_request.assert_not_called()
     core.add_request.assert_not_called()

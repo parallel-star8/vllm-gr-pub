@@ -17,6 +17,10 @@ from vllm.v1.request import Request
 
 from vllm_gr.config.execution import validate_gr_execution_config
 from vllm_gr.user_kv import USER_KV_EXTRA_ARG
+from vllm_gr.v1.beam.admission import (
+    validate_gr_device_config,
+    validate_gr_request,
+)
 from vllm_gr.v1.beam.batch_contracts import (
     ADMISSION_REJECTED_CODE,
     PREFILL_BUDGET_EXCEEDED_CODE,
@@ -47,10 +51,6 @@ from vllm_gr.v1.core.sched.beam_session import (
     GRStageCompletion,
 )
 from vllm_gr.v1.core.user_kv_cache import get_user_kv_cache
-from vllm_gr.v1.engine.beam_admission import (
-    validate_gr_device_config,
-    validate_gr_request,
-)
 
 if TYPE_CHECKING:
     from vllm_gr.v1.core.user_kv_cache import UserKVCache

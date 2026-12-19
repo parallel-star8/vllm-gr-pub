@@ -14,11 +14,11 @@ from vllm.v1.engine.core_client import EngineCoreClient, InprocClient
 
 from vllm_gr.config import GRAttentionBackend, GRConfig
 from vllm_gr.v1.engine import core_client
-from vllm_gr.v1.engine.core_client import GRInprocClient
-from vllm_gr.v1.engine.core_client_patch import (
+from vllm_gr.v1.engine.compat.creation import (
     apply_engine_client_patches,
     validate_engine_clients_patch,
 )
+from vllm_gr.v1.engine.core_client import GRInprocClient
 
 pytestmark = [pytest.mark.cpu_test, pytest.mark.l2]
 

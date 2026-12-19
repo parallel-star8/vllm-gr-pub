@@ -18,8 +18,8 @@ pytest.importorskip("vllm")
 from vllm.v1.engine.core_client import EngineCoreClient, InprocClient  # noqa: E402
 from vllm.v1.engine.exceptions import EngineDeadError  # noqa: E402
 
+from vllm_gr.v1.engine.compat.creation import apply_engine_client_patches
 from vllm_gr.v1.engine.core_client import GRInprocClient, inproc_engine_failure
-from vllm_gr.v1.engine.core_client_patch import apply_engine_client_patches
 
 
 class _FakeCore:
@@ -210,7 +210,7 @@ def _dead_mp_client() -> Any:
 @pytest.mark.parametrize("make_core", [_dead_inproc_client, _dead_mp_client])  # type: ignore[misc]
 def test_a_rejected_submission_leaves_no_frontend_state(make_core: Any) -> None:
     from tests.helpers.beam_requests import make_batch_request
-    from vllm_gr.v1.engine.beam_session_client import submit_gr_session_sync
+    from vllm_gr.entrypoints.beam_search.client import submit_gr_session_sync
 
     engine, states = _frontend_engine(make_core())
     for _ in range(3):
@@ -221,7 +221,7 @@ def test_a_rejected_submission_leaves_no_frontend_state(make_core: Any) -> None:
 
 def test_a_rejected_async_submission_leaves_no_frontend_state() -> None:
     from tests.helpers.beam_requests import make_batch_request
-    from vllm_gr.v1.engine.beam_session_client import submit_gr_session_async
+    from vllm_gr.entrypoints.beam_search.client import submit_gr_session_async
 
     async def dead(batch_request: Any) -> None:
         raise EngineDeadError()
@@ -245,8 +245,8 @@ def test_async_beam_queue_admission_counts_all_members(monkeypatch: pytest.Monke
     from vllm.v1.engine.output_processor import OutputProcessor
 
     from tests.helpers.beam_requests import make_multi_batch_request
-    from vllm_gr.v1.engine.beam_session_client import submit_gr_session_async
-    from vllm_gr.v1.engine.output_processor import install_beam_queue_accounting
+    from vllm_gr.entrypoints.beam_search.client import submit_gr_session_async
+    from vllm_gr.v1.engine.compat.output_processor import install_beam_queue_accounting
 
     for method in (
         "get_num_unfinished_requests",
@@ -383,7 +383,7 @@ def _dead_mp_core() -> Any:
 def test_ordinary_requests_to_a_dead_engine_leave_no_frontend_state(make_core: Any, n: int) -> None:
     from vllm.v1.engine.llm_engine import LLMEngine
 
-    from vllm_gr.v1.engine.core_client_patch import apply_async_llm_patches
+    from vllm_gr.v1.engine.compat.frontend import apply_async_llm_patches
 
     apply_async_llm_patches()
     engine = object.__new__(LLMEngine)
@@ -402,7 +402,7 @@ def test_ordinary_requests_to_a_dead_engine_leave_no_frontend_state(make_core: A
 def test_ordinary_async_requests_to_a_dead_engine_leave_no_frontend_state() -> None:
     from vllm.v1.engine.async_llm import AsyncLLM
 
-    from vllm_gr.v1.engine.core_client_patch import apply_async_llm_patches
+    from vllm_gr.v1.engine.compat.frontend import apply_async_llm_patches
 
     apply_async_llm_patches()
     engine = object.__new__(AsyncLLM)
@@ -431,7 +431,7 @@ def test_frontend_rollback_on_admission_error(admission: bool) -> None:
     from vllm.v1.engine.llm_engine import LLMEngine
 
     from vllm_gr.v1.beam.batch_contracts import GRAdmissionError
-    from vllm_gr.v1.engine.core_client_patch import apply_async_llm_patches
+    from vllm_gr.v1.engine.compat.frontend import apply_async_llm_patches
 
     def reject(request: Any) -> None:
         if admission:

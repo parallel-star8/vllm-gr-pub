@@ -30,7 +30,6 @@ CORE_PATCH_IDS = (
     "GR-PATCH-004",
     "GR-PATCH-005",
     "GR-PATCH-007",
-    "GR-PATCH-008",
     "GR-PATCH-009",
     "GR-PATCH-010",
     "GR-PATCH-015",
@@ -102,30 +101,32 @@ def _module_patch(name: str, module_name: str, installer: str, validator: str) -
 
 def install_engine_session_hooks() -> None:
     """Install session transport for the frontend, in-process Core, and spawned Core."""
-    from vllm_gr.v1.engine.core_client_patch import apply_gr_session_patches
-    from vllm_gr.v1.engine.engine_core_patch import patch_engine_core_process_entrypoint
+    from vllm_gr.v1.engine.compat.creation import (
+        apply_engine_client_patches,
+        patch_engine_core_process_entrypoint,
+    )
+    from vllm_gr.v1.engine.compat.frontend import apply_async_llm_patches
 
-    apply_gr_session_patches()
+    apply_engine_client_patches()
+    apply_async_llm_patches()
     patch_engine_core_process_entrypoint()
 
 
 def _validate_engine_session_hooks() -> str | None:
     """Verify every target mutated by the grouped Beam engine installer."""
 
-    from vllm_gr.v1.engine.core_client_patch import (
-        validate_async_llm_patch,
+    from vllm_gr.v1.engine.compat.creation import (
         validate_engine_clients_patch,
-    )
-    from vllm_gr.v1.engine.engine_core_patch import (
         validate_engine_core_entrypoint_patch,
         validate_engine_core_request_patch,
     )
-    from vllm_gr.v1.engine.wire import validate_request_types_patch
+    from vllm_gr.v1.engine.compat.frontend import validate_async_llm_patch
+    from vllm_gr.v1.engine.protocol import validate_gr_wire_values
 
     failures = tuple(
         detail
         for detail in (
-            validate_request_types_patch(),
+            validate_gr_wire_values(),
             validate_engine_clients_patch(),
             validate_async_llm_patch(),
             validate_engine_core_entrypoint_patch(),
@@ -142,7 +143,7 @@ def _required_beam_patches() -> tuple[BeamPatch, ...]:
     return (
         _module_patch(
             "flat_logprobs",
-            "vllm_gr.v1.engine.logprobs_patch",
+            "vllm_gr.v1.engine.compat.logprobs",
             "patch_flat_logprobs",
             "validate_flat_logprobs_patch",
         ),
@@ -178,8 +179,8 @@ def _engine_core_beam_patches() -> tuple[BeamPatch, ...]:
     return (
         _module_patch(
             "engine_core_requests",
-            "vllm_gr.v1.engine.engine_core_patch",
-            "register_engine_core_request_types",
+            "vllm_gr.v1.engine.compat.creation",
+            "check_engine_core_requests",
             "validate_engine_core_request_group",
         ),
     )

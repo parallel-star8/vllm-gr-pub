@@ -55,11 +55,11 @@ patches:
 - id: GR-PATCH-003
   scope: core
   backend_id: null
-  owner: vllm_gr/v1/engine/logprobs_patch.py
-  installer: vllm_gr.v1.engine.logprobs_patch.patch_flat_logprobs
+  owner: vllm_gr/v1/engine/compat/logprobs.py
+  installer: vllm_gr.v1.engine.compat.logprobs.patch_flat_logprobs
   activation: the required frontend patch plan detects the method is not installed
   validator_or_test:
-  - vllm_gr.v1.engine.logprobs_patch.validate_flat_logprobs_patch
+  - vllm_gr.v1.engine.compat.logprobs.validate_flat_logprobs_patch
   - tests/patch/test_patch_initialization.py::test_flat_logprobs_patch_preserves_offsets_and_optional_columns
   process_roles:
   - offline_frontend
@@ -115,9 +115,9 @@ patches:
 - id: GR-PATCH-007
   scope: core
   backend_id: null
-  owner: vllm_gr/v1/engine/core_client.py, core_client_patch.py, beam_session_client.py, and output_processor.py
+  owner: vllm_gr/v1/engine/compat/creation.py, compat/frontend.py and compat/output_processor.py
   installer: vllm_gr.patch.install_engine_session_hooks
-  activation: the required frontend patch plan detects grouped Beam client methods are incomplete
+  activation: the frontend requires in-process creation, native rollback and queue accounting
   validator_or_test:
   - vllm_gr.patch._validate_engine_session_hooks
   - tests/v1/beam/test_beam_request_unit.py
@@ -130,33 +130,17 @@ patches:
   process_roles:
   - main
   - api_server
-  target: EngineCoreClient.make_client, multiprocess Beam submission, AsyncLLM, and OutputProcessor queue counts, finish, and abort methods
+  target: EngineCoreClient.make_client, LLMEngine.add_request, AsyncLLM._add_request and OutputProcessor routing and queue accounting
   risk: critical
   contract: null
   removal_condition: vLLM exposes stable grouped request, control-message, and routing hooks
-- id: GR-PATCH-008
-  scope: core
-  backend_id: null
-  owner: vllm_gr/v1/engine/wire.py
-  installer: vllm_gr.v1.engine.wire.register_engine_core_request_types
-  activation: frontend and EngineCore installers require the GR wire values
-  validator_or_test:
-  - vllm_gr.v1.engine.wire.validate_request_types_patch
-  - tests/contract/test_engine_core_protocol_contracts.py
-  process_roles:
-  - api_server
-  - engine_core
-  target: vllm.v1.engine.EngineCoreRequestType
-  risk: critical
-  contract: engine-wire-values
-  removal_condition: stable upstream messages carry grouped Beam operations without Enum mutation
 - id: GR-PATCH-009
   scope: core
   backend_id: null
-  owner: vllm_gr/v1/engine/core.py, core_proc.py, core_socket.py, engine_core_patch.py, and hot_update.py
-  shared_helpers: vllm_gr/v1/engine/user_kv_init.py, vllm_gr/v1/engine/worker_readiness.py
+  owner: vllm_gr/v1/engine/core.py, core_proc.py, compat/sockets.py, compat/creation.py, compat/process.py, and hot_update.py
+  shared_helpers: vllm_gr/v1/core/user_kv_cache.py, vllm_gr/v1/engine/startup.py
   installer: vllm_gr.patch.install_engine_session_hooks invokes
-    vllm_gr.v1.engine.engine_core_patch.patch_engine_core_process_entrypoint
+    vllm_gr.v1.engine.compat.creation.patch_engine_core_process_entrypoint
   activation: select GREngineCoreProc for a single GR rank or each independent
     non-Beam CUSTOM attention rank on dense models. Beam and User KV require
     DP size 1 and rank 0. Coordinated CUSTOM MoE DP is unsupported.
@@ -178,8 +162,8 @@ patches:
     Beam readiness requires a live BatchQueue with at least two configured slots.
     Any finite capacity must be at least the configured queue size.
   validator_or_test:
-  - vllm_gr.v1.engine.engine_core_patch.validate_engine_core_request_group
-  - vllm_gr.v1.engine.engine_core_patch.validate_engine_core_entrypoint_patch
+  - vllm_gr.v1.engine.compat.creation.validate_engine_core_request_group
+  - vllm_gr.v1.engine.compat.creation.validate_engine_core_entrypoint_patch
   - tests/patch/test_patch_initialization.py::test_engine_core_child_prepares_vendor_delegate_before_capture
   - tests/v1/engine/test_gr_engine_core.py
   - tests/v1/engine/test_gr_engine_core_proc.py
@@ -306,6 +290,11 @@ patches:
   contract: mlu-config-additional-config-keys
   removal_condition: Cambricon vLLM accepts GR transport keys in additional_config or exposes a separate config namespace
 retired_patches:
+- id: GR-PATCH-008
+  historical_target: EngineCoreRequestType extension
+  reason: GR decodes its own submission byte without modifying the native enum
+  replacement_coverage:
+  - tests/contract/test_engine_core_protocol_contracts.py
 - id: GR-PATCH-019
   historical_target: Ascend configuration sanitizer
   reason: Native Ascend reads GR settings directly from additional_config

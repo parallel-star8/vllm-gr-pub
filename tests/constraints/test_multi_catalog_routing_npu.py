@@ -183,7 +183,7 @@ def test_catalog_free_prefill_accepts_only_trie_zero() -> None:
 def test_npu_startup_publishes_the_loaded_backend_count_not_a_config_guess(count: int) -> None:
     from tests.helpers.worker_readiness import config, worker_with_attention
     from vllm_gr.v1.attention.backends.beam_attn import BeamAttentionBackend
-    from vllm_gr.v1.engine.worker_readiness import worker_backend_readiness
+    from vllm_gr.v1.worker.readiness import worker_backend_readiness
 
     worker = worker_with_attention(config(), BeamAttentionBackend)
     worker.model_runner.constraint_backend = SimpleNamespace(
@@ -203,7 +203,7 @@ def test_npu_core_rejects_invalid_later_member_before_registration_and_accepts_r
     from tests.helpers.gr_config import publish_test_limits
     from vllm_gr.config import GRConfig
     from vllm_gr.v1.beam.batch_contracts import GRAdmissionError
-    from vllm_gr.v1.engine.core import _validate_gr_submission
+    from vllm_gr.v1.beam.request_processor import BeamRequestProcessor
 
     core = SimpleNamespace(
         scheduler=SimpleNamespace(gr_trie_count=count),
@@ -224,7 +224,9 @@ def test_npu_core_rejects_invalid_later_member_before_registration_and_accepts_r
         ),
     )
     with pytest.raises(GRAdmissionError, match="trie_id"):
-        _validate_gr_submission(core, bad)
+        BeamRequestProcessor(core.vllm_config, Mock()).validate_request(
+            bad, core.scheduler.gr_trie_count
+        )
     good = msgspec.structs.replace(
         request,
         items=(
@@ -232,4 +234,6 @@ def test_npu_core_rejects_invalid_later_member_before_registration_and_accepts_r
             request.items[1],
         ),
     )
-    _validate_gr_submission(core, good)
+    BeamRequestProcessor(core.vllm_config, Mock()).validate_request(
+        good, core.scheduler.gr_trie_count
+    )

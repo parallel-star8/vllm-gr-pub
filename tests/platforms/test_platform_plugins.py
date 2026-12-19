@@ -724,7 +724,7 @@ def test_external_cuda_subclass_reuses_builtin_worker_and_tracks_wheel_version(
         vllm.platforms.current_platform = native_platform("CUDA", "cuda")
         from vllm_gr.platforms import current_gr_platform
         from vllm_gr.platforms.cuda.platform import CudaGRPlatform
-        from vllm_gr.v1.engine.worker_readiness import _runtime_versions
+        from vllm_gr.v1.worker.readiness import _runtime_versions
         assert type(current_gr_platform).__name__ == "VendorCudaPlatform"
         assert isinstance(current_gr_platform, CudaGRPlatform)
         assert current_gr_platform.get_gr_worker_cls() == CudaGRPlatform().get_gr_worker_cls()

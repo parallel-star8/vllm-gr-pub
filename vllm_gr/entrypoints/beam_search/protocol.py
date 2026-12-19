@@ -152,3 +152,14 @@ class AsyncBeamSearchFrontend(Protocol):
         Mark the session closed only after acknowledgement.
         """
         ...
+
+
+@dataclass(slots=True)
+class SyncGRSessionHandle:
+    request: BeamBatchRequest
+
+
+@dataclass(slots=True)
+class AsyncGRSessionHandle:
+    request: BeamBatchRequest
+    output_collector: Any

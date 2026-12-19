@@ -9,20 +9,67 @@ from __future__ import annotations
 import queue
 import threading
 import time
+from typing import Any
 
+from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
-from vllm.v1.engine import EngineCoreRequestType
+from vllm.outputs import RequestError
+from vllm.v1.engine import (
+    EngineCoreOutput,
+    EngineCoreOutputs,
+    EngineCoreRequestType,
+    FinishReason,
+)
 from vllm.v1.engine import core as native
 
-from vllm_gr.v1.beam.batch_contracts import GRAdmissionError
+from vllm_gr.v1.beam.batch_contracts import (
+    BEAM_BATCH_PROTOCOL_VERSION,
+    BeamBatchFailure,
+    BeamBatchRequest,
+    BeamBatchResult,
+    GRAdmissionError,
+    admission_rejected,
+)
+from vllm_gr.v1.beam.request_processor import PreparedBatch
+from vllm_gr.v1.beam.result import attach_terminal_result
+from vllm_gr.v1.engine.compat.sockets import process_input_sockets
 from vllm_gr.v1.engine.core import (
     GREngineCore,
     check_gr_pause,
-    send_gr_rejection,
+    paused_error,
 )
-from vllm_gr.v1.engine.core_socket import process_input_sockets
+from vllm_gr.v1.engine.protocol import GRRequestType
 
 logger = init_logger(__name__)
+
+
+def send_gr_rejection(
+    engine: Any, engine_request: Any, message: str, *, error: RequestError | None = None
+) -> None:
+    """Answer a refused GR session with the terminal payload it never produced.
+
+    Upstream's error output carries no ``gr_batch_result``, and a frontend can
+    only read that absence as a broken engine. Sending the failure the session
+    would have reported keeps the reason, and its status class, intact.
+    """
+    request_id = engine_request.request_id
+    if error is not None and error.code == "engine_paused":
+        result = BeamBatchResult(
+            BEAM_BATCH_PROTOCOL_VERSION,
+            request_id,
+            None,
+            BeamBatchFailure(error.code, message, None),
+        )
+    else:
+        result = admission_rejected(request_id, message)
+    output = EngineCoreOutput(request_id, [], finish_reason=FinishReason.ERROR, error=error)
+    attach_terminal_result(output, result)
+    engine.output_queue.put_nowait(
+        (
+            engine_request.client_index,
+            EngineCoreOutputs(outputs=[output], finished_requests=[request_id]),
+        )
+    )
 
 
 class _OutputStopped(Exception):
@@ -91,8 +138,27 @@ class GREngineCoreProc(native.EngineCoreProc, GREngineCore):
             mode=mode, clear_cache=clear_cache, reset_connector=reset_connector
         )
 
+    def _prepare_gr_batch(self, batch: BeamBatchRequest) -> PreparedBatch | None:
+        leader = batch.items[0].request
+        if getattr(self, "reject_new_requests", False):
+            error = paused_error()
+            send_gr_rejection(self, leader, error.message, error=error)
+            return None
+        # Keep the error boundary strictly before registration. A failed
+        # rollback must escape to the process failure handler.
+        try:
+            return super()._prepare_gr_batch(batch)
+        except GRAdmissionError as exc:
+            send_gr_rejection(self, leader, str(exc))
+        except VLLMValidationError as exc:
+            error = RequestError(code="validation_error", message=str(exc))
+            send_gr_rejection(self, leader, str(exc), error=error)
+        except Exception:
+            self._handle_request_preproc_error(leader)
+        return None
+
     def _handle_client_request(self, request_type, request):
-        if request_type == EngineCoreRequestType.SUBMIT_GR_SESSION:
+        if request_type == GRRequestType.SUBMIT_GR_SESSION:
             if request.items and self._reject_add_in_shutdown(request.items[0].request):
                 return
             try:
