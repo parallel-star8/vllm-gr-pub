@@ -192,8 +192,13 @@ Only `EngineCoreProc.run_engine_core` is replaced on the native Core classes.
 An ordinary configuration calls the prepared native or vendor delegate once.
 Data-parallel engines without Beam, CUSTOM attention or User KV keep that
 delegate and both rank arguments even when they carry a GR configuration.
-Local GR processes require DP size 1 and rank 0. Both synchronous and asynchronous
-clients use the native manager, handshake, busy loop and shutdown state machine.
+Beam and User KV require DP size 1 and rank 0. Without Beam, CUSTOM attention
+on dense models uses one independent GR Core per DP rank. Each Core retains
+its global engine index and local device rank and checks Worker readiness
+before READY. Coordinated MoE DP requires a different process lifecycle and
+is unsupported for CUSTOM attention.
+Both synchronous and asynchronous clients use the native manager, handshake,
+busy loop and shutdown state machine.
 
 `GREngineCoreProc(EngineCoreProc, GREngineCore)` runs the same startup checks as
 the in-process GR client before READY. The GR Core selects the scheduler, checks

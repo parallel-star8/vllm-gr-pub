@@ -25,7 +25,7 @@ pytestmark = [pytest.mark.cpu_test, pytest.mark.l2]
 
 def test_mixed_clients_create_only_the_selected_core() -> None:
     apply_engine_client_patches()
-    plain = SimpleNamespace(additional_config={"another_plugin": {}})
+    plain = SimpleNamespace(additional_config={"gr": {"another_plugin": True}})
     custom = SimpleNamespace(additional_config={})
     GRConfig(attention_backend=GRAttentionBackend.CUSTOM).write_to_vllm_config(custom)
     executor = Mock()

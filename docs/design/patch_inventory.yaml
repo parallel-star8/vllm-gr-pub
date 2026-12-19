@@ -157,7 +157,9 @@ patches:
   shared_helpers: vllm_gr/v1/engine/user_kv_init.py, vllm_gr/v1/engine/worker_readiness.py
   installer: vllm_gr.patch.install_engine_session_hooks invokes
     vllm_gr.v1.engine.engine_core_patch.patch_engine_core_process_entrypoint
-  activation: select GREngineCoreProc for a local single-rank GR configuration.
+  activation: select GREngineCoreProc for a single GR rank or each independent
+    non-Beam CUSTOM attention rank on dense models. Beam and User KV require
+    DP size 1 and rank 0. Coordinated CUSTOM MoE DP is unsupported.
     Ordinary configurations call the prepared native or vendor delegate once.
     Data-parallel engines without Beam, CUSTOM attention or User KV retain that
     delegate and both rank arguments even when they carry a GR snapshot.

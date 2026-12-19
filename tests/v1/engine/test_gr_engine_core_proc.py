@@ -6,6 +6,7 @@ import multiprocessing
 import signal
 import threading
 from contextlib import contextmanager
+from functools import wraps
 from queue import Queue
 from types import SimpleNamespace
 from typing import Any
@@ -55,7 +56,9 @@ def test_gr_entry_prepares_vendor_once_without_calling_vendor_main() -> None:
         entry.run_engine_core("address", vllm_config=config)
         assert events == ["prepare"]
         install.assert_called_once_with()
-        launch.assert_called_once_with(platform, "address", vllm_config=config)
+        launch.assert_called_once_with(
+            platform, "address", dp_rank=0, local_dp_rank=0, vllm_config=config
+        )
         vendor.assert_not_called()
         assert native.EngineCoreProc.run_engine_core is entry.run_engine_core
         assert entry.validate_engine_core_entrypoint_patch() is None
@@ -90,18 +93,68 @@ def test_native_dp_with_disabled_beam_preserves_rank_and_delegate() -> None:
         launch.assert_not_called()
 
 
-def test_custom_attention_without_beam_still_requires_single_rank() -> None:
+def test_custom_attention_dp_keeps_gr_readiness_and_native_rank_identity() -> None:
+    for rank in (0, 1):
+        config = _config()
+        config.parallel_config.data_parallel_size = 2
+        config.model_config = SimpleNamespace(is_moe=False)
+        config.kv_transfer_config = SimpleNamespace(engine_id="kv")
+        GRConfig(attention_backend=GRAttentionBackend.CUSTOM).write_to_vllm_config(config)
+        vendor = Mock()
+        platform = Mock(prepare_gr_engine_child=Mock(return_value=vendor))
+        with (
+            _child() as (proc, create, _),
+            patch("vllm_gr.platforms.get_current_gr_platform", return_value=platform),
+            patch.object(native.EngineCoreProc, "run_engine_core", staticmethod(vendor)),
+            patch("vllm_gr.patch.initialize_engine_core_beam_patches"),
+            patch.object(native, "SignalCallback"),
+        ):
+            entry.run_engine_core(vllm_config=config, dp_rank=rank, local_dp_rank=0)
+            vendor.assert_not_called()
+            platform.prepare_gr_core_config.assert_called_once_with(config)
+            config.parallel_config.reconfigure_for_independent_dp_rank.assert_called_once_with()
+            assert config.parallel_config.data_parallel_index == rank
+            assert config.parallel_config.data_parallel_rank_local == 0
+            assert config.kv_transfer_config.engine_id == f"kv_dp{rank}"
+            create.assert_called_once_with(engine_index=rank, vllm_config=config)
+            proc.run_busy_loop.assert_called_once_with()
+            proc.shutdown.assert_called_once_with()
+
+
+def test_custom_attention_dp_does_not_treat_moe_as_independent_ranks() -> None:
     config = _config()
     config.parallel_config.data_parallel_size = 2
+    config.model_config = SimpleNamespace(is_moe=True)
     GRConfig(attention_backend=GRAttentionBackend.CUSTOM).write_to_vllm_config(config)
-    delegate = Mock()
+    with pytest.raises(ValueError, match="MoE"):
+        entry._use_gr_core(config, 0)
+    with pytest.raises(ValueError, match="dp_rank"):
+        entry._use_gr_core(config, 2)
+
+
+def test_vendor_wrapper_is_not_implicitly_safe_to_bypass() -> None:
+    events: list[str] = []
+
+    def vendor(**kwargs: Any) -> None:
+        events.append("vendor")
+
+    @wraps(vendor)
+    def outer(**kwargs: Any) -> None:
+        events.append("outer")
+        vendor(**kwargs)
+
+    platform = Mock(prepare_gr_engine_child=Mock(return_value=vendor))
     with (
-        patch("vllm_gr.platforms.get_current_gr_platform", return_value=GRPlatform()),
-        patch.object(native.EngineCoreProc, "run_engine_core", staticmethod(delegate)),
-        pytest.raises(ValueError, match="data_parallel_size"),
+        patch("vllm_gr.platforms.get_current_gr_platform", return_value=platform),
+        patch.object(native.EngineCoreProc, "run_engine_core", staticmethod(outer)),
+        patch.object(entry, "_run_gr_core") as launch,
     ):
-        entry.run_engine_core(vllm_config=config)
-    delegate.assert_not_called()
+        with pytest.raises(RuntimeError, match="unrecognized"):
+            entry.run_engine_core(vllm_config=_config())
+        launch.assert_not_called()
+        assert not events
+        entry.run_engine_core(vllm_config=SimpleNamespace(additional_config={"gr": {}}))
+        assert events == ["outer", "vendor"]
 
 
 def test_unknown_vendor_and_recursive_target_fail_before_gr_launch() -> None:
