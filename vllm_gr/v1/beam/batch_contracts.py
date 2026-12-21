@@ -48,6 +48,14 @@ class GRAdmissionError(ValueError):
     """An expected request rejection before Scheduler/Worker registration."""
 
 
+class GRLocalAdmissionError(GRAdmissionError):
+    """A frontend refusal before any Core handoff. Never abort by ID."""
+
+
+class GRDuplicateRequestError(GRLocalAdmissionError):
+    """The frontend route belongs to another submission and must not be aborted."""
+
+
 class BeamContractError(ValueError):
     """Raised when a Beam batch value violates the contract."""
 
@@ -896,6 +904,8 @@ __all__ = [
     "BeamOutputSequence",
     "BeamRequestOutput",
     "GRAdmissionError",
+    "GRDuplicateRequestError",
+    "GRLocalAdmissionError",
     "materialize_beam_result",
     "sequence_columns",
     "to_int64_tokens",

@@ -76,6 +76,7 @@ def engine() -> GREngineCore:
     group = KVCacheGroup.from_layers({"layer": layer, "other": layer})
     scheduler = SimpleNamespace(
         bind_gr_trie_count=Mock(),
+        shutdown=Mock(),
         cache_config=SimpleNamespace(block_size=16),
         kv_cache_manager=SimpleNamespace(
             enable_caching=True,
@@ -259,13 +260,16 @@ def test_user_kv_engine_shutdown_after_graph_probe_failure(
     monkeypatch.setattr(worker_readiness, "verify_engine_backend_readiness", ready)
     engine.model_executor.collective_rpc.return_value = reports
 
+    cleanup = Mock()
+    monkeypatch.setattr("vllm.v1.engine.core.cleanup_dist_env_and_memory", cleanup)
     with pytest.raises(ValueError, match=message):
         _initialize(engine, monkeypatch)
 
     ready.assert_called_once_with(engine)
     engine.model_executor.collective_rpc.assert_called_once_with(_GRAPH_RPC)
-    engine.shutdown.assert_called_once_with()
-    engine.model_executor.shutdown.assert_not_called()
+    engine.model_executor.shutdown.assert_called_once_with()
+    engine.scheduler.shutdown.assert_called_once_with()
+    cleanup.assert_called_once_with()
     engine.scheduler.bind_gr_trie_count.assert_not_called()
     assert not hasattr(engine.scheduler, "_gr_user_kv_cache")
 

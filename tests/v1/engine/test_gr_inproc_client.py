@@ -25,7 +25,7 @@ pytestmark = [pytest.mark.cpu_test, pytest.mark.l2]
 
 def test_mixed_clients_create_only_the_selected_core() -> None:
     apply_engine_client_patches()
-    plain = SimpleNamespace(additional_config={"another_plugin": {}})
+    plain = SimpleNamespace(additional_config={"gr": {"another_plugin": True}})
     custom = SimpleNamespace(additional_config={})
     GRConfig(attention_backend=GRAttentionBackend.CUSTOM).write_to_vllm_config(custom)
     executor = Mock()
@@ -64,6 +64,27 @@ def test_gr_factory_forwards_keywords_and_ignores_inproc_renderer() -> None:
         client.shutdown()
         assert not client._finalizer.alive
         gr.return_value.shutdown.assert_called_once_with()
+
+
+def test_gr_factory_applies_native_stats_default() -> None:
+    from vllm_gr.v1.engine import core_client_patch
+
+    factory = signature(
+        lambda multiprocess_mode,
+        asyncio_mode,
+        vllm_config,
+        executor_class,
+        collect_stats=False: None
+    )
+    config = SimpleNamespace(additional_config={"vllm_gr": {"gr": {}}})
+    executor = Mock()
+    with (
+        patch.object(core_client_patch, "_client_signature", factory),
+        patch.object(core_client, "GREngineCore") as gr,
+    ):
+        client = core_client_patch._make_client(False, False, config, executor)
+        gr.assert_called_once_with(config, executor, False, executor_fail_callback=None)
+        client.shutdown()
 
 
 def test_multiprocess_clients_and_invalid_modes_stay_native() -> None:

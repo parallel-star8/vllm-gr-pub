@@ -18,7 +18,7 @@ from vllm.exceptions import (
 )
 from vllm.sampling_params import RequestOutputKind
 
-from vllm_gr.config import GRConfig
+from vllm_gr.config.execution import require_beam_config
 from vllm_gr.entrypoints.beam_search.client import AsyncBeamSearchClient
 from vllm_gr.entrypoints.beam_search.request_params import apply_beam_request_defaults
 from vllm_gr.sampling_params import BeamSearchParams
@@ -79,9 +79,9 @@ class BeamVllmEngineServicer(VllmEngineServicer):
         if not messages:
             raise ValueError("requests must not be empty")
         config = getattr(self.engine, "vllm_config", None)
-        gr_config = GRConfig.from_vllm_config(config) if config is not None else None
+        gr_config = require_beam_config(config)
         candidate_width = None
-        if gr_config is not None and not beam_limits(config).uses_retained_widths(gr_config):
+        if not beam_limits(config).uses_retained_widths(gr_config):
             candidate_width = gr_config.beam_candidate_width
         params_key = None
         members, identities = [], []
@@ -109,8 +109,7 @@ class BeamVllmEngineServicer(VllmEngineServicer):
                 raise ValueError("GR beam requires temperature=0 and ignore_eos=true")
             if not source.HasField("max_tokens") or source.max_tokens < 1:
                 raise ValueError("sampling_params.max_tokens must be explicit and positive")
-            if gr_config is not None:
-                validate_gr_generation_budget(gr_config, source.max_tokens)
+            validate_gr_generation_budget(gr_config, source.max_tokens)
             options = message.beam_search
             width = options.beam_width or source.n or 1
             if source.n and source.n != width:
@@ -214,8 +213,7 @@ class BeamVllmEngineServicer(VllmEngineServicer):
             output_options=params_key[1],
         )
         validate_gr_request(request, config=config)
-        if config is not None:
-            validate_gr_device_config(config, request)
+        validate_gr_device_config(config, request)
         return request, identities
 
     def build_response(

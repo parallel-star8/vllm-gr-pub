@@ -96,25 +96,98 @@ def test_custom_attention_uses_one_readiness_rpc_without_beam() -> None:
         core.model_executor = executor
         core.scheduler = SimpleNamespace()
 
-    with patch.object(EngineCore, "__init__", native):
+    with (
+        patch.object(EngineCore, "__init__", native),
+        patch("vllm_gr.v1.beam.admission.engine_request_validator", return_value=None),
+    ):
         core = GREngineCore(value, Mock(), False)
     executor.collective_rpc.assert_called_once_with(worker_readiness.worker_backend_readiness)
     assert not hasattr(core.scheduler, "gr_trie_count")
 
 
-def test_late_native_failure_releases_only_acquired_resources(tmp_path: Path) -> None:
+def test_failed_executor_creation_skips_process_cleanup(tmp_path: Path) -> None:
+    runtime, _, _ = _scheduler_inputs(tmp_path)
+    with (
+        patch("vllm.v1.engine.core.cleanup_dist_env_and_memory") as cleanup,
+        pytest.raises(RuntimeError, match="executor failed"),
+    ):
+        GREngineCore(runtime, Mock(side_effect=RuntimeError("executor failed")), False)
+    cleanup.assert_not_called()
+
+
+def test_legacy_core_kv_failure_still_releases_executor(tmp_path: Path) -> None:
     runtime, _, _ = _scheduler_inputs(tmp_path)
     executor = Mock()
-    executor.shutdown.side_effect = RuntimeError("cleanup failed")
+
+    def legacy_init(core: Any, config: Any, factory: Any, *_: Any) -> None:
+        core.model_executor = factory(config)
+        core._initialize_kv_caches(config)
+
     with (
-        patch.object(EngineCore, "_initialize_kv_caches", side_effect=ValueError("KV failed")),
-        patch("vllm.v1.engine.core.measure_encoder_output_widths"),
-        patch.object(EngineCore, "shutdown") as shutdown,
-        pytest.raises(ValueError, match="KV failed"),
+        patch("vllm_gr.v1.engine.core.__version_tuple__", (0, 34, 0)),
+        patch.object(EngineCore, "__init__", legacy_init),
+        patch.object(EngineCore, "_initialize_kv_caches", side_effect=ValueError("kv failed")),
+        patch("vllm.v1.engine.core.cleanup_dist_env_and_memory") as cleanup,
+        pytest.raises(ValueError, match="kv failed"),
     ):
         GREngineCore(runtime, lambda _: executor, False)
     executor.shutdown.assert_called_once_with()
+    cleanup.assert_called_once_with()
+
+
+def test_callback_registration_failure_releases_executor_once(tmp_path: Path) -> None:
+    for shutdown_fails in (False, True):
+        _check_startup_failure(tmp_path, "callback", shutdown_fails)
+
+
+def test_output_manager_failure_releases_executor_once(tmp_path: Path) -> None:
+    for shutdown_fails in (False, True):
+        _check_startup_failure(tmp_path, "manager", shutdown_fails)
+
+
+def test_native_startup_failure_releases_only_acquired_resources(tmp_path: Path) -> None:
+    for stage in ("encoder", "kv", "scheduler"):
+        for shutdown_fails in (False, True):
+            _check_startup_failure(tmp_path, stage, shutdown_fails)
+
+
+def _check_startup_failure(tmp_path: Path, stage: str, shutdown_fails: bool) -> None:
+    runtime, kv, _ = _scheduler_inputs(tmp_path)
+    failure = ValueError(f"{stage} failed")
+    executor = Mock()
+    callback = Mock()
+    if shutdown_fails:
+        executor.shutdown.side_effect = RuntimeError("cleanup failed")
+    with (
+        patch("vllm.v1.engine.core.measure_encoder_output_widths") as measure,
+        patch.object(EngineCore, "_initialize_kv_caches", return_value=kv) as init_kv,
+        patch("vllm.v1.engine.core.StructuredOutputManager") as manager,
+        patch.object(GRAsyncScheduler, "__init__", return_value=None) as init_scheduler,
+        patch.object(EngineCore, "shutdown") as shutdown,
+        patch("vllm.v1.engine.core.cleanup_dist_env_and_memory") as cleanup,
+    ):
+        if shutdown_fails:
+            cleanup.side_effect = RuntimeError("distributed cleanup failed")
+        failing_call = {
+            "callback": executor.register_failure_callback,
+            "encoder": measure,
+            "kv": init_kv,
+            "manager": manager,
+            "scheduler": init_scheduler,
+        }[stage]
+        failing_call.side_effect = failure
+        with pytest.raises(ValueError) as caught:
+            GREngineCore(runtime, lambda _: executor, False, callback)
+
+    assert caught.value is failure
+    cleanup.assert_called_once_with()
+    executor.register_failure_callback.assert_called_once_with(callback)
+    executor.shutdown.assert_called_once_with()
     shutdown.assert_not_called()
+    if stage == "scheduler":
+        manager.return_value.clear_backend.assert_called_once_with()
+    else:
+        manager.return_value.clear_backend.assert_not_called()
 
 
 def test_readiness_failure_closes_core_once(tmp_path: Path) -> None:
@@ -135,13 +208,9 @@ def test_readiness_failure_closes_core_once(tmp_path: Path) -> None:
             core.batch_queue = deque(maxlen=2)
             core.batch_queue_size = 2
 
-        def close(core: Any) -> None:
-            core.model_executor.shutdown()
-            raise RuntimeError("cleanup failed")
-
         with (
             patch.object(EngineCore, "__init__", native),
-            patch.object(EngineCore, "shutdown", close),
+            patch("vllm.v1.engine.core.cleanup_dist_env_and_memory") as cleanup,
             pytest.raises(RuntimeError, match="worker reports" if fault == "invalid" else fault),
         ):
             if fault == "bind":
@@ -152,6 +221,37 @@ def test_readiness_failure_closes_core_once(tmp_path: Path) -> None:
             else:
                 GREngineCore(runtime, Mock(), False)
         executor.shutdown.assert_called_once_with()
+        scheduler.shutdown.assert_called_once_with()
+        cleanup.assert_called_once_with()
+
+
+def test_readiness_failure_attempts_every_cleanup_once(tmp_path: Path) -> None:
+    runtime, _, _ = _scheduler_inputs(tmp_path)
+    for fault in ("manager", "executor", "scheduler", "distributed"):
+        core = object.__new__(GREngineCore)
+        core.vllm_config = runtime
+        core.structured_output_manager = Mock()
+        core.model_executor = Mock()
+        core.scheduler = Mock()
+        failure = RuntimeError("readiness failed")
+        with (
+            patch.object(EngineCore, "__init__", return_value=None),
+            patch.object(core, "_bind_gr_runtime", side_effect=failure),
+            patch("vllm.v1.engine.core.cleanup_dist_env_and_memory") as cleanup,
+        ):
+            steps = {
+                "manager": core.structured_output_manager.clear_backend,
+                "executor": core.model_executor.shutdown,
+                "scheduler": core.scheduler.shutdown,
+                "distributed": cleanup,
+            }
+            steps[fault].side_effect = RuntimeError("teardown failed")
+            with pytest.raises(RuntimeError) as caught:
+                GREngineCore.__init__(core, runtime, Mock(), False)
+            assert caught.value is failure
+            core.shutdown()
+            for step in steps.values():
+                step.assert_called_once_with()
 
 
 def test_trie_capacity_is_required_and_stable(tmp_path: Path) -> None:

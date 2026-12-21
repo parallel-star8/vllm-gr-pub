@@ -13,7 +13,8 @@ from vllm.v1.engine.core_client import InprocClient
 from vllm.v1.engine.exceptions import EngineDeadError
 from vllm.v1.executor import Executor
 
-from vllm_gr.v1.beam.batch_contracts import BeamBatchRequest, validate_gr_batch_routing
+from vllm_gr.v1.beam.batch_contracts import BeamBatchRequest
+from vllm_gr.v1.engine.beam_admission import validate_gr_submission_route
 from vllm_gr.v1.engine.core import GREngineCore
 
 logger = logging.getLogger(__name__)
@@ -21,10 +22,7 @@ logger = logging.getLogger(__name__)
 
 async def submit_gr_session_async(self, batch_request: BeamBatchRequest) -> None:
     """Submit the whole GR session once; Decode stages stay inside EngineCore."""
-    validate_gr_batch_routing(
-        batch_request,
-        parallel_config=getattr(getattr(self, "vllm_config", None), "parallel_config", None),
-    )
+    validate_gr_submission_route(batch_request, getattr(self, "vllm_config", None))
     for item in batch_request.items:
         request = item.request
         request.client_index = self.client_index
@@ -48,10 +46,7 @@ async def submit_gr_session_async(self, batch_request: BeamBatchRequest) -> None
 
 
 def sync_mp_submit_gr_session(self: Any, batch_request: BeamBatchRequest) -> None:
-    validate_gr_batch_routing(
-        batch_request,
-        parallel_config=getattr(getattr(self, "vllm_config", None), "parallel_config", None),
-    )
+    validate_gr_submission_route(batch_request, getattr(self, "vllm_config", None))
     for item in batch_request.items:
         request = item.request
         request.client_index = getattr(self, "client_index", 0)

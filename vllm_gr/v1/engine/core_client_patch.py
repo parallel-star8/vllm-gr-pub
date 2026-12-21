@@ -31,7 +31,9 @@ _client_signature = signature(_native_make_client)
 @wraps(_native_make_client)
 def _make_client(*args: Any, **kwargs: Any) -> EngineCoreClient:
     """Intercept only synchronous, in-process GR. Preserve native MP arguments."""
-    params = _client_signature.bind(*args, **kwargs).arguments
+    bound = _client_signature.bind(*args, **kwargs)
+    bound.apply_defaults()
+    params = bound.arguments
     if not params["multiprocess_mode"] and not params["asyncio_mode"]:
         config = params["vllm_config"]
         if has_gr_config(config):

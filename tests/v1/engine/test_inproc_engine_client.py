@@ -18,6 +18,8 @@ pytest.importorskip("vllm")
 from vllm.v1.engine.core_client import EngineCoreClient, InprocClient  # noqa: E402
 from vllm.v1.engine.exceptions import EngineDeadError  # noqa: E402
 
+from tests.helpers.gr_config import worker_config
+from vllm_gr.config import GRConfig
 from vllm_gr.v1.engine.core_client import GRInprocClient, inproc_engine_failure
 from vllm_gr.v1.engine.core_client_patch import apply_engine_client_patches
 
@@ -185,7 +187,10 @@ def _frontend_engine(core: Any) -> tuple[Any, dict[str, Any]]:
 
     engine = SimpleNamespace(
         engine_core=core,
-        output_processor=SimpleNamespace(add_request=add_request, abort_requests=abort_requests),
+        vllm_config=worker_config(GRConfig(beam_max_width=4)),
+        output_processor=SimpleNamespace(
+            request_states=states, add_request=add_request, abort_requests=abort_requests
+        ),
         _run_output_handler=lambda: None,
         scheduler_config=SimpleNamespace(max_num_queued_reqs=None, max_num_queued_tokens=None),
         check_admission=lambda *_: None,
@@ -274,6 +279,7 @@ def test_async_beam_queue_admission_counts_all_members(monkeypatch: pytest.Monke
     engine.check_admission = lambda count, request_id: AsyncLLM.check_admission(
         engine, count, request_id
     )
+    worker_config(GRConfig(beam_max_width=4), engine.vllm_config)
     batch = make_multi_batch_request()
     leader = batch.items[0].request
     leader.external_req_id = batch.batch_id
@@ -310,14 +316,31 @@ def test_async_beam_queue_admission_counts_all_members(monkeypatch: pytest.Monke
         with monkeypatch.context() as patch:
             patch.setattr(processor, "request_states", NoScan(processor.request_states))
             assert processor.get_num_unfinished_requests() == 2
-        with pytest.raises(QueueOverflowError):
+        import msgspec
+
+        from vllm_gr.v1.beam.batch_contracts import GRDuplicateRequestError
+
+        owner = processor.request_states[batch.batch_id]
+        with pytest.raises(GRDuplicateRequestError):
             await submit_gr_session_async(engine, batch)
+        assert processor.request_states[batch.batch_id] is owner
+        assert processor.get_num_unfinished_requests() == 2
+        assert processor.get_num_queued_tokens() == 5
+
+        other = msgspec.structs.replace(make_multi_batch_request(), batch_id="other")
+        other.items[0].request.request_id = "other"
+        with pytest.raises(GRDuplicateRequestError):
+            await submit_gr_session_async(engine, other)
+        other.items[1].request.request_id = "other:1"
+        with pytest.raises(QueueOverflowError):
+            await submit_gr_session_async(engine, other)
         scheduler.max_num_queued_reqs = 4
         with pytest.raises(MaxQueuedTokensError):
-            await submit_gr_session_async(engine, batch)
+            await submit_gr_session_async(engine, other)
         send.assert_awaited_once_with(batch)
         stats.set_num_requests.reset_mock()
         processor.abort_requests([leader.external_req_id], internal=False)
+        assert not processor._gr_beam_members
         stats.set_num_requests.assert_called_once_with(0)
         assert processor.get_num_unfinished_requests() == processor.get_num_queued_tokens() == 0
         with monkeypatch.context() as patch:
@@ -332,6 +355,7 @@ def test_async_beam_queue_admission_counts_all_members(monkeypatch: pytest.Monke
         processor._finish_request(state)
         assert processor.get_num_unfinished_requests() == 0
         assert processor._gr_beam_queue_usage == {}
+        assert not processor._gr_beam_members
 
         send.side_effect = EngineDeadError()
         with pytest.raises(EngineDeadError):
@@ -339,6 +363,7 @@ def test_async_beam_queue_admission_counts_all_members(monkeypatch: pytest.Monke
         assert processor.get_num_unfinished_requests() == 0
         assert processor.get_num_queued_tokens() == 0
         assert processor._gr_beam_queue_usage == {}
+        assert not processor._gr_beam_members
 
     asyncio.run(run())
 

@@ -98,7 +98,15 @@ def test_common_and_selected_platform_patch_ownership_is_unique(
 
 
 def test_engine_core_method_contracts() -> None:
+    from vllm.config import ParallelConfig
+    from vllm.v1.engine import core
     from vllm.v1.engine.core import EngineCoreProc
+
+    assert callable(ParallelConfig.reconfigure_for_independent_dp_rank)
+    assert callable(core.get_watch_dog) and callable(core.start_watch_dog)
+    assert callable(core.SignalCallback)
+    assert callable(EngineCoreProc._reject_add_in_shutdown)
+    assert core.EngineShutdownState.RUNNING != core.EngineShutdownState.REQUESTED
 
     assert hasattr(EngineCoreProc, "process_input_sockets")
     assert hasattr(EngineCoreProc, "run_engine_core")

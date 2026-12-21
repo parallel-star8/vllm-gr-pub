@@ -42,6 +42,26 @@ _ADMISSION_REJECTION_MAX = 256
 _CLIENT_REQUEST_ID: ContextVar[str | None] = ContextVar("vllm_gr_client_request_id", default=None)
 
 
+def track_beam_members(processor, request) -> None:
+    """Reserve all multi-request IDs for the lifetime of the leader route."""
+    if len(request.items) < 2:
+        return
+    members = getattr(processor, "_gr_beam_members", None)
+    if members is None:
+        members = processor._gr_beam_members = {}
+    ids = tuple(item.request.request_id for item in request.items)
+    for request_id in ids:
+        members[request_id] = ids
+
+
+def _forget_beam_members(processor, leader_id: str) -> None:
+    members = getattr(processor, "_gr_beam_members", None)
+    if members and (ids := members.get(leader_id)) and ids[0] == leader_id:
+        for request_id in ids:
+            # Malformed batches can repeat an ID before Core validation.
+            members.pop(request_id, None)
+
+
 def add_beam_queue_usage(processor, request_id: str, members: int, tokens: int) -> None:
     """Count the members and tokens beyond the native leader request."""
     usage = getattr(processor, "_gr_beam_queue_usage", None)
@@ -93,11 +113,19 @@ def install_beam_queue_accounting() -> None:
 
     @wraps(finish)
     def finish_with_beam(self, req_state):
+        _forget_beam_members(self, req_state.request_id)
         remove_beam_queue_usage(self, req_state.request_id)
         return finish(self, req_state)
 
     @wraps(abort)
     def abort_with_beam(self, request_ids, internal):
+        aborted = abort_with_usage(self, request_ids, internal)
+        if getattr(self, "_gr_beam_members", None):
+            for request_id in aborted:
+                _forget_beam_members(self, request_id)
+        return aborted
+
+    def abort_with_usage(self, request_ids, internal):
         usage = getattr(self, "_gr_beam_queue_usage", None)
         if not usage:
             return abort(self, request_ids, internal)

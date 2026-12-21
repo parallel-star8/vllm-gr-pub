@@ -272,8 +272,10 @@ def test_gr_admission_keeps_native_preprocessing_and_wire_request_ownership(
     from vllm_gr.v1.engine import beam_admission
 
     core = _core(monkeypatch)
-    monkeypatch.setattr(execution, "validate_gr_execution_config", Mock())
-    monkeypatch.setattr(beam_admission, "validate_gr_device_config", Mock())
+    monkeypatch.setattr(execution, "require_beam_config", Mock())
+    monkeypatch.setattr(execution, "validate_gr_execution_runtime", Mock())
+    validate_device = Mock()
+    monkeypatch.setattr("vllm_gr.v1.beam.admission.validate_gr_device_config", validate_device)
     monkeypatch.setattr(beam_admission, "validate_gr_request", Mock())
     batch = make_batch_request(prompt_token_ids=[1, 2, 3, 4])
     wire_request = batch.items[0].request
@@ -281,6 +283,7 @@ def test_gr_admission_keeps_native_preprocessing_and_wire_request_ownership(
 
     GREngineCore.submit_gr_session(core, batch)
     GREngineCore.submit_gr_session(core, batch)
+    assert validate_device.call_count == 2
     assert core.preprocessed == 2
     assert core.hashed_blocks == 1
     assert len(core.added) == 2

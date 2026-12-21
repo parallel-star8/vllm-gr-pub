@@ -160,6 +160,7 @@ def _first_direct_engine_core(tmp_path, case):
     import vllm.plugins as plugins
     import vllm.v1.engine.core as core
 
+    from vllm_gr.platforms import get_current_gr_platform
     from vllm_gr.v1.core.sched.gr_scheduler import GRAsyncScheduler
     from vllm_gr.v1.engine.core import GREngineCore
     from vllm_gr.v1.engine.wire import register_engine_core_request_types
@@ -190,12 +191,14 @@ def _first_direct_engine_core(tmp_path, case):
         executor.shutdown.side_effect = RuntimeError("shutdown failed")
 
     factory = Mock(return_value=executor)
+    platform = get_current_gr_platform(required=False)
     # Discover the wire registration only inside the native constructor.
     with (
         patch.object(plugins, "plugins_loaded", False),
-        patch("vllm_gr.platforms.interface.GRPlatform.validate_user_kv_startup"),
-        patch(
-            "vllm_gr.platforms.interface.GRPlatform.get_gr_scheduler_cls",
+        patch.object(platform, "validate_user_kv_startup") as validate_user_kv,
+        patch.object(
+            platform,
+            "get_gr_scheduler_cls",
             return_value=_ProfiledGRScheduler if case == "platform" else None,
         ),
         patch.object(
@@ -223,6 +226,8 @@ def _first_direct_engine_core(tmp_path, case):
             )
             with pytest.raises(ValueError, match=error):
                 GREngineCore(config, factory, collect_stats=False)
+            if case == "user-kv":
+                validate_user_kv.assert_called_once_with(config)
             factory.assert_not_called()
             return
         engine = GREngineCore(config, factory, collect_stats=False)

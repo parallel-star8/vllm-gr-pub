@@ -87,6 +87,40 @@ def test_invalid_execution_rejected_before_selection() -> None:
     assert runtime.scheduler_config.scheduler_cls is None
 
 
+def test_beam_rejects_ray_data_parallel_backend_even_at_dp_one() -> None:
+    runtime = config()
+    runtime.parallel_config.data_parallel_size = 1
+    runtime.parallel_config.data_parallel_backend = "ray"
+    with pytest.raises(ValueError, match="data_parallel_backend.*ray"):
+        select_gr_scheduler(runtime)
+    assert runtime.scheduler_config.scheduler_cls is None
+
+    plain = config(beam=False)
+    plain.parallel_config = runtime.parallel_config
+    select_gr_scheduler(plain)
+    assert plain.scheduler_config.scheduler_cls is None
+
+    # The worker executor is independent of how vLLM launches the Core.
+    runtime.parallel_config.data_parallel_backend = "mp"
+    runtime.parallel_config.distributed_executor_backend = "ray"
+    select_gr_scheduler(runtime)
+    assert runtime.scheduler_config.scheduler_cls == GR_ASYNC_SCHEDULER
+
+
+def test_custom_attention_rejects_ray_without_beam() -> None:
+    from vllm_gr.config import GRAttentionBackend, GRConfig
+
+    runtime = config(beam=False)
+    GRConfig(attention_backend=GRAttentionBackend.CUSTOM).write_to_vllm_config(runtime)
+    runtime.parallel_config.data_parallel_size = 1
+    runtime.parallel_config.data_parallel_backend = "ray"
+    with pytest.raises(ValueError, match="CUSTOM.*data_parallel_backend.*ray"):
+        select_gr_scheduler(runtime)
+    runtime.parallel_config.data_parallel_backend = "mp"
+    select_gr_scheduler(runtime)
+    assert runtime.scheduler_config.scheduler_cls is None
+
+
 def test_user_kv_does_not_skip_execution_validation() -> None:
     runtime = config()
     runtime.additional_config["vllm_gr"]["gr"]["user_kv"] = {

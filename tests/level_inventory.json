@@ -435,6 +435,7 @@
     "tests/entrypoints/grpc/test_grpc_entry.py::test_cancelled_batch_aborts_session_and_clears_member_ids": "l2",
     "tests/entrypoints/grpc/test_grpc_entry.py::test_dynamic_beam_default_result_width_over_grpc": "l2",
     "tests/entrypoints/grpc/test_grpc_entry.py::test_full_request_to_numpy_batch": "l1",
+    "tests/entrypoints/grpc/test_grpc_entry.py::test_grpc_rejects_beam_disabled_ray_without_submission": "l2",
     "tests/entrypoints/grpc/test_grpc_entry.py::test_incompatible_inputs_are_rejected_not_ignored": "l1",
     "tests/entrypoints/grpc/test_grpc_entry.py::test_inherited_metadata_rpcs_work_with_extended_protocol": "l2",
     "tests/entrypoints/grpc/test_grpc_entry.py::test_invalid_token_input_returns_invalid_argument_without_submission": "l2",

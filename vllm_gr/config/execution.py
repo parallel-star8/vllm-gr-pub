@@ -14,9 +14,11 @@ if TYPE_CHECKING:
     from vllm_gr.platforms.interface import GRPlatform
 
 
-def require_beam_config(config: object) -> None:
-    if GRConfig.from_vllm_config(config).beam_max_width is None:
+def require_beam_config(config: object) -> GRConfig:
+    gr_config = GRConfig.from_vllm_config(config)
+    if gr_config.beam_max_width is None:
         raise ValueError("Beam search requires gr.beam_width configured at engine startup")
+    return gr_config
 
 
 def validate_gr_execution_config(config: Any) -> None:
@@ -29,6 +31,16 @@ def validate_user_kv_startup(config: VllmConfig, platform: GRPlatform) -> None:
     """Check static User KV requirements before native Worker startup."""
     platform.validate_user_kv_startup(config)
     validate_gr_execution_config(config)
+
+
+def validate_gr_core_backend(config: Any) -> None:
+    """GR startup and session controls require the local Core dispatcher."""
+    # Even at DP=1, Ray creates a native EngineCoreActor directly.
+    if getattr(getattr(config, "parallel_config", None), "data_parallel_backend", None) == "ray":
+        raise ValueError(
+            "GR Beam and CUSTOM attention do not support data_parallel_backend='ray'. "
+            "Use data_parallel_backend='mp' (--data-parallel-backend mp)."
+        )
 
 
 def validate_gr_execution_runtime(config: Any) -> None:
@@ -49,6 +61,7 @@ def validate_gr_execution_runtime(config: Any) -> None:
     ):
         if getattr(parallel, name, 1) != 1:
             raise ValueError("Asynchronous scheduling requires TP/PP/DP/DCP/PCP=1")
+    validate_gr_core_backend(config)
     if getattr(parallel, "use_ubatching", False):
         raise ValueError("Asynchronous scheduling does not support microbatching")
     for name in ("speculative_config", "lora_config", "kv_transfer_config", "ec_transfer_config"):

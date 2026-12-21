@@ -25,7 +25,8 @@ from vllm.v1.engine import (
 )
 
 from tests.helpers.beam_requests import make_batch_request, make_multi_batch_request
-from tests.helpers.gr_config import publish_test_limits
+from tests.helpers.gr_config import publish_test_limits, worker_config
+from vllm_gr.config import GRConfig
 from vllm_gr.config.models import UserKVConfig
 from vllm_gr.platforms.npu.user_kv import AscendUserKVGraphPolicy
 from vllm_gr.user_kv import USER_KV_EXTRA_ARG, UserKVRef, history_token_digest
@@ -1079,11 +1080,32 @@ def test_sync_wait_uses_the_native_external_output_id() -> None:
     assert calls == 1
 
 
+@pytest.mark.l1
+def test_mp_submit_without_beam_never_sends_or_starts_tasks() -> None:
+    client = SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            additional_config={},
+            parallel_config=SimpleNamespace(data_parallel_size=1, data_parallel_backend="ray"),
+        ),
+        _send_input=Mock(),
+        _ensure_stats_update_task=Mock(),
+        _ensure_output_queue_task=Mock(),
+    )
+    with pytest.raises(GRAdmissionError, match="gr.beam_width"):
+        sync_mp_submit_gr_session(client, make_batch_request())
+    with pytest.raises(GRAdmissionError, match="gr.beam_width"):
+        asyncio.run(submit_gr_session_to_core_async(client, make_batch_request()))
+    client._send_input.assert_not_called()
+    client._ensure_stats_update_task.assert_not_called()
+    client._ensure_output_queue_task.assert_not_called()
+
+
 def test_sync_mp_submit_defaults_the_missing_client_index() -> None:
     register_engine_core_request_types()
     request = make_batch_request()
     sent = []
     client = SimpleNamespace(
+        vllm_config=worker_config(GRConfig(beam_max_width=4)),
         is_dp=False,
         _send_input=lambda request_type, payload: sent.append((request_type, payload)),
     )
@@ -1153,6 +1175,7 @@ def test_async_dp_submit_starts_stats_task_before_first_request() -> None:
         return b"engine-0"
 
     client = SimpleNamespace(
+        vllm_config=worker_config(GRConfig(beam_max_width=4)),
         client_index=2,
         current_wave=7,
         engines_running=False,

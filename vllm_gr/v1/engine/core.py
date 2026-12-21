@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 # Copyright contributors to the vLLM project
 # Adapted from https://github.com/vllm-project/vllm
-"""GR EngineCore lifecycle, session admission and socket transport."""
+"""GR EngineCore lifecycle and session admission."""
 
 from __future__ import annotations
 
@@ -14,23 +14,16 @@ import numpy as np
 from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
 from vllm.outputs import RequestError
-from vllm.v1.engine import (
-    EngineCoreOutput,
-    EngineCoreOutputs,
-    FinishReason,
-)
+from vllm.v1.engine import core as native
 from vllm.v1.engine.core import EngineCore
+from vllm.version import __version_tuple__
 
 from vllm_gr.config import GRConfig
 from vllm_gr.config.parser import GR_CONFIG_KEY
 from vllm_gr.config.scheduler import select_gr_scheduler
 from vllm_gr.v1.beam.batch_contracts import (
-    BEAM_BATCH_PROTOCOL_VERSION,
-    BeamBatchFailure,
     BeamBatchRequest,
-    BeamBatchResult,
     GRAdmissionError,
-    admission_rejected,
 )
 from vllm_gr.v1.engine import hot_update
 from vllm_gr.v1.engine.prompt_hash_memo import preprocess_gr_prompt
@@ -46,17 +39,26 @@ def has_gr_config(runtime: Any) -> bool:
 def _release_partial_core(engine: Any) -> None:
     # Native shutdown expects all three objects. Construction can fail
     # after executor creation but before the scheduler has been assigned.
+    if not hasattr(engine, "model_executor"):
+        return
     for attr, method in (
         ("structured_output_manager", "clear_backend"),
         ("model_executor", "shutdown"),
         ("scheduler", "shutdown"),
     ):
+        if attr == "model_executor" and not engine._gr_owns_startup_cleanup:
+            continue
         resource = getattr(engine, attr, None)
         if resource is not None:
             try:
                 getattr(resource, method)()
             except Exception:
                 logger.exception("Could not release %s after Core startup failure", attr)
+    try:
+        # The native helper also unfreezes the GC heap.
+        native.cleanup_dist_env_and_memory()
+    except Exception:
+        logger.exception("Could not release distributed state after Core startup failure")
 
 
 def check_gr_pause(scheduler: Any, mode: str, clear_cache: bool) -> None:
@@ -69,42 +71,24 @@ def check_gr_pause(scheduler: Any, mode: str, clear_cache: bool) -> None:
         )
 
 
-def send_gr_rejection(
-    engine: Any, engine_request: Any, message: str, *, error: RequestError | None = None
-) -> None:
-    """Answer a refused GR session with the terminal payload it never produced.
-
-    Upstream's error output carries no ``gr_batch_result``, and a frontend can
-    only read that absence as a broken engine. Sending the failure the session
-    would have reported keeps the reason, and its status class, intact.
-    """
-    request_id = engine_request.request_id
-    if error is not None and error.code == "engine_paused":
-        result = BeamBatchResult(
-            BEAM_BATCH_PROTOCOL_VERSION,
-            request_id,
-            None,
-            BeamBatchFailure(error.code, message, None),
-        )
-    else:
-        result = admission_rejected(request_id, message)
-    output = EngineCoreOutput(request_id, [], finish_reason=FinishReason.ERROR, error=error)
-    output.kv_transfer_params = {"gr_batch_result": result}
-    engine.output_queue.put_nowait(
-        (
-            engine_request.client_index,
-            EngineCoreOutputs(outputs=[output], finished_requests=[request_id]),
-        )
+def gr_pause_error() -> RequestError:
+    return RequestError(
+        code="engine_paused",
+        message="Generation is paused. Please retry after it resumes.",
+        retryable=True,
     )
 
 
 def _validate_gr_submission(self, batch_request) -> None:
+    from vllm_gr.config.execution import require_beam_config
     from vllm_gr.v1.engine.beam_admission import validate_gr_request
 
     try:
+        # A non-Beam Core uses the native scheduler, which has no Trie capacity.
+        require_beam_config(self.vllm_config)
         validate_gr_request(
             batch_request,
-            config=getattr(self, "vllm_config", None),
+            config=self.vllm_config,
             trie_count=self.scheduler.gr_trie_count,
         )
     except ValueError as error:
@@ -136,30 +120,42 @@ class GREngineCore(EngineCore):
 
             validate_user_kv_startup(vllm_config, get_current_gr_platform(required=False))
         select_gr_scheduler(vllm_config)
+        self._gr_owns_startup_cleanup = True
+
+        def create_executor(config):
+            # Native callback registration precedes vLLM's cleanup block.
+            # Keep the executor reachable if registration itself fails.
+            self.model_executor = executor_class(config)
+            if executor_fail_callback is not None:
+                self.model_executor.register_failure_callback(executor_fail_callback)
+            # EngineCore.__init__ in 0.36 closes the executor from profiling
+            # through _initialize_kv_caches. The 0.34 vendor baseline does not.
+            # Keep this handoff in sync with the native constructor on upgrades.
+            self._gr_owns_startup_cleanup = __version_tuple__[:2] == (0, 34)
+            return self.model_executor
+
         try:
             super().__init__(
                 vllm_config,
-                executor_class,
+                create_executor,
                 collect_stats,
-                executor_fail_callback,
+                None,
                 include_finished_set,
             )
-        except BaseException:
-            # vLLM owns executor cleanup through KV initialization. Once
-            # the output manager exists, later startup failures are ours.
-            if hasattr(self, "structured_output_manager"):
-                _release_partial_core(self)
-            raise
-
-        try:
             self._bind_gr_runtime()
         except BaseException:
-            try:
-                self.shutdown()
-            except Exception:
-                logger.exception("Failed to close Core after GR startup failure")
+            # Readiness runs before socket threads start. Release each acquired
+            # resource independently even when a previous teardown step fails.
+            self._gr_shutdown_started = True
+            _release_partial_core(self)
             raise
         self._gr_core_ready = True
+
+    def _initialize_kv_caches(self, vllm_config):
+        kv_cache_config = super()._initialize_kv_caches(vllm_config)
+        # Native cleanup ends here, before StructuredOutputManager is constructed.
+        self._gr_owns_startup_cleanup = True
+        return kv_cache_config
 
     def _bind_gr_runtime(self) -> None:
         from vllm_gr.v1.engine.worker_readiness import verify_engine_backend_readiness
@@ -175,6 +171,10 @@ class GREngineCore(EngineCore):
 
     def is_gr_session_retired(self, session_id: str) -> bool:
         """Query on the Core thread without blocking the next BatchQueue drain."""
+        # Cancellation can race with rejection on a non-Beam Core. Its
+        # native scheduler never admitted a session that needs draining.
+        if GRConfig.from_vllm_config(self.vllm_config).beam_max_width is None:
+            return True
         return self.scheduler.is_gr_session_retired(session_id)
 
     def submit_gr_session(self, batch_request: BeamBatchRequest) -> None:
@@ -183,24 +183,12 @@ class GREngineCore(EngineCore):
             logger.error("Rejecting an empty beam_search batch")
             return
         engine_requests = tuple(item.request for item in batch_request.items)
-        inproc = getattr(self, "output_queue", None) is None
-        paused = getattr(self, "reject_new_requests", False)
-        # Preserve the in-process argument error priority. The MP busy loop
-        # rejects new work during shutdown or pause before inspecting its payload.
-        if paused:
-            if inproc:
-                _validate_gr_submission(self, batch_request)
-            error = RequestError(
-                code="engine_paused",
-                message="Generation is paused. Please retry after it resumes.",
-                retryable=True,
-            )
-            if inproc:
-                raise error.to_exception()
-            send_gr_rejection(self, engine_requests[0], error.message, error=error)
-            return
+        if getattr(self, "reject_new_requests", False):
+            # In-process callers receive argument errors before the pause error.
+            _validate_gr_submission(self, batch_request)
+            raise gr_pause_error().to_exception()
         try:
-            from vllm_gr.config.execution import validate_gr_execution_config
+            from vllm_gr.config.execution import validate_gr_execution_runtime
             from vllm_gr.platforms.errors import GRDeviceRequestError
             from vllm_gr.v1.beam.admission import validate_gr_device_config
 
@@ -208,7 +196,7 @@ class GREngineCore(EngineCore):
             # Deployment configuration stays on the preprocessing error path: an
             # engine started with the wrong settings is a server fault, not
             # something the caller can fix by resending.
-            validate_gr_execution_config(self.vllm_config)
+            validate_gr_execution_runtime(self.vllm_config)
             validate_gr_device_config(
                 self.vllm_config,
                 batch_request,
@@ -228,20 +216,10 @@ class GREngineCore(EngineCore):
                 # The Worker separately detaches every mutable field it retains.
                 owned_request.sampling_params = copy(engine_request.sampling_params)
                 preprocessed_batch.append(preprocess_gr_prompt(self, owned_request))
-        except (GRAdmissionError, GRDeviceRequestError) as error:
-            # Device-specific request limits have the same answerable rejection
-            # contract as shared validation. Deployment faults still use the
-            # preprocessing handler below.
-            if inproc:
-                raise GRAdmissionError(str(error)) from error
-            send_gr_rejection(self, engine_requests[0], str(error))
-            return
-        except VLLMValidationError as error:
-            if inproc:
-                raise
-            request_error = RequestError(code="validation_error", message=str(error))
-            send_gr_rejection(self, engine_requests[0], str(error), error=request_error)
-            return
+        except GRDeviceRequestError as error:
+            raise GRAdmissionError(str(error)) from error
+        except (GRAdmissionError, VLLMValidationError):
+            raise
         except Exception:
             handler = getattr(self, "_handle_request_preproc_error", None)
             if handler is None:

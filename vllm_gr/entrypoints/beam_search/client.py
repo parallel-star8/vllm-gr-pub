@@ -36,6 +36,7 @@ from vllm_gr.v1.beam.batch_contracts import (
     BeamBatchRequest,
     BeamBatchResult,
     GRAdmissionError,
+    GRLocalAdmissionError,
     materialize_beam_result,
 )
 
@@ -169,7 +170,9 @@ class BeamSearchClient:
 
             # A synchronous in-process failure has already unwound admission
             # and frontend routing. Aborting by ID could cancel an older owner.
-            if not isinstance(getattr(self.engine, "engine_core", None), GRInprocClient):
+            if not isinstance(exc, GRLocalAdmissionError) and not isinstance(
+                getattr(self.engine, "engine_core", None), GRInprocClient
+            ):
                 _run_sync_cleanup(lambda: abort(request.batch_id), request.batch_id)
             raise failure_exception(_submission_failure(exc)) from exc
         return BeamSearchSession(
@@ -276,7 +279,8 @@ class AsyncBeamSearchClient:
         except (EngineDeadError, GracefulHTTPError):
             raise
         except Exception as exc:
-            await self._rollback_submission(request.batch_id, submission)
+            if not isinstance(exc, GRLocalAdmissionError):
+                await self._rollback_submission(request.batch_id, submission)
             raise failure_exception(_submission_failure(exc)) from exc
         return BeamSearchSession(
             batch_id=request.batch_id,
@@ -294,6 +298,9 @@ class AsyncBeamSearchClient:
             if submission is not None:
                 try:
                     await submission
+                except GRLocalAdmissionError:
+                    # The shielded submission was rejected before any send.
+                    return
                 except EngineDeadError:
                     raise
                 except (Exception, asyncio.CancelledError):

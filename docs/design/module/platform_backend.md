@@ -166,6 +166,22 @@ Disable both graphs with `gr.beam_graph_enabled: false` and
 `gr.prefill_graph_enabled: false`. The MLU build uses the prepared
 [vendor runtime](../../getting_started/installation.md#mlu-runtime).
 
+In an MLU child, `prepare_gr_engine_child()` imports `vllm_mlu.mlu_hijack`
+and installs the [GR key filter](../../../vllm_gr/platforms/mlu/config_patch.py)
+on `MluConfig.from_vllm_config` before routing the process entry. Ordinary
+engines still call the vendor entry. A single-rank GR engine constructs
+`GREngineCoreProc` directly. MLU inherits the no-op `prepare_gr_core_config`
+because the integration needs the filter whenever the vendor parses the
+configuration. Calling the parser eagerly would run it an extra time and
+can change the attention configuration.
+
+This relies on the pinned vendor entry having no additional single-rank
+initialization before Core construction. The host tests cover import order
+and routing only. Verify that assumption against the installed
+`vllm-mlu` wrapper and smoke-test both an ordinary and a GR child on MLU.
+If the wrapper performs required initialization, reproduce that step in
+`MLUGRPlatform.prepare_gr_core_config` before bypassing it.
+
 [MLUGRAsyncScheduler](../../../vllm_gr/v1/core/sched/mlu_scheduler.py) composes
 the GR scheduler mixin with the vendor's asynchronous scheduler. GR selects
 this class per Beam engine. The composition preserves the vendor's

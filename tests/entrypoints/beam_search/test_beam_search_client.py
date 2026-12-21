@@ -564,6 +564,9 @@ def test_inproc_step_failure_reaches_the_caller_with_its_cause() -> None:
             raise AssertionError("cleanup is waiting for a session that cannot retire")
         return False
 
+    from tests.helpers.gr_config import worker_config
+    from vllm_gr.config import GRConfig
+
     core_client = object.__new__(GRInprocClient)
     core_client.engine_core = SimpleNamespace(
         submit_gr_session=lambda batch: None,
@@ -574,6 +577,7 @@ def test_inproc_step_failure_reaches_the_caller_with_its_cause() -> None:
     )
     engine = SimpleNamespace(
         engine_core=core_client,
+        vllm_config=worker_config(GRConfig(beam_max_width=4)),
         output_processor=SimpleNamespace(
             add_request=lambda request, prompt: None,
             abort_requests=lambda ids, internal: [],

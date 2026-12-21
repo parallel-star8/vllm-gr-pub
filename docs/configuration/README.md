@@ -231,6 +231,12 @@ corresponding arguments are `async_scheduling=True` and
 `enable_chunked_prefill=False`. See the [catalog-constrained example](constraint_tables.md#validate-and-troubleshoot)
 or the [Ascend quickstart](../getting_started/quickstart.md#ascend).
 
+Keep the default data parallel backend (`data_parallel_backend="mp"`
+in Python or `--data-parallel-backend mp` on the CLI). GR Beam and
+`CUSTOM` attention reject the Ray data parallel backend even at DP=1.
+The native Ray actor bypasses GR worker readiness checks, engine controls
+and session dispatch. This also affects `CUSTOM` engines with Beam disabled.
+
 ### Beam graph execution
 
 Set `enforce-eager: true` (`enforce_eager=True` in Python) for a graph-free

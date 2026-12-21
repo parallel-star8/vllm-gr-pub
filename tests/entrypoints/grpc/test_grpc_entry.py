@@ -22,11 +22,12 @@ pytest.importorskip("smg_grpc_servicer", reason="install vllm-gr[grpc]")
 
 from google.protobuf import descriptor_pb2
 
-from tests.helpers.gr_config import publish_test_limits
+from tests.helpers.gr_config import publish_test_limits, worker_config
 from tests.v1.engine.test_gr_admission_queue import core as _admission_core_fixture
 from tests.v1.engine.test_gr_admission_queue import (
     scheduler as _admission_scheduler_fixture,
 )
+from vllm_gr.config import GRConfig
 from vllm_gr.entrypoints.grpc.generated import vllm_engine_pb2 as pb
 from vllm_gr.entrypoints.grpc.generated import vllm_engine_pb2_grpc as rpc
 from vllm_gr.entrypoints.grpc.serving import BeamVllmEngineServicer
@@ -69,8 +70,8 @@ def _trie_config(device: str) -> SimpleNamespace:
     return config
 
 
-def engine() -> SimpleNamespace:
-    vllm_config = SimpleNamespace()
+def engine(width: int = 2) -> SimpleNamespace:
+    vllm_config = worker_config(GRConfig(beam_max_width=width))
     publish_test_limits(vllm_config, "cuda")
     return SimpleNamespace(
         vllm_config=vllm_config,
@@ -288,7 +289,7 @@ def test_grpc_beam_deployment_defaults(override_schedule: bool, override_result:
 
 @pytest.mark.parametrize("result_width", [None, 1, 2])  # type: ignore[misc]
 def test_beam_options_map_to_execution_and_output_contracts(result_width: int | None) -> None:
-    servicer = BeamVllmEngineServicer(engine(), 0.0)
+    servicer = BeamVllmEngineServicer(engine(4), 0.0)
     request = message()
     request.sampling_params.n = 4
     request.beam_search.CopyFrom(
@@ -420,7 +421,6 @@ def test_prompt_and_generation_length_limit_after_truncation(
 @pytest.mark.l1  # type: ignore[misc]
 @pytest.mark.parametrize("allow_five", [False, True])  # type: ignore[misc]
 def test_generate_batch_requires_listed_prompt_count(allow_five: bool) -> None:
-    from vllm_gr.config import GRConfig
     from vllm_gr.config.models import DeploymentOptions
 
     async def run() -> None:
@@ -444,9 +444,29 @@ def test_generate_batch_requires_listed_prompt_count(allow_five: bool) -> None:
     asyncio.run(run())
 
 
+def test_grpc_rejects_beam_disabled_ray_without_submission() -> None:
+    async def run() -> None:
+        async with connection() as (stub, backend, submitted, servicer):
+            backend.vllm_config = SimpleNamespace(
+                additional_config={},
+                parallel_config=SimpleNamespace(data_parallel_backend="ray", data_parallel_size=1),
+            )
+            publish_test_limits(backend.vllm_config, "cuda")
+            with pytest.raises(grpc.aio.AioRpcError) as caught:
+                await stub.GenerateBatch(pb.BatchGenerateRequest(requests=[message()]), timeout=5)
+            assert caught.value.code() == grpc.StatusCode.INVALID_ARGUMENT
+            assert "gr.beam_width" in caught.value.details()
+            assert not submitted and not servicer._beam_tasks
+            backend.abort_gr_session.assert_not_awaited()
+            backend.release_gr_session.assert_not_awaited()
+
+    asyncio.run(run())
+
+
 def test_dynamic_beam_default_result_width_over_grpc() -> None:
     async def run() -> None:
         async with connection() as (stub, backend, submitted, servicer):
+            GRConfig(beam_max_width=4).write_to_vllm_config(backend.vllm_config)
             request = message()
             request.sampling_params.n = 4
             request.beam_search.beam_width = 4
@@ -842,6 +862,7 @@ def test_mixed_batch_queue_rejection_is_atomic_and_service_recovers(
 
     async def run() -> None:
         async with connection() as (stub, backend, submitted, servicer):
+            GRConfig(beam_max_width=4).write_to_vllm_config(backend.vllm_config)
             backend.output_processor = OutputProcessor(None, collect_stats=False)
             backend._run_output_handler = lambda: None
             delivered = []
@@ -1063,6 +1084,7 @@ def test_terminal_failure_status_and_subsequent_valid_request(width: int, code: 
 
             backend.wait_gr_session = rejected
             request = message()
+            GRConfig(beam_max_width=width).write_to_vllm_config(backend.vllm_config)
             request.sampling_params.n = width
             request.beam_search.beam_width = width
             with pytest.raises(grpc.aio.AioRpcError) as caught:
@@ -1084,6 +1106,7 @@ def test_terminal_failure_status_and_subsequent_valid_request(width: int, code: 
             backend.abort_gr_session.assert_not_called()
             backend.release_gr_session.reset_mock()
             backend.wait_gr_session = original_wait
+            GRConfig(beam_max_width=2).write_to_vllm_config(backend.vllm_config)
             response = await stub.GenerateBatch(
                 pb.BatchGenerateRequest(requests=[message()]), timeout=5
             )

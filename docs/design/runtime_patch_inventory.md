@@ -183,15 +183,23 @@ Installer: `vllm_gr.patch.install_engine_session_hooks` calls
 
 Only `EngineCoreProc.run_engine_core` is replaced on the native Core classes.
 An ordinary configuration calls the prepared native or vendor delegate once.
-Local GR processes require DP size 1 and rank 0. Both synchronous and asynchronous
-clients use the native manager, handshake, busy loop and shutdown state machine.
+Data-parallel engines without Beam, CUSTOM attention or User KV keep that
+delegate and both rank arguments even when they carry a GR configuration.
+Beam and User KV require DP size 1 and rank 0. Without Beam, CUSTOM attention
+on dense models uses one independent GR Core per DP rank. Each Core retains
+its global engine index and local device rank and checks Worker readiness
+before READY. Coordinated MoE DP requires a different process lifecycle and
+is unsupported for CUSTOM attention.
+Both synchronous and asynchronous clients use the native manager, handshake,
+busy loop and shutdown state machine.
 
 `GREngineCoreProc(EngineCoreProc, GREngineCore)` runs the same startup checks as
 the in-process GR client before READY. The GR Core selects the scheduler, checks
 opt-in User KV settings, verifies Worker readiness and binds live Trie capacity.
 A failed constructor releases its own resources. After construction, the child
 entry owns signal handling, failure notification and cleanup. Direct construction
-of native `EngineCore` does not activate GR.
+of native `EngineCore` does not activate GR. A cleanup error overrides a
+successful loop exit. A runtime failure or nonzero exit keeps its original status.
 
 The spawned entry exposes its delegate during `prepare_gr_engine_child()`.
 It restores cooperative outer wrappers afterwards. GR can replace a vendor

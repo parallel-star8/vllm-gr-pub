@@ -47,10 +47,13 @@ def test_wrong_mode_rejected_before_core_preprocessing() -> None:
     error = Mock()
     core = SimpleNamespace(
         scheduler=SimpleNamespace(gr_trie_count=1),
-        vllm_config=SimpleNamespace(scheduler_config=SimpleNamespace(async_scheduling=True)),
+        vllm_config=SimpleNamespace(
+            additional_config={}, scheduler_config=SimpleNamespace(async_scheduling=False)
+        ),
         preprocess_add_request=preprocess,
         _handle_request_preproc_error=error,
     )
+    GRConfig(beam_max_width=4).write_to_vllm_config(core.vllm_config)
     request = make_batch_request(3)
     GREngineCore.submit_gr_session(core, request)
     preprocess.assert_not_called()

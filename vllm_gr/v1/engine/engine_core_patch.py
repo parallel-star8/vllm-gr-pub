@@ -68,6 +68,30 @@ def _resolve_child_entrypoint(platform):
             EngineCoreProc.run_engine_core = staticmethod(current)
 
 
+def _use_gr_core(config, dp_rank: int) -> bool:
+    from vllm_gr.config import GRAttentionBackend, GRConfig
+    from vllm_gr.v1.engine.core import has_gr_config
+
+    if not has_gr_config(config):
+        return False
+    size = config.parallel_config.data_parallel_size
+    if size == 1 and dp_rank == 0:
+        return True
+
+    gr = GRConfig.from_vllm_config(config)
+    if gr.beam_max_width is not None or gr.user_kv.enabled:
+        raise ValueError("GR Beam requires data_parallel_size=1 and dp_rank=0")
+    if gr.attention_backend is not GRAttentionBackend.CUSTOM:
+        return False
+    # Dense DP runs independent Cores. Delegating CUSTOM to native vLLM
+    # would skip the GR Worker readiness check on each rank.
+    if not 0 <= dp_rank < size:
+        raise ValueError("GR CUSTOM dp_rank must be within data_parallel_size")
+    if config.model_config.is_moe:
+        raise ValueError("GR CUSTOM does not support coordinated MoE data parallelism")
+    return True
+
+
 def run_engine_core(*args, dp_rank: int = 0, local_dp_rank: int = 0, **kwargs):
     """Resolve vendor hooks locally before selecting exactly one child entry."""
     global _run_engine_core_active
@@ -77,16 +101,13 @@ def run_engine_core(*args, dp_rank: int = 0, local_dp_rank: int = 0, **kwargs):
     _run_engine_core_active = True
     try:
         from vllm_gr.platforms import get_current_gr_platform
-        from vllm_gr.v1.engine.core import has_gr_config
 
         integration = get_current_gr_platform(required=False)
         delegate, vendor_entry = _resolve_child_entrypoint(integration)
         config = kwargs.get("vllm_config")
-        if config is None or not has_gr_config(config):
+        if not _use_gr_core(config, dp_rank):
             return delegate(*args, dp_rank=dp_rank, local_dp_rank=local_dp_rank, **kwargs)
 
-        if config.parallel_config.data_parallel_size != 1 or dp_rank != 0:
-            raise ValueError("GR EngineCore requires data_parallel_size=1 and dp_rank=0")
         from vllm.v1.engine import core as native
 
         from vllm_gr.patch import initialize_engine_core_beam_patches
@@ -101,13 +122,13 @@ def run_engine_core(*args, dp_rank: int = 0, local_dp_rank: int = 0, **kwargs):
             raise RuntimeError("GR cannot bypass an unrecognized EngineCore process entrypoint")
 
         initialize_engine_core_beam_patches()
-        _run_gr_core(integration, *args, **kwargs)
+        _run_gr_core(integration, *args, dp_rank=dp_rank, local_dp_rank=local_dp_rank, **kwargs)
     finally:
         _run_engine_core_active = False
 
 
-def _run_gr_core(integration, *args, **kwargs):
-    """Mirror vLLM 0.34 single-rank bootstrap. Keep its handshake and busy loop."""
+def _run_gr_core(integration, *args, dp_rank: int = 0, local_dp_rank: int = 0, **kwargs):
+    """Start independent ranks with the native handshake and busy loop."""
     from vllm.v1.engine import EngineCoreRequestType
     from vllm.v1.engine import core as native
 
@@ -117,15 +138,23 @@ def _run_gr_core(integration, *args, **kwargs):
     if logging_config := getattr(config, "logging_config", None):
         native.configure_logging(logging_config)
     native.maybe_register_config_serialize_by_value()
-    native.set_process_title("EngineCore")
-    native.maybe_init_worker_tracer("vllm.engine_core", "engine_core", "EngineCore")
-    native.decorate_logs()
     parallel = config.parallel_config
+    title = "EngineCore"
+    if parallel.data_parallel_size > 1:
+        parallel.data_parallel_rank_local = local_dp_rank
+        title = f"EngineCore_DP{dp_rank}"
+        if config.kv_transfer_config is not None:
+            transfer = config.kv_transfer_config
+            transfer.engine_id = f"{transfer.engine_id}_dp{dp_rank}"
+    native.set_process_title(title)
+    native.maybe_init_worker_tracer("vllm.engine_core", "engine_core", title)
+    native.decorate_logs()
     if parallel.numa_bind:
-        native.numa_utils.log_current_affinity_state("EngineCore")
+        native.numa_utils.log_current_affinity_state(title)
 
     proc: GREngineCoreProc | None = None
     callback = None
+    normal_exit: SystemExit | None = None
     requested = clean_shutdown = False
     previous = {}
     cleanup_errors = []
@@ -139,7 +168,7 @@ def _run_gr_core(integration, *args, **kwargs):
         if requested:
             return
         requested = True
-        if signum == signal.SIGTERM and hasattr(native, "get_watch_dog"):
+        if signum == signal.SIGTERM:
             native.get_watch_dog().handle_failure(signal.Signals(signum).name)
         if proc is not None and proc.shutdown_state == native.EngineShutdownState.RUNNING:
             proc.shutdown_state = native.EngineShutdownState.REQUESTED
@@ -157,24 +186,26 @@ def _run_gr_core(integration, *args, **kwargs):
         for sig in (signal.SIGTERM, signal.SIGINT):
             previous[sig] = signal.signal(sig, request_shutdown)
         integration.prepare_gr_core_config(config)
-        parallel.data_parallel_index = 0
+        parallel.data_parallel_index = dp_rank
         parallel.reconfigure_for_independent_dp_rank()
-        proc = GREngineCoreProc(*args, engine_index=0, **kwargs)
+        proc = GREngineCoreProc(*args, engine_index=dp_rank, **kwargs)
         if requested:
             proc.shutdown_state = native.EngineShutdownState.REQUESTED
         callback = native.SignalCallback(wakeup)
-        if hasattr(native, "start_watch_dog"):
-            native.start_watch_dog("engine_0", config.watchdog_config, logger)
+        native.start_watch_dog(f"engine_{dp_rank}", config.watchdog_config, logger)
         proc.run_busy_loop()
     except SystemExit as exc:
+        if exc.code not in (None, 0):
+            raise
+        # vLLM signals normal loop completion with SystemExit. Defer it until
+        # cleanup has succeeded so a teardown failure reaches the parent.
+        normal_exit = exc
         clean_shutdown = (
-            exc.code in (None, 0)
-            and proc is not None
+            proc is not None
             and proc.shutdown_state == native.EngineShutdownState.SHUTTING_DOWN
             and not proc.has_work()
             and config.shutdown_timeout == 0
         )
-        raise
     except Exception:
         if proc is None:
             logger.exception("GR EngineCore failed to start")
@@ -197,9 +228,10 @@ def _run_gr_core(integration, *args, **kwargs):
 
             if current_platform.is_rocm():
                 cleanup(gc.freeze)
-    # Reached only when no exception or exit code was already propagating.
     if cleanup_errors:
         raise cleanup_errors[0]
+    if normal_exit is not None:
+        raise normal_exit
 
 
 def validate_engine_core_entrypoint_patch() -> str | None:

@@ -7,8 +7,11 @@ from __future__ import annotations
 from copy import copy
 from typing import TYPE_CHECKING
 
-from vllm_gr.config import GRConfig
-from vllm_gr.config.execution import validate_gr_execution_config
+from vllm_gr.config import GRAttentionBackend, GRConfig
+from vllm_gr.config.execution import (
+    validate_gr_core_backend,
+    validate_gr_execution_config,
+)
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -20,6 +23,8 @@ def select_gr_scheduler(config: VllmConfig) -> None:
     """Preserve native defaults outside Beam and reject unsupported Beam policies."""
     gr = GRConfig.from_vllm_config(config)
     if gr.beam_max_width is None:
+        if gr.attention_backend is GRAttentionBackend.CUSTOM:
+            validate_gr_core_backend(config)
         return
     validate_gr_execution_config(config)
 
