@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import threading
 from typing import Any
 
 from vllm.v1.engine import EngineCoreRequestType
@@ -39,6 +40,7 @@ def process_input_sockets(
         decode_engine_core_payload,
     )
 
+    self._gr_input_thread = threading.current_thread()
     config = self.vllm_config
     decoders = build_engine_core_decoders(
         self.tensor_ipc_receiver,
@@ -84,8 +86,8 @@ def process_input_sockets(
 
         ready_event.set()
         del ready_event
-        while True:
-            for input_socket, _ in poller.poll():
+        while not self._gr_stop_input.is_set():
+            for input_socket, _ in poller.poll(250):
                 type_frame, *data_frames = input_socket.recv_multipart(copy=False)
                 if type_frame.buffer == b"READY":
                     assert input_socket == coord_socket

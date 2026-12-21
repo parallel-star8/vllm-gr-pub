@@ -202,15 +202,13 @@ def _socket_loop(
     """Real ZMQ transport; only poll termination is supplied by the test."""
     from vllm.v1.engine.core import EngineCoreProc
 
-    import vllm_gr.v1.engine.engine_core_patch as ecp
+    from vllm_gr.v1.engine.core_proc import GREngineCoreProc
+    from vllm_gr.v1.engine.wire import register_engine_core_request_types
 
-    ecp.apply_engine_core_request_patches()
+    register_engine_core_request_types()
     loop = (
-        ecp.UPSTREAM_PROCESS_INPUT_SOCKETS
-        if implementation == "native"
-        else EngineCoreProc.process_input_sockets
-    )
-    assert loop is not None
+        EngineCoreProc if implementation == "native" else GREngineCoreProc
+    ).process_input_sockets
     stop = Event()
     ready = Event()
     errors = []
@@ -227,7 +225,7 @@ def _socket_loop(
             assert not ready.is_set()
             return self.poller.register(*args)
 
-        def poll(self):
+        def poll(self, timeout=None):
             assert ready.is_set()
             while not stop.is_set():
                 events = self.poller.poll(20)
@@ -237,6 +235,7 @@ def _socket_loop(
 
     monkeypatch.setattr(zmq, "Poller", StoppablePoller)
     engine = _transport_engine(optional_features)
+    engine._gr_stop_input = stop
     identity = b"engine-1"
     sockets = []
     with zmq.Context() as context:
@@ -499,19 +498,21 @@ def test_retired_wire_bytes_rejected(value: bytes) -> None:
 
 @pytest.mark.l1
 def test_gr_handler_preserves_native_ft_pause():
-    from vllm.v1.engine.core import EngineCoreProc, FaultTolerancePause
+    from vllm.v1.engine.core import FaultTolerancePause
 
-    from vllm_gr.v1.engine.engine_core_patch import apply_engine_core_request_patches
+    from vllm_gr.v1.engine.core_proc import GREngineCoreProc
 
-    apply_engine_core_request_patches()
+    register_engine_core_request_types()
     sentinel = SimpleNamespace(pause_requested=False, engine_recovery_timeout_sec=17)
-    engine = SimpleNamespace(ft_sentinel=sentinel, model_executor=Mock())
+    engine = object.__new__(GREngineCoreProc)
+    engine.ft_sentinel = sentinel
+    engine.model_executor = Mock()
     kind = EngineCoreRequestType(b"\x06")
-    EngineCoreProc._handle_client_request(engine, kind, None)
+    engine._handle_client_request(kind, None)
     engine.model_executor.collective_rpc.assert_not_called()
     sentinel.pause_requested = True
     with pytest.raises(FaultTolerancePause):
-        EngineCoreProc._handle_client_request(engine, kind, None)
+        engine._handle_client_request(kind, None)
     rpc = engine.model_executor.collective_rpc
     rpc.assert_called_once()
     assert rpc.call_args.args == ("handle_ft_command",)

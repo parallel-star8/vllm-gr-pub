@@ -5,7 +5,6 @@
 
 from collections import deque
 from queue import Queue
-from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock
 
@@ -16,7 +15,7 @@ from vllm.utils.hashing import sha256
 from vllm.v1.core import kv_cache_utils
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher
 from vllm.v1.engine import EngineCoreOutput, EngineCoreRequestType, FinishReason
-from vllm.v1.engine.core import EngineCore, EngineCoreProc, EngineShutdownState
+from vllm.v1.engine.core import EngineShutdownState
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 
@@ -47,11 +46,9 @@ from vllm_gr.v1.core.sched.beam_async_scheduler import (
     consume_gr_retirement,
 )
 from vllm_gr.v1.core.sched.beam_session import GRResourceStatus, GRSessionStatus
-from vllm_gr.v1.engine.core import _handle_submit_gr_session
-from vllm_gr.v1.engine.engine_core_patch import (
-    apply_engine_core_request_patches,
-    make_patched_engine_init,
-)
+from vllm_gr.v1.engine.core import GREngineCore, _handle_submit_gr_session
+from vllm_gr.v1.engine.core_proc import GREngineCoreProc
+from vllm_gr.v1.engine.wire import register_engine_core_request_types
 
 scheduler = _scheduler_fixture
 
@@ -65,9 +62,10 @@ def batch(name, *, prompt=7, n=3, client=3):
     return msgspec.structs.replace(result, batch_id=name)
 
 
-def bare_core(scheduler, cls):
+def bare_core(scheduler, cls, trie_count=1):
     """Keep the actual preprocessing, dispatch, ADD and ERROR implementations."""
     core = object.__new__(cls)
+    scheduler.bind_gr_trie_count(trie_count)
     core.scheduler = scheduler
     core.vllm_config = scheduler.vllm_config
     core.batch_queue = deque(maxlen=2)
@@ -87,9 +85,9 @@ def bare_core(scheduler, cls):
 
 
 @pytest.fixture
-def core(scheduler):
-    apply_engine_core_request_patches()
-    core = bare_core(scheduler, EngineCoreProc)
+def core(scheduler, request):
+    register_engine_core_request_types()
+    core = bare_core(scheduler, GREngineCoreProc, getattr(request, "param", 2))
     core.input_queue = Queue()
     core.output_queue = Queue()
     core.aborts_queue = Queue()
@@ -267,10 +265,10 @@ def test_warm_batch_rechecks_prefill_budget_before_first_stage(core, evict):
     assert output.kv_transfer_params["gr_batch_result"].failure.code == PREFILL_BUDGET_EXCEEDED_CODE
 
 
-@pytest.mark.parametrize("count", [1, 2])
+@pytest.mark.parametrize("core", [1, 2], indirect=True)
 @pytest.mark.parametrize("via_socket", [False, True])
-def test_invalid_trie_rejected_before_native_add_and_engine_remains_usable(core, count, via_socket):
-    core._gr_trie_count = core.scheduler._gr_trie_count = count
+def test_invalid_trie_rejected_before_native_add_and_engine_remains_usable(core, via_socket):
+    count = core.scheduler.gr_trie_count
     bad = batch("bad-trie")
     bad = msgspec.structs.replace(
         bad, items=(msgspec.structs.replace(bad.items[0], trie_id=count),)
@@ -313,57 +311,6 @@ def test_negative_tokens_rejected_before_preprocessing(core, monkeypatch, via_so
     core._handle_submit_gr_session(batch("valid-after-negative"))
     core._process_input_queue()
     complete(core, "valid-after-negative")
-
-
-@pytest.mark.parametrize("counts", [[1], [2, 2], [1, 2], [], [0], [-1], [True], [1.5], [None]])
-def test_engine_startup_publishes_live_trie_count(counts, monkeypatch):
-    from tests.helpers.worker_readiness import config, worker_with_attention
-    from vllm_gr.v1.attention.backends.beam_attn import BeamAttentionBackend
-    from vllm_gr.v1.beam import admission
-    from vllm_gr.v1.engine.worker_readiness import worker_backend_readiness
-
-    monkeypatch.setattr(admission, "engine_request_validator", Mock())
-    value = config()
-    value.parallel_config.world_size = max(1, len(counts))
-    report = worker_backend_readiness(worker_with_attention(value, BeamAttentionBackend))
-    reports = [report | {"trie_count": n} for n in counts]
-    engine = SimpleNamespace()
-
-    def original(self):
-        self.vllm_config = value
-        self.scheduler = SimpleNamespace()
-        self.batch_queue = deque(maxlen=2)
-        self.batch_queue_size = 2
-        self.model_executor = SimpleNamespace(
-            collective_rpc=Mock(return_value=reports), shutdown=Mock()
-        )
-
-    initialize = make_patched_engine_init(original)
-    assert make_patched_engine_init(initialize) is initialize
-    if not counts or type(counts[0]) is not int or counts[0] < 1 or len(set(counts)) != 1:
-        with pytest.raises(RuntimeError, match="Trie count|worker reports"):
-            initialize(engine)
-        engine.model_executor.shutdown.assert_called_once_with()
-        assert not hasattr(engine, "_gr_trie_count")
-        assert not hasattr(engine.scheduler, "_gr_trie_count")
-    else:
-        initialize(engine)
-        assert engine._gr_trie_count == engine.scheduler._gr_trie_count == counts[0]
-        engine.model_executor.shutdown.assert_not_called()
-    engine.model_executor.collective_rpc.assert_called_once_with(worker_backend_readiness)
-
-
-def test_worker_reports_loaded_table_not_configuration() -> None:
-    from tests.helpers.worker_readiness import config, worker_with_attention
-    from vllm_gr.v1.attention.backends.beam_attn import BeamAttentionBackend
-    from vllm_gr.v1.engine import worker_readiness as readiness
-
-    instance = worker_with_attention(config(), BeamAttentionBackend)
-    assert readiness.worker_backend_readiness(instance)["trie_count"] == 1
-    instance.model_runner.constraint_backend = SimpleNamespace(
-        info=SimpleNamespace(table_metadata=SimpleNamespace(trie_count=3))
-    )
-    assert readiness.worker_backend_readiness(instance)["trie_count"] == 3
 
 
 def worker_receipt(scheduler: Any, scheduled: Any) -> ModelRunnerOutput:
@@ -619,7 +566,7 @@ def test_native_add_failure_still_escapes_without_publishing_gr_state(
 
 
 def test_inprocess_admission_error_propagates_to_caller(scheduler):
-    core = bare_core(scheduler, EngineCore)
+    core = bare_core(scheduler, GREngineCore)
     with pytest.raises(GRAdmissionError, match="total native KV capacity"):
         _handle_submit_gr_session(core, batch("bad", prompt=65))
     assert not scheduler.requests

@@ -204,7 +204,7 @@ def test_engine_core_child_uses_minimal_authoritative_initialization_path(
 
     engine_core_patch.run_engine_core()
 
-    assert calls == ["initialize", "run"]
+    assert calls == ["run"]
     platform.prepare_gr_engine_child.assert_called_once_with()
     platform.prepare_gr_engine.assert_not_called()
 
@@ -253,7 +253,7 @@ def test_engine_core_child_prepares_vendor_delegate_before_capture(
 
     engine_core_patch.run_engine_core(dp_rank=1)
 
-    assert calls == ["prepare", "initialize", "vendor", "native"]
+    assert calls == ["prepare", "vendor", "native"]
     if wrapper_installed:
         assert EngineCoreProc.run_engine_core is engine_core_patch.run_engine_core
         assert engine_core_patch.run_engine_core._original_run_engine_core is not native_entry
@@ -314,7 +314,7 @@ def test_engine_core_child_preserves_outer_plugin_wrapper(
 
     EngineCoreProc.run_engine_core(dp_rank=1)
 
-    expected = ["outer", "prepare", "initialize"]
+    expected = ["outer", "prepare"]
     if prepare_vendor_wrapper:
         expected.append("vendor")
     assert calls == [*expected, "native"]
@@ -452,11 +452,7 @@ def test_npu_spawn_patch_forces_spawn_only_when_npu_initialized(
     [
         ("AsyncMPClient", "submit_gr_session_async"),
         ("SyncMPClient", "submit_gr_session"),
-        ("InprocClient", "submit_gr_session"),
-        ("InprocClient", "get_output"),
-        ("InprocClient", "add_request"),
-        ("InprocClient", "abort_requests"),
-        ("InprocClient", "shutdown"),
+        ("EngineCoreClient", "make_client"),
     ],
 )  # type: ignore[misc]
 def test_client_validator_rejects_missing_client_patch(

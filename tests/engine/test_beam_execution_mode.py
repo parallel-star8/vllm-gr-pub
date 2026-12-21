@@ -46,6 +46,7 @@ def test_wrong_mode_rejected_before_core_preprocessing() -> None:
     preprocess = Mock()
     error = Mock()
     core = SimpleNamespace(
+        scheduler=SimpleNamespace(gr_trie_count=1),
         vllm_config=SimpleNamespace(scheduler_config=SimpleNamespace(async_scheduling=True)),
         preprocess_add_request=preprocess,
         _handle_request_preproc_error=error,

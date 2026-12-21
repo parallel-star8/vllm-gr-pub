@@ -300,6 +300,30 @@ class GRSchedulerMixin(_SchedulerBase):
             validate_gr_execution_config(config)
         super().__init__(*args, **kwargs)
 
+        self._gr_v1_sessions: dict[str, gr_sessions.GRSessionState] = {}
+        self._gr_progress = 0
+        self._gr_trie_count: int | None = None
+
+    def is_gr_session_retired(self, session_id: str) -> bool:
+        return session_id not in self._gr_v1_sessions
+
+    @property
+    def gr_progress(self) -> int:
+        return self._gr_progress
+
+    def bind_gr_trie_count(self, count: int) -> None:
+        if type(count) is not int or count < 1:
+            raise RuntimeError("Invalid GR Trie count")
+        if self._gr_trie_count is not None and self._gr_trie_count != count:
+            raise RuntimeError("GR Trie count cannot change after startup")
+        self._gr_trie_count = count
+
+    @property
+    def gr_trie_count(self) -> int:
+        if self._gr_trie_count is None:
+            raise RuntimeError("GR Trie count is not initialized")
+        return self._gr_trie_count
+
     def has_requests(self) -> bool:
         return super().has_requests() or gr_sessions.has_gr_cleanup_work(self)
 

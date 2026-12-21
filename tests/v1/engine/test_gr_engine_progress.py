@@ -8,11 +8,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from vllm_gr.v1.engine.engine_core_patch import make_patched_process_engine_step
-
-
-def _native_step(engine: Any) -> bool:
-    raise AssertionError("the V1 step adapter should execute step_fn directly")
+from vllm_gr.v1.engine.core_proc import GREngineCoreProc
 
 
 @pytest.mark.parametrize(  # type: ignore[misc]
@@ -33,16 +29,16 @@ def test_progress_backoff_preserves_native_outputs(
     has_requests: bool,
     should_sleep: bool,
 ) -> None:
-    from vllm_gr.v1.engine import engine_core_patch
+    from vllm_gr.v1.engine import core_proc
 
     events: list[Any] = []
     sleep = Mock()
-    monkeypatch.setattr(engine_core_patch.time, "sleep", sleep)
-    scheduler = SimpleNamespace(_gr_progress=0, has_requests=lambda: has_requests)
+    monkeypatch.setattr(core_proc.time, "sleep", sleep)
+    scheduler = SimpleNamespace(gr_progress=0, has_requests=lambda: has_requests)
     output = object()
 
     def step() -> tuple[dict[int, object], bool]:
-        scheduler._gr_progress += int(progress)
+        scheduler.gr_progress += int(progress)
         return {2: output}, model_executed
 
     engine = SimpleNamespace(
@@ -52,9 +48,7 @@ def test_progress_backoff_preserves_native_outputs(
         output_queue=SimpleNamespace(put_nowait=lambda item: events.append(("output", item))),
         post_step=lambda executed: events.append(("post", executed)),
     )
-    wrapper = make_patched_process_engine_step(_native_step)
-    assert make_patched_process_engine_step(wrapper) is wrapper
-    assert wrapper(engine) is model_executed
+    assert GREngineCoreProc._process_engine_step(engine) is model_executed
     assert events == [("output", (2, output)), ("post", model_executed)]
     if should_sleep:
         sleep.assert_called_once_with(0.001)
@@ -64,13 +58,13 @@ def test_progress_backoff_preserves_native_outputs(
 
 def test_step_failure_propagates_without_fabricating_output() -> None:
     engine = SimpleNamespace(
-        scheduler=SimpleNamespace(_gr_progress=0),
+        scheduler=SimpleNamespace(gr_progress=0),
         step_fn=Mock(side_effect=RuntimeError("worker failed")),
         output_queue=SimpleNamespace(put_nowait=Mock()),
         post_step=Mock(),
     )
     with pytest.raises(RuntimeError, match="worker failed"):
-        make_patched_process_engine_step(_native_step)(engine)
+        GREngineCoreProc._process_engine_step(engine)
     engine.output_queue.put_nowait.assert_not_called()
     engine.post_step.assert_not_called()
 

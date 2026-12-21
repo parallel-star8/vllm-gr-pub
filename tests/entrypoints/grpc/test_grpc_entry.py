@@ -754,7 +754,9 @@ def test_invalid_trie_uses_core_admission_and_service_recovers(
             backend.vllm_config = _trie_config(device)
             original_submit = backend.submit_gr_session
             core = SimpleNamespace(
-                _gr_trie_count=trie_count, input_queue=Queue(), vllm_config=backend.vllm_config
+                scheduler=SimpleNamespace(gr_trie_count=trie_count),
+                input_queue=Queue(),
+                vllm_config=backend.vllm_config,
             )
 
             async def submit(request: Any) -> Any:
@@ -811,7 +813,6 @@ def test_mixed_batch_queue_rejection_is_atomic_and_service_recovers(
     core.vllm_config.device_config.device = torch.device("cuda")
     core.vllm_config.scheduler_config.async_scheduling = True
     core.vllm_config.scheduler_config.enable_chunked_prefill = False
-    core._gr_trie_count = core.scheduler._gr_trie_count = 2
     core.add_request = Mock(wraps=core.add_request)
     core.preprocess_add_request = Mock(wraps=core.preprocess_add_request)
     free_blocks = core.scheduler.kv_cache_manager.block_pool.get_num_free_blocks()

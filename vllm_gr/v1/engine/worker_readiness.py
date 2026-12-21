@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-import logging
 from typing import Any
 
 from vllm_gr.config import GRAttentionBackend, GRConfig
@@ -15,8 +14,6 @@ from vllm_gr.v1.worker.readiness import (
     _runtime_versions,
     worker_backend_readiness,
 )
-
-logger = logging.getLogger(__name__)
 
 
 def validate_worker_readiness(config: Any, reports: Any, *, expected_workers: int) -> int:
@@ -136,23 +133,16 @@ def verify_engine_backend_readiness(engine: Any) -> int | None:
         return None
     parallel = config.parallel_config
     expected = parallel.world_size
-    try:
-        if gr.beam_max_width is not None:
-            from vllm_gr.v1.engine.core import validate_gr_batch_queue
+    if gr.beam_max_width is not None:
+        from vllm_gr.v1.engine.core import validate_gr_batch_queue
 
-            validate_gr_batch_queue(engine)
-        if expected > 1 and parallel.distributed_executor_backend == "external_launcher":
-            reports = _external_launcher_reports(engine.model_executor, expected)
-        else:
-            reports = engine.model_executor.collective_rpc(worker_backend_readiness)
-        trie_count = validate_worker_readiness(config, reports, expected_workers=expected)
-        from vllm_gr.v1.beam.admission import engine_request_validator
+        validate_gr_batch_queue(engine)
+    if expected > 1 and parallel.distributed_executor_backend == "external_launcher":
+        reports = _external_launcher_reports(engine.model_executor, expected)
+    else:
+        reports = engine.model_executor.collective_rpc(worker_backend_readiness)
+    trie_count = validate_worker_readiness(config, reports, expected_workers=expected)
+    from vllm_gr.v1.beam.admission import engine_request_validator
 
-        engine._gr_validate_platform_request = engine_request_validator(config)
-        return trie_count
-    except BaseException:
-        try:
-            engine.model_executor.shutdown()
-        except Exception:
-            logger.exception("Failed to shut down executor after GR initialization failure")
-        raise
+    engine._gr_validate_platform_request = engine_request_validator(config)
+    return trie_count

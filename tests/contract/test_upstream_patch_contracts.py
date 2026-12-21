@@ -129,19 +129,12 @@ def test_core_hot_update_utility_contracts(monkeypatch: pytest.MonkeyPatch) -> N
     ]
     assert _parameter_names(EngineCoreProc.resume_scheduler) == ["self"]
 
-    class Core(EngineCoreProc):
-        pass
+    from vllm_gr.v1.engine.core_proc import GREngineCoreProc
 
-    native_pause, native_resume = Core.pause_scheduler, Core.resume_scheduler
-    hot_update.install_core_hot_update_hooks(Core)
-    installed = {
-        name: getattr(Core, name) for name in ("service_status", "pause", "resume", "reload_trie")
-    }
-    hot_update.install_core_hot_update_hooks(Core)
-    assert all(getattr(Core, name) is method for name, method in installed.items())
-    assert Core.pause_scheduler is native_pause and Core.resume_scheduler is native_resume
-
-    core = object.__new__(Core)
+    for name in ("service_status", "pause", "resume", "reload_trie"):
+        assert getattr(GREngineCoreProc, name) is getattr(hot_update, name)
+    assert GREngineCoreProc.resume_scheduler is EngineCoreProc.resume_scheduler
+    core = object.__new__(GREngineCoreProc)
     pending = Future()
     native_pause_call = Mock(return_value=pending)
     native_resume_call = Mock()
@@ -165,20 +158,17 @@ def test_user_pause_preserves_native_cache_and_admission_policy(mode: str) -> No
 
     from vllm.v1.core.sched.interface import PauseState
     from vllm.v1.engine import EngineCoreRequestType
-    from vllm.v1.engine.core import CheckpointState, EngineCoreProc, EngineShutdownState
+    from vllm.v1.engine.core import CheckpointState, EngineShutdownState
     from vllm.v1.request import RequestStatus
 
     from tests.helpers.beam_requests import make_batch_request
     from vllm_gr.v1.core.sched.beam_session import GRSessionStatus
-    from vllm_gr.v1.engine.engine_core_patch import apply_engine_core_request_patches
+    from vllm_gr.v1.engine.core_proc import GREngineCoreProc
+    from vllm_gr.v1.engine.wire import register_engine_core_request_types
 
-    apply_engine_core_request_patches()
-    installed = EngineCoreProc.pause_scheduler
-    apply_engine_core_request_patches()
-    assert EngineCoreProc.pause_scheduler is installed
-
+    register_engine_core_request_types()
     # Exercise native pause_generation, its idle callback and resume without a model.
-    core = object.__new__(EngineCoreProc)
+    core = object.__new__(GREngineCoreProc)
     core._checkpoint_state = CheckpointState.RUNNING
     core._kv_cache_reclaimable = False
     core._idle_state_callbacks = []
@@ -247,25 +237,25 @@ def test_user_pause_preserves_native_cache_and_admission_policy(mode: str) -> No
 
 @pytest.mark.l1
 def test_pause_guard_forwards_independent_reset_flags() -> None:
-    from unittest.mock import Mock
+    from unittest.mock import Mock, patch
 
-    from vllm_gr.v1.engine.engine_core_patch import make_patched_pause_scheduler
+    from vllm.v1.engine.core import EngineCore, EngineCoreProc
 
-    original = Mock(spec=[])
-    guarded = make_patched_pause_scheduler(original)
-    core = object()
-    assert guarded(core, "wait", True, False, True) is original.return_value
-    original.assert_called_once_with(
-        core, mode="wait", clear_cache=True, reset_connector=False, reset_mm_cache=True
-    )
-    with pytest.raises(TypeError):
-        guarded(core, reset_mm_caches=False)
+    from vllm_gr.v1.engine.core import GREngineCore
+    from vllm_gr.v1.engine.core_proc import GREngineCoreProc
 
-    original.reset_mock()
-    guarded(core)
-    original.assert_called_once_with(
-        core, mode="abort", clear_cache=True, reset_connector=True, reset_mm_cache=True
-    )
+    for cls, native in ((GREngineCore, EngineCore), (GREngineCoreProc, EngineCoreProc)):
+        core = object.__new__(cls)
+        core.scheduler = Mock()
+        with patch.object(native, "pause_scheduler", autospec=True) as original:
+            assert core.pause_scheduler("wait", True, False, True) is original.return_value
+            original.assert_called_once_with(core, "wait", True, False, True)
+            with pytest.raises(TypeError):
+                core.pause_scheduler(reset_mm_caches=False)
+
+            original.reset_mock()
+            core.pause_scheduler(reset_mm_cache=False)
+            original.assert_called_once_with(core, "abort", True, reset_mm_cache=False)
 
 
 def test_scheduler_contracts() -> None:
