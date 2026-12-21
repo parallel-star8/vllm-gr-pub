@@ -742,12 +742,7 @@ def test_trie_selection_over_grpc(binary: bool, method: str, device: str) -> Non
 def test_invalid_trie_uses_core_admission_and_service_recovers(
     trie_count: int, method: str, device: str
 ) -> None:
-    from queue import Queue
-
-    from vllm_gr.v1.engine.core import _handle_submit_gr_session
-    from vllm_gr.v1.engine.wire import register_engine_core_request_types
-
-    register_engine_core_request_types()
+    from vllm_gr.v1.engine.core import _validate_gr_submission
 
     async def run() -> None:
         async with connection() as (stub, backend, submitted, servicer):
@@ -755,13 +750,12 @@ def test_invalid_trie_uses_core_admission_and_service_recovers(
             original_submit = backend.submit_gr_session
             core = SimpleNamespace(
                 scheduler=SimpleNamespace(gr_trie_count=trie_count),
-                input_queue=Queue(),
                 vllm_config=backend.vllm_config,
             )
 
             async def submit(request: Any) -> Any:
                 # Exercise the real Core admission boundary against the loaded count.
-                _handle_submit_gr_session(core, request)
+                _validate_gr_submission(core, request)
                 return await original_submit(request)
 
             backend.submit_gr_session = submit
@@ -779,12 +773,11 @@ def test_invalid_trie_uses_core_admission_and_service_recovers(
                 await invoke()
             assert caught.value.code() == grpc.StatusCode.INVALID_ARGUMENT
             assert "trie_id is outside the loaded constraint table" in caught.value.details()
-            assert not submitted and core.input_queue.empty()
+            assert not submitted
             assert not servicer._beam_tasks
             request.ClearField("trie_id")
             await invoke()
             assert len(submitted) == 1 and submitted[0].items[0].trie_id == 0
-            assert not core.input_queue.empty()
 
     asyncio.run(run())
 
@@ -800,7 +793,7 @@ def test_mixed_batch_queue_rejection_is_atomic_and_service_recovers(
     from vllm.v1.engine import EngineCoreOutputs
     from vllm.v1.engine.output_processor import OutputProcessor
 
-    from tests.v1.engine.test_gr_admission_queue import worker_receipt
+    from tests.v1.engine.test_gr_admission_queue import enqueue_gr_batch, worker_receipt
     from vllm_gr.v1.beam.dispatch import GR_BATCH_RESULT_ATTR
     from vllm_gr.v1.engine.beam_session_client import (
         submit_gr_session_async,
@@ -857,7 +850,7 @@ def test_mixed_batch_queue_rejection_is_atomic_and_service_recovers(
                 submitted.append(request)
                 for item in request.items:
                     item.request.client_index = 3
-                core._handle_submit_gr_session(request)
+                enqueue_gr_batch(core, request)
                 core._process_input_queue()
                 if core.scheduler.has_requests():
                     finish_batch(request)

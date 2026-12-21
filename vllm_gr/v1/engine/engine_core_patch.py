@@ -44,29 +44,25 @@ def patch_engine_core_process_entrypoint() -> None:
     EngineCoreProc.run_engine_core = staticmethod(run_engine_core)
 
 
-def _prepare_child(integration):
+def _resolve_child_entrypoint(platform):
+    """Expose the native delegate while a vendor imports its process hooks."""
     from vllm.v1.engine.core import EngineCoreProc
 
     current = EngineCoreProc.run_engine_core
     installed = _has_gr_entrypoint(current)
-    # Spawn reimports this module. Only consult saved state when the GR
-    # wrapper is actually bound in this interpreter.
-    delegate = _check_delegate(
-        getattr(run_engine_core, "_original_run_engine_core", None) if installed else current
-    )
-    if integration is None:
-        return delegate
     if installed:
-        EngineCoreProc.run_engine_core = staticmethod(delegate)
+        # Vendor wrappers may capture the current target at import.
+        original = _check_delegate(getattr(run_engine_core, "_original_run_engine_core", None))
+        EngineCoreProc.run_engine_core = staticmethod(original)
     try:
-        integration.prepare_gr_engine_child()
-        prepared = EngineCoreProc.run_engine_core
-        if _has_gr_entrypoint(prepared):
-            prepared = getattr(run_engine_core, "_original_run_engine_core", None)
-        delegate = _check_delegate(prepared)
+        vendor_entry = platform.prepare_gr_engine_child()
+        delegate = EngineCoreProc.run_engine_core
+        if _has_gr_entrypoint(delegate):
+            delegate = getattr(run_engine_core, "_original_run_engine_core", None)
+        delegate = _check_delegate(delegate)
         if installed:
             setattr(run_engine_core, "_original_run_engine_core", delegate)
-        return delegate
+        return delegate, vendor_entry
     finally:
         if installed:
             EngineCoreProc.run_engine_core = staticmethod(current)
@@ -84,22 +80,24 @@ def run_engine_core(*args, dp_rank: int = 0, local_dp_rank: int = 0, **kwargs):
         from vllm_gr.v1.engine.core import has_gr_config
 
         integration = get_current_gr_platform(required=False)
-        delegate = _prepare_child(integration)
+        delegate, vendor_entry = _resolve_child_entrypoint(integration)
         config = kwargs.get("vllm_config")
         if config is None or not has_gr_config(config):
             return delegate(*args, dp_rank=dp_rank, local_dp_rank=local_dp_rank, **kwargs)
 
         if config.parallel_config.data_parallel_size != 1 or dp_rank != 0:
             raise ValueError("GR EngineCore requires data_parallel_size=1 and dp_rank=0")
-        from vllm_gr.patch import initialize_engine_core_beam_patches
-        from vllm_gr.platforms.interface import GRPlatform
+        from vllm.v1.engine import core as native
 
-        # A vendor target may perform mandatory work before creating a Core.
-        # Only bypass it when the integration provides a child preparation hook.
-        if getattr(delegate, "__module__", None) != "vllm.v1.engine.core" and (
-            integration is None
-            or type(integration).prepare_gr_engine_child is GRPlatform.prepare_gr_engine_child
-        ):
+        from vllm_gr.patch import initialize_engine_core_beam_patches
+
+        # A platform hook alone does not establish that an unrelated wrapper
+        # is safe to skip. Require the exact vendor entry it prepared.
+        is_native = (
+            getattr(delegate, "__globals__", None) is vars(native)
+            and delegate.__qualname__ == "EngineCoreProc.run_engine_core"
+        )
+        if not is_native and delegate is not vendor_entry:
             raise RuntimeError("GR cannot bypass an unrecognized EngineCore process entrypoint")
 
         initialize_engine_core_beam_patches()
@@ -158,8 +156,7 @@ def _run_gr_core(integration, *args, **kwargs):
     try:
         for sig in (signal.SIGTERM, signal.SIGINT):
             previous[sig] = signal.signal(sig, request_shutdown)
-        if integration is not None:
-            integration.prepare_gr_core_config(config)
+        integration.prepare_gr_core_config(config)
         parallel.data_parallel_index = 0
         parallel.reconfigure_for_independent_dp_rank()
         proc = GREngineCoreProc(*args, engine_index=0, **kwargs)
@@ -220,17 +217,15 @@ def validate_engine_core_entrypoint_patch() -> str | None:
 
 def validate_engine_core_request_patch() -> str | None:
     from vllm_gr.v1.engine import hot_update
-    from vllm_gr.v1.engine.core import (
-        GREngineCore,
-        _handle_submit_gr_session,
-        is_gr_session_retired,
-    )
+    from vllm_gr.v1.engine.core import GREngineCore
     from vllm_gr.v1.engine.core_proc import GREngineCoreProc
     from vllm_gr.v1.engine.core_socket import process_input_sockets
 
+    for name in ("submit_gr_session", "is_gr_session_retired"):
+        method = vars(GREngineCore).get(name)
+        if not callable(method) or getattr(GREngineCoreProc, name, None) is not method:
+            return f"Missing GR Core method: {name}"
     methods = {
-        "_handle_submit_gr_session": _handle_submit_gr_session,
-        "is_gr_session_retired": is_gr_session_retired,
         "service_status": hot_update.service_status,
         "pause": hot_update.pause,
         "resume": hot_update.resume,

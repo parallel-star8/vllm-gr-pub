@@ -187,7 +187,7 @@ def test_plain_native_core_skips_gr_startup() -> None:
     install_engine_session_hooks()
     assert vars(EngineCore) == original
     assert all(vars(EngineCoreProc)[k] is v for k, v in proc.items() if k != "run_engine_core")
-    assert not hasattr(EngineCore, "_handle_submit_gr_session")
+    assert not hasattr(EngineCore, "submit_gr_session")
 
 
 def test_native_scheduler_keeps_its_own_step() -> None:

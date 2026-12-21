@@ -521,21 +521,25 @@ def test_gr_handler_preserves_native_ft_pause():
 
 
 def test_gr_dispatch_only_admits_v1(monkeypatch) -> None:
-    from vllm_gr.v1.engine import core
+    from vllm.v1.engine.core import EngineCoreProc
+
+    from vllm_gr.v1.engine.core_proc import GREngineCoreProc
 
     register_engine_core_request_types()
-    handled = []
-    engine = SimpleNamespace()
-    batch = object()
-    monkeypatch.setattr(core, "_admit_gr_session", lambda *args: handled.append(args))
-    for kind in UPSTREAM_REQUEST_WIRE_VALUES:
-        assert not core.dispatch_gr_engine_core_input(
-            engine, getattr(EngineCoreRequestType, kind), batch
-        )
-    assert core.dispatch_gr_engine_core_input(
-        engine, EngineCoreRequestType.SUBMIT_GR_SESSION, batch
-    )
-    assert handled == [(engine, batch)]
+    engine = object.__new__(GREngineCoreProc)
+    engine.submit_gr_session = Mock()
+    engine._reject_add_in_shutdown = Mock(return_value=False)
+    batch = SimpleNamespace(items=[SimpleNamespace(request=_native_request())])
+    native = Mock()
+    monkeypatch.setattr(EngineCoreProc, "_handle_client_request", native)
+    for name in UPSTREAM_REQUEST_WIRE_VALUES:
+        kind = getattr(EngineCoreRequestType, name)
+        engine._handle_client_request(kind, batch)
+        native.assert_called_with(kind, batch)
+    engine.submit_gr_session.assert_not_called()
+    engine._handle_client_request(EngineCoreRequestType.SUBMIT_GR_SESSION, batch)
+    engine.submit_gr_session.assert_called_once_with(batch)
+    assert native.call_count == len(UPSTREAM_REQUEST_WIRE_VALUES)
 
 
 @pytest.mark.l1
@@ -552,10 +556,10 @@ def test_legacy_engine_import_uses_same_module(old, owner):
 
 @pytest.mark.l1
 def test_legacy_engine_symbols_resolve_to_runtime_owners():
-    from vllm_gr.v1.engine import core, core_client, core_client_patch, core_socket
+    from vllm_gr.v1.engine import core_client, core_client_patch, core_proc, core_socket
     from vllm_gr.v1.engine.engine_core_patch import run_engine_core
 
-    assert core.process_input_sockets is core_socket.process_input_sockets
+    assert core_proc.GREngineCoreProc.process_input_sockets is core_socket.process_input_sockets
     assert core_client_patch.inproc_engine_failure is core_client.inproc_engine_failure
     assert run_engine_core.__module__ == "vllm_gr.v1.engine.engine_core_patch"
 

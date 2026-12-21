@@ -17,7 +17,6 @@ from vllm.outputs import RequestError
 from vllm.v1.engine import (
     EngineCoreOutput,
     EngineCoreOutputs,
-    EngineCoreRequestType,
     FinishReason,
 )
 from vllm.v1.engine.core import EngineCore
@@ -28,30 +27,15 @@ from vllm_gr.config.scheduler import select_gr_scheduler
 from vllm_gr.v1.beam.batch_contracts import (
     BEAM_BATCH_PROTOCOL_VERSION,
     BeamBatchFailure,
+    BeamBatchRequest,
     BeamBatchResult,
     GRAdmissionError,
     admission_rejected,
 )
 from vllm_gr.v1.engine import hot_update
-from vllm_gr.v1.engine.core_socket import process_input_sockets as process_input_sockets
 from vllm_gr.v1.engine.prompt_hash_memo import preprocess_gr_prompt
 
 logger = init_logger(__name__)
-
-
-def validate_gr_batch_queue(engine: Any) -> None:
-    """Check the native queue and its configured limit before dispatching Beam work."""
-    queue = getattr(engine, "batch_queue", None)
-    size = getattr(engine, "batch_queue_size", 0)
-    if queue is None or size < 2:
-        raise RuntimeError(
-            "beam_search requires a non-blocking EngineCore batch queue with at least two slots"
-        )
-    capacity = getattr(queue, "maxlen", None)
-    if capacity is not None and capacity < size:
-        raise RuntimeError(
-            f"EngineCore batch queue capacity {capacity} is smaller than batch_queue_size {size}"
-        )
 
 
 def has_gr_config(runtime: Any) -> bool:
@@ -85,11 +69,6 @@ def check_gr_pause(scheduler: Any, mode: str, clear_cache: bool) -> None:
         )
 
 
-def is_gr_session_retired(self: Any, session_id: str) -> bool:
-    """Ordered Core-thread query; never block the thread that drains BatchQueue."""
-    return self.scheduler.is_gr_session_retired(session_id)
-
-
 def send_gr_rejection(
     engine: Any, engine_request: Any, message: str, *, error: RequestError | None = None
 ) -> None:
@@ -119,158 +98,22 @@ def send_gr_rejection(
     )
 
 
-def _handle_submit_gr_session(self, batch_request) -> None:
-    """Keep a caller-formed batch atomic across the input-thread boundary."""
-    if not batch_request.items:
-        logger.error("Rejecting an empty beam_search batch")
-        return
-    try:
-        from vllm_gr.v1.engine.beam_admission import validate_gr_request
+def _validate_gr_submission(self, batch_request) -> None:
+    from vllm_gr.v1.engine.beam_admission import validate_gr_request
 
+    try:
         validate_gr_request(
             batch_request,
             config=getattr(self, "vllm_config", None),
             trie_count=self.scheduler.gr_trie_count,
         )
     except ValueError as error:
-        # A malformed batch is a request rejection, not a preprocessing fault.
-        if getattr(self, "output_queue", None) is None:
-            raise GRAdmissionError(str(error)) from error
-        send_gr_rejection(self, batch_request.items[0].request, str(error))
-        return
-    except Exception:
-        handler = getattr(self, "_handle_request_preproc_error", None)
-        if handler is None:
-            raise
-        handler(batch_request.items[0].request)
-        return
-    if hasattr(self, "input_queue"):
-        self.input_queue.put_nowait((EngineCoreRequestType.SUBMIT_GR_SESSION, batch_request))
-        return
-    _admit_gr_session(self, batch_request)
-
-
-def _admit_gr_session(self, batch_request) -> None:
-    """Preprocess and admit one complete GR session on the core thread."""
-    if not batch_request.items:
-        logger.error("Rejecting an empty beam_search batch")
-        return
-    engine_requests = tuple(item.request for item in batch_request.items)
-    if getattr(self, "reject_new_requests", False):
-        error = RequestError(
-            code="engine_paused",
-            message="Generation is paused. Please retry after it resumes.",
-            retryable=True,
-        )
-        if getattr(self, "output_queue", None) is None:
-            raise error.to_exception()
-        send_gr_rejection(self, engine_requests[0], error.message, error=error)
-        return
-    try:
-        from vllm_gr.config.execution import validate_gr_execution_config
-        from vllm_gr.platforms.errors import GRDeviceRequestError
-        from vllm_gr.v1.beam.admission import validate_gr_device_config
-        from vllm_gr.v1.engine.beam_admission import validate_gr_request
-
-        validate_gr_request(
-            batch_request,
-            config=getattr(self, "vllm_config", None),
-            trie_count=self.scheduler.gr_trie_count,
-        )
-    except ValueError as error:
-        # The request is answerable, so it must not take the preprocessing
-        # error path: that one logs a traceback and sends a bare
-        # FinishReason.ERROR, which the frontend can only read as a fault.
-        # In-process callers have no output socket, so the rejection travels
-        # to them as the exception the multiprocess handler encodes.
-        if getattr(self, "output_queue", None) is None:
-            raise GRAdmissionError(str(error)) from error
-        send_gr_rejection(self, engine_requests[0], str(error))
-        return
-    try:
-        # Deployment configuration stays on the preprocessing error path: an
-        # engine started with the wrong settings is a server fault, not
-        # something the caller can fix by resending.
-        validate_gr_execution_config(self.vllm_config)
-        validate_gr_device_config(self.vllm_config, batch_request)
-        validate_platform_request = getattr(self, "_gr_validate_platform_request", None)
-        if validate_platform_request is not None:
-            validate_platform_request(batch_request)
-        validate_gr_batch_queue(self)
-        preprocessed_batch = []
-        for engine_request in engine_requests:
-            tokens = engine_request.prompt_token_ids
-            if tokens.max() > np.iinfo(np.int32).max:
-                raise GRAdmissionError("GR prompt token IDs must fit in signed int32")
-            owned_request = copy(engine_request)
-            owned_request.prompt_token_ids = tokens.astype(np.int32)
-            if engine_request.block_hashes is not None:
-                owned_request.block_hashes = engine_request.block_hashes.copy()
-            # Native Request construction only reads nested sampling fields. GR
-            # replaces stop_token_ids below; it never mutates the original list.
-            # The Worker separately detaches every mutable field it retains.
-            owned_request.sampling_params = copy(engine_request.sampling_params)
-            preprocessed_batch.append(preprocess_gr_prompt(self, owned_request))
-    except (GRAdmissionError, GRDeviceRequestError) as error:
-        # Device-specific request limits have the same answerable rejection
-        # contract as shared validation. Deployment faults still use the
-        # preprocessing handler below.
-        if getattr(self, "output_queue", None) is None:
-            raise GRAdmissionError(str(error)) from error
-        send_gr_rejection(self, engine_requests[0], str(error))
-        return
-    except VLLMValidationError as error:
-        if getattr(self, "output_queue", None) is None:
-            raise
-        request_error = RequestError(code="validation_error", message=str(error))
-        send_gr_rejection(self, engine_requests[0], str(error), error=request_error)
-        return
-    except Exception:
-        handler = getattr(self, "_handle_request_preproc_error", None)
-        if handler is None:
-            raise  # InprocClient has no output-socket error handler.
-        # The batch has one external result channel, owned by the first item.
-        handler(engine_requests[0])
-        return
-    for member_index, preprocessed in enumerate(preprocessed_batch):
-        native_request = preprocessed[0]
-        # GR owns stop-token/EOS handling. Native tokens are placeholders for
-        # the device-owned batch state and cannot terminate members alone.
-        native_request.sampling_params.ignore_eos = True
-        native_request.sampling_params.stop_token_ids = []
-        native_request.gr_batch_request = batch_request
-        native_request.gr_batch_member_index = member_index
-        # SUBMIT_GR_SESSION reaches this handler as one busy-loop message, so
-        # native scheduling cannot observe a partially inserted batch.
-        self.add_request(*preprocessed)
-
-
-# ---------------------------------------------------------------------------
-# Narrow GR input dispatch (socket adapter + busy-loop fallback)
-# ---------------------------------------------------------------------------
-
-
-def dispatch_gr_engine_core_input(self, request_type, payload) -> bool:
-    """Handle vLLM-GR EngineCore request types.
-
-    Returns True when the type is owned by GR and has been consumed, so
-    callers skip upstream ADD/ABORT/generic enqueue.  Used by the GR
-    process request handler so GR messages are
-    never logged as unrecognized.
-    """
-    from vllm.v1.engine import EngineCoreRequestType
-
-    if request_type == EngineCoreRequestType.SUBMIT_GR_SESSION:
-        _admit_gr_session(self, payload)
-        return True
-    return False
+        raise GRAdmissionError(str(error)) from error
 
 
 class GREngineCore(EngineCore):
     """GR lifecycle for an explicitly constructed Core with a resolved GR config."""
 
-    _handle_submit_gr_session = _handle_submit_gr_session
-    is_gr_session_retired = is_gr_session_retired
     service_status = hot_update.service_status
     pause = hot_update.pause
     resume = hot_update.resume
@@ -329,6 +172,98 @@ class GREngineCore(EngineCore):
             init_user_kv_cache(self, config)
         if config.beam_max_width is not None:
             self.scheduler.bind_gr_trie_count(trie_count)
+
+    def is_gr_session_retired(self, session_id: str) -> bool:
+        """Query on the Core thread without blocking the next BatchQueue drain."""
+        return self.scheduler.is_gr_session_retired(session_id)
+
+    def submit_gr_session(self, batch_request: BeamBatchRequest) -> None:
+        """Preprocess and admit one complete GR session on the core thread."""
+        if not batch_request.items:
+            logger.error("Rejecting an empty beam_search batch")
+            return
+        engine_requests = tuple(item.request for item in batch_request.items)
+        inproc = getattr(self, "output_queue", None) is None
+        paused = getattr(self, "reject_new_requests", False)
+        # Preserve the in-process argument error priority. The MP busy loop
+        # rejects new work during shutdown or pause before inspecting its payload.
+        if paused:
+            if inproc:
+                _validate_gr_submission(self, batch_request)
+            error = RequestError(
+                code="engine_paused",
+                message="Generation is paused. Please retry after it resumes.",
+                retryable=True,
+            )
+            if inproc:
+                raise error.to_exception()
+            send_gr_rejection(self, engine_requests[0], error.message, error=error)
+            return
+        try:
+            from vllm_gr.config.execution import validate_gr_execution_config
+            from vllm_gr.platforms.errors import GRDeviceRequestError
+            from vllm_gr.v1.beam.admission import validate_gr_device_config
+
+            _validate_gr_submission(self, batch_request)
+            # Deployment configuration stays on the preprocessing error path: an
+            # engine started with the wrong settings is a server fault, not
+            # something the caller can fix by resending.
+            validate_gr_execution_config(self.vllm_config)
+            validate_gr_device_config(
+                self.vllm_config,
+                batch_request,
+                platform_validator=getattr(self, "_gr_validate_platform_request", None),
+            )
+            preprocessed_batch = []
+            for engine_request in engine_requests:
+                tokens = engine_request.prompt_token_ids
+                if tokens.max() > np.iinfo(np.int32).max:
+                    raise GRAdmissionError("GR prompt token IDs must fit in signed int32")
+                owned_request = copy(engine_request)
+                owned_request.prompt_token_ids = tokens.astype(np.int32)
+                if engine_request.block_hashes is not None:
+                    owned_request.block_hashes = engine_request.block_hashes.copy()
+                # Native Request construction only reads nested sampling fields. GR
+                # replaces stop_token_ids below; it never mutates the original list.
+                # The Worker separately detaches every mutable field it retains.
+                owned_request.sampling_params = copy(engine_request.sampling_params)
+                preprocessed_batch.append(preprocess_gr_prompt(self, owned_request))
+        except (GRAdmissionError, GRDeviceRequestError) as error:
+            # Device-specific request limits have the same answerable rejection
+            # contract as shared validation. Deployment faults still use the
+            # preprocessing handler below.
+            if inproc:
+                raise GRAdmissionError(str(error)) from error
+            send_gr_rejection(self, engine_requests[0], str(error))
+            return
+        except VLLMValidationError as error:
+            if inproc:
+                raise
+            request_error = RequestError(code="validation_error", message=str(error))
+            send_gr_rejection(self, engine_requests[0], str(error), error=request_error)
+            return
+        except Exception:
+            handler = getattr(self, "_handle_request_preproc_error", None)
+            if handler is None:
+                raise  # InprocClient has no output-socket error handler.
+            # The batch has one external result channel, owned by the first item.
+            handler(engine_requests[0])
+            return
+        for member_index, preprocessed in enumerate(preprocessed_batch):
+            native_request = preprocessed[0]
+            # GR owns stop-token/EOS handling. Native tokens are placeholders for
+            # the device-owned batch state and cannot terminate members alone.
+            native_request.sampling_params.ignore_eos = True
+            native_request.sampling_params.stop_token_ids = []
+            native_request.gr_batch_request = batch_request
+            native_request.gr_batch_member_index = member_index
+        members = tuple(entry[0] for entry in preprocessed_batch)
+        with self.scheduler.gr_batch_admission(batch_request, members):
+            for preprocessed in preprocessed_batch:
+                self.add_request(*preprocessed)
+                # Native Core has already invoked the abort/connector release hook.
+                if preprocessed[0].abort_immediately:
+                    raise GRAdmissionError("GR batch member aborted during admission")
 
     def pause_scheduler(self, mode="abort", clear_cache=True, *args, **kwargs):
         check_gr_pause(self.scheduler, mode, clear_cache)

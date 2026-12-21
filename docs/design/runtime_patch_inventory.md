@@ -194,12 +194,14 @@ entry owns signal handling, failure notification and cleanup. Direct constructio
 of native `EngineCore` does not activate GR.
 
 The spawned entry exposes its delegate during `prepare_gr_engine_child()`.
-It restores cooperative outer wrappers afterwards. MLU prepares its vendor
-hooks here. Native Ascend uses the standard vLLM process entry and reads GR
-settings directly from `additional_config`. Unsupported vendor targets fail
-before GR model loading.
+It restores cooperative outer wrappers afterwards. GR can replace a vendor
+entry only when the platform returns that exact callable. The default hook
+returns `None` and supports the native vLLM entry. MLU registers its hooks here.
+Native Ascend uses the standard vLLM process entry and reads GR settings
+directly from `additional_config`. Unsupported vendor targets fail before GR
+model loading.
 
-Beam readiness requires a live EngineCore BatchQueue and at least two
+At startup, Beam readiness requires a live EngineCore BatchQueue and at least two
 configured slots. A bounded queue must hold all configured slots.
 
 Risk: `critical`; process roles: `engine_core`

@@ -7,9 +7,19 @@ terminal result for the batch.
 
 ## How a batch runs
 
-The frontend prepares every prompt before submission. EngineCore preprocesses
-the request and registers its members on the core thread, so the scheduler sees
-the whole batch before running any member. The diagram follows an admitted
+The frontend prepares every prompt before submission. The socket thread
+queues the batch as one message. Both local execution paths call
+`GREngineCore.submit_gr_session` on the Core thread. It validates the whole
+batch once and preprocesses all members before the first native ADD.
+
+During `GRSchedulerMixin.gr_batch_admission`, the scheduler checks live limits
+and accepts only the expected native requests in order. It publishes the
+session and member IDs after the last ADD succeeds. If registration fails,
+the scheduler removes the batch's requests and pending finish notifications
+before returning control to the client. A failed rollback stops the engine.
+Direct scheduler submissions still require full validation.
+
+The diagram follows an admitted
 batch through one stage cycle and the terminal handoff. Solid arrows mark calls,
 dashed arrows mark replies and shaded notes mark stage boundaries.
 

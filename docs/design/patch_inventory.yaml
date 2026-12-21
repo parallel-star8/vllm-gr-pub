@@ -152,6 +152,7 @@ patches:
     GR pause rejects clearing the KV cache while keeping active GR sessions, before changing pause state.
     The spawned entrypoint exposes its native delegate during prepare_gr_engine_child() and preserves any outer
     plugin wrapper that already wraps GR through __wrapped__.
+    GR may replace only the native entry or the exact vendor callable returned by the child hook.
     MLU prepares vendor startup. Native Ascend uses the standard vLLM process entry.
     Beam readiness requires a live BatchQueue with at least two configured slots.
     Any finite capacity must be at least the configured queue size.

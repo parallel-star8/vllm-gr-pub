@@ -3,6 +3,7 @@
 """GR prompt hash reuse preserves the native vLLM hashing contract."""
 
 from collections import deque
+from contextlib import nullcontext
 from copy import copy
 from types import SimpleNamespace
 from typing import Any, cast
@@ -16,7 +17,7 @@ from vllm.v1.core import kv_cache_utils
 from vllm.v1.engine.core import EngineCore
 
 from tests.helpers.beam_requests import make_batch_request
-from vllm_gr.v1.engine.core import _admit_gr_session
+from vllm_gr.v1.engine.core import GREngineCore
 from vllm_gr.v1.engine.prompt_hash_memo import (
     _entry_charge,
     _PromptHashMemo,
@@ -32,7 +33,7 @@ _SEED = b"a" * 32
 class _Core:
     """Preprocessing and hashing remain native."""
 
-    scheduler = SimpleNamespace(gr_trie_count=1)
+    scheduler = SimpleNamespace(gr_trie_count=1, gr_batch_admission=lambda *_: nullcontext())
 
     def __init__(self) -> None:
         if not hasattr(native_engine, "PrefixHashConfig"):
@@ -278,8 +279,8 @@ def test_gr_admission_keeps_native_preprocessing_and_wire_request_ownership(
     wire_request = batch.items[0].request
     assert wire_request.prompt_token_ids.dtype == np.int64
 
-    _admit_gr_session(core, batch)
-    _admit_gr_session(core, batch)
+    GREngineCore.submit_gr_session(core, batch)
+    GREngineCore.submit_gr_session(core, batch)
     assert core.preprocessed == 2
     assert core.hashed_blocks == 1
     assert len(core.added) == 2

@@ -24,13 +24,6 @@ from vllm_gr.v1.engine.core_client import (
 )
 from vllm_gr.v1.engine.output_processor import make_patched_process_outputs
 
-
-def apply_request_type_patches() -> None:
-    from vllm_gr.v1.engine.wire import register_engine_core_request_types
-
-    register_engine_core_request_types()
-
-
 _native_make_client = EngineCoreClient.make_client
 _client_signature = signature(_native_make_client)
 
@@ -83,7 +76,9 @@ def apply_async_llm_patches() -> None:
 
 def apply_gr_session_patches() -> None:
     """Install GR transport in the frontend, including in-process engines."""
-    apply_request_type_patches()
+    from vllm_gr.v1.engine.wire import register_engine_core_request_types
+
+    register_engine_core_request_types()
     apply_engine_client_patches()
     apply_async_llm_patches()
 

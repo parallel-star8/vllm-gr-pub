@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from vllm.platforms.interface import Platform
@@ -92,8 +93,13 @@ class GRPlatform(Platform):
     def prepare_gr_engine(self) -> int:
         return 0
 
-    def prepare_gr_engine_child(self) -> None:
-        """Prepare native hooks before the spawned EngineCore captures its delegate."""
+    def prepare_gr_engine_child(self) -> Callable[..., object] | None:
+        """Prepare child hooks and identify the vendor entry GR can replace.
+
+        Return the actual callable only if GR startup covers its single-rank
+        prerequisites. An ordinary engine still invokes the installed entry.
+        """
+        return None
 
     def prepare_gr_core_config(self, vllm_config: VllmConfig) -> None:
         """Run vendor configuration before constructing a local GR process."""
