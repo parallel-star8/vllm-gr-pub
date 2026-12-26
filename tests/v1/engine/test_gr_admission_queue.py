@@ -982,6 +982,70 @@ def test_async_client_rejects_beam_before_registration():
 
 
 @pytest.mark.l2
+@pytest.mark.parametrize("missing", ["abort_requests", "call_utility", "is_gr_session_retired"])
+def test_sync_core_requires_cleanup_before_submission(missing):
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from vllm.exceptions import VLLMValidationError
+
+    from tests.v1.engine.test_inproc_engine_client import _frontend_engine
+    from vllm_gr.entrypoints.beam_search import client
+    from vllm_gr.v1.beam.batch_contracts import GRLocalAdmissionError
+
+    core = SimpleNamespace(submit_gr_session=Mock(), abort_requests=Mock(), call_utility=Mock())
+    if missing == "is_gr_session_retired":
+        core.engine_core = SimpleNamespace()
+    else:
+        setattr(core, missing, None)
+    engine, routes = _frontend_engine(core)
+    frontend = client.BeamSearchClient(SimpleNamespace(llm_engine=engine))
+    with (
+        patch.object(client, "_run_sync_cleanup") as cleanup,
+        pytest.raises(VLLMValidationError, match=missing) as error,
+    ):
+        frontend.submit_once(make_multi_batch_request())
+    assert isinstance(error.value.__cause__, GRLocalAdmissionError)
+    core.submit_gr_session.assert_not_called()
+    cleanup.assert_not_called()
+    assert not routes and not getattr(engine.output_processor, "_gr_beam_members", None)
+
+
+@pytest.mark.l2
+@pytest.mark.parametrize("missing", ["abort_requests_async", "call_utility_async"])
+def test_async_core_requires_cleanup_before_submission(missing):
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, patch
+
+    from vllm.exceptions import VLLMValidationError
+
+    from tests.v1.engine.test_inproc_engine_client import _frontend_engine
+    from vllm_gr.entrypoints.beam_search import client
+    from vllm_gr.v1.beam.batch_contracts import GRLocalAdmissionError
+
+    core = SimpleNamespace(
+        submit_gr_session_async=AsyncMock(),
+        abort_requests_async=AsyncMock(),
+        call_utility_async=AsyncMock(),
+    )
+    delattr(core, missing)
+    engine, routes = _frontend_engine(core)
+    engine._run_output_handler = Mock()
+    frontend = client.AsyncBeamSearchClient(engine_client=engine)
+    with (
+        patch.object(client, "_start_async_cleanup") as cleanup,
+        pytest.raises(VLLMValidationError, match=missing) as error,
+    ):
+        asyncio.run(frontend.submit_once(make_multi_batch_request()))
+    assert isinstance(error.value.__cause__, GRLocalAdmissionError)
+    core.submit_gr_session_async.assert_not_called()
+    engine._run_output_handler.assert_not_called()
+    cleanup.assert_not_called()
+    assert not routes and not getattr(engine.output_processor, "_gr_beam_members", None)
+
+
+@pytest.mark.l2
 @pytest.mark.parametrize("collision", ["both", "batch", "leader", "member"])
 def test_sync_mp_duplicate_preserves_original_route(collision):
     from types import SimpleNamespace

@@ -9,7 +9,7 @@ import gc
 import weakref
 from types import SimpleNamespace
 from typing import Any, NoReturn
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
@@ -55,6 +55,9 @@ class _FakeCore:
 
     def submit_gr_session(self, batch_request: Any) -> None:
         self.submitted.append(batch_request)
+
+    def is_gr_session_retired(self, session_id: str) -> bool:
+        return True
 
     def shutdown(self) -> None:
         self.shut_down = True
@@ -209,7 +212,7 @@ def _dead_mp_client() -> Any:
     def send(batch_request: Any) -> None:
         raise EngineDeadError()
 
-    return SimpleNamespace(submit_gr_session=send)
+    return SimpleNamespace(submit_gr_session=send, abort_requests=Mock(), call_utility=Mock())
 
 
 @pytest.mark.parametrize("make_core", [_dead_inproc_client, _dead_mp_client])  # type: ignore[misc]
@@ -231,7 +234,13 @@ def test_a_rejected_async_submission_leaves_no_frontend_state() -> None:
     async def dead(batch_request: Any) -> None:
         raise EngineDeadError()
 
-    engine, states = _frontend_engine(SimpleNamespace(submit_gr_session_async=dead))
+    engine, states = _frontend_engine(
+        SimpleNamespace(
+            submit_gr_session_async=dead,
+            abort_requests_async=AsyncMock(),
+            call_utility_async=AsyncMock(),
+        )
+    )
 
     async def run() -> None:
         for _ in range(3):
@@ -243,8 +252,6 @@ def test_a_rejected_async_submission_leaves_no_frontend_state() -> None:
 
 
 def test_async_beam_queue_admission_counts_all_members(monkeypatch: pytest.MonkeyPatch) -> None:
-    from unittest.mock import AsyncMock, Mock
-
     from vllm.exceptions import MaxQueuedTokensError, QueueOverflowError
     from vllm.v1.engine.async_llm import AsyncLLM
     from vllm.v1.engine.output_processor import OutputProcessor
@@ -274,7 +281,11 @@ def test_async_beam_queue_admission_counts_all_members(monkeypatch: pytest.Monke
         get_num_queued_tokens=processor.get_num_queued_tokens,
         _record_admission_rejection=lambda _: None,
         _run_output_handler=lambda: None,
-        engine_core=SimpleNamespace(submit_gr_session_async=send),
+        engine_core=SimpleNamespace(
+            submit_gr_session_async=send,
+            abort_requests_async=AsyncMock(),
+            call_utility_async=AsyncMock(),
+        ),
     )
     engine.check_admission = lambda count, request_id: AsyncLLM.check_admission(
         engine, count, request_id

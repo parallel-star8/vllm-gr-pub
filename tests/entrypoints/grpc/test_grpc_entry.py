@@ -891,7 +891,11 @@ def test_mixed_batch_queue_rejection_is_atomic_and_service_recovers(
             async def wait(session_id: str, handle: Any) -> Any:
                 return await wait_gr_session_async(backend, session_id, handle)
 
-            backend.engine_core = SimpleNamespace(submit_gr_session_async=send)
+            backend.engine_core = SimpleNamespace(
+                submit_gr_session_async=send,
+                abort_requests_async=AsyncMock(),
+                call_utility_async=AsyncMock(),
+            )
             backend.submit_gr_session = submit
             backend.wait_gr_session = wait
             original_close = servicer.client.close

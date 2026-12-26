@@ -135,6 +135,11 @@ def _validate_frontend_route(engine: Any, request: BeamBatchRequest) -> None:
                 raise GRDuplicateRequestError(f"GR request already exists: {request_id}")
 
 
+def _require_core_method(core: Any, name: str) -> None:
+    if not callable(getattr(core, name, None)):
+        raise GRLocalAdmissionError(f"GR Beam submission requires a callable {name}")
+
+
 def submit_gr_session_sync(engine: Any, request: BeamBatchRequest) -> BeamBatchRequest:
     _validate_frontend_route(engine, request)
     native_request = request.items[0].request
@@ -143,10 +148,14 @@ def submit_gr_session_sync(engine: Any, request: BeamBatchRequest) -> BeamBatchR
     from vllm_gr.v1.engine.core_client import send_beam_batch
 
     core = engine.engine_core
-    if not isinstance(core, SyncMPClient) and not callable(
-        getattr(core, "submit_gr_session", None)
-    ):
-        raise GRLocalAdmissionError("This EngineCore client does not support GR Beam submission")
+    if not isinstance(core, SyncMPClient):
+        _require_core_method(core, "submit_gr_session")
+        _require_core_method(core, "abort_requests")
+        # Match the retirement path used by abort_gr_session_sync.
+        if hasattr(core, "engine_core"):
+            _require_core_method(core.engine_core, "is_gr_session_retired")
+        else:
+            _require_core_method(core, "call_utility")
     engine.output_processor.add_request(native_request, None)
     try:
         if isinstance(core, SyncMPClient):
@@ -208,10 +217,10 @@ async def submit_gr_session_async(engine: Any, request: BeamBatchRequest) -> Asy
     _validate_frontend_route(engine, request)
     native_request = request.items[0].request
     core = engine.engine_core
-    if not isinstance(core, AsyncMPClient) and not callable(
-        getattr(core, "submit_gr_session_async", None)
-    ):
-        raise GRLocalAdmissionError("This EngineCore client does not support GR Beam submission")
+    if not isinstance(core, AsyncMPClient):
+        _require_core_method(core, "submit_gr_session_async")
+        _require_core_method(core, "abort_requests_async")
+        _require_core_method(core, "call_utility_async")
     scheduler = engine.scheduler_config
     count = len(request.items)
     engine.check_admission(count, native_request.request_id)
