@@ -19,7 +19,7 @@ from vllm.v1.engine import core as native
 from vllm_gr.config import GRAttentionBackend, GRConfig
 from vllm_gr.platforms.interface import GRPlatform
 from vllm_gr.v1.engine import core_proc
-from vllm_gr.v1.engine import engine_core_patch as entry
+from vllm_gr.v1.engine.compat import creation as entry
 
 pytestmark = [pytest.mark.cpu_test, pytest.mark.l2]
 
@@ -50,7 +50,7 @@ def test_gr_entry_prepares_vendor_once_without_calling_vendor_main() -> None:
         patch("vllm_gr.platforms.get_current_gr_platform", return_value=platform),
         patch.object(native.EngineCoreProc, "run_engine_core", staticmethod(entry.run_engine_core)),
         patch.object(entry.run_engine_core, "_original_run_engine_core", Mock(), create=True),
-        patch("vllm_gr.patch.initialize_engine_core_beam_patches") as install,
+        patch("vllm_gr.v1.engine.protocol.check_gr_wire_values") as install,
         patch.object(entry, "_run_gr_core") as launch,
     ):
         entry.run_engine_core("address", vllm_config=config)
@@ -96,7 +96,7 @@ def test_native_dp_with_disabled_beam_preserves_rank_and_delegate() -> None:
     with (
         patch("vllm_gr.platforms.get_current_gr_platform", return_value=GRPlatform()),
         patch.object(native.EngineCoreProc, "run_engine_core", staticmethod(delegate)),
-        patch("vllm_gr.patch.initialize_engine_core_beam_patches") as install,
+        patch("vllm_gr.v1.engine.protocol.check_gr_wire_values") as install,
         patch.object(entry, "_run_gr_core") as launch,
     ):
         for rank in (0, 1):
@@ -125,7 +125,7 @@ def test_custom_attention_dp_keeps_gr_readiness_and_native_rank_identity() -> No
             _child() as (proc, create, _),
             patch("vllm_gr.platforms.get_current_gr_platform", return_value=platform),
             patch.object(native.EngineCoreProc, "run_engine_core", staticmethod(vendor)),
-            patch("vllm_gr.patch.initialize_engine_core_beam_patches"),
+            patch("vllm_gr.v1.engine.protocol.check_gr_wire_values"),
             patch.object(native, "SignalCallback"),
         ):
             entry.run_engine_core(vllm_config=config, dp_rank=rank, local_dp_rank=0)
@@ -229,11 +229,17 @@ def test_failed_child_preparation_restores_outer_entry() -> None:
         original.assert_not_called()
 
 
-def test_missing_inherited_utility_invalidates_child_plan() -> None:
-    for method in ("reload_trie", "is_gr_session_retired", "submit_gr_session"):
-        with patch.object(core_proc.GREngineCoreProc, method, None):
-            assert entry.validate_engine_core_request_patch() is not None
-        assert entry.validate_engine_core_request_patch() is None
+def test_child_inherits_gr_session_and_service_methods() -> None:
+    from vllm_gr.v1.engine import hot_update
+    from vllm_gr.v1.engine.core import GREngineCore
+
+    for name in ("submit_gr_session", "is_gr_session_retired"):
+        assert getattr(core_proc.GREngineCoreProc, name) is vars(GREngineCore)[name]
+    for name in ("service_status", "pause", "resume", "reload_trie"):
+        for owner in (GREngineCore, core_proc.GREngineCoreProc):
+            assert getattr(owner, name) is getattr(hot_update, name)
+    for name in ("_handle_client_request", "_process_engine_step", "pause_scheduler"):
+        assert callable(vars(core_proc.GREngineCoreProc)[name])
 
 
 @contextmanager

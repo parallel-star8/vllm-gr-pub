@@ -7,7 +7,7 @@ from collections import deque
 from contextlib import nullcontext
 from types import MethodType, SimpleNamespace
 from typing import Any, cast
-from unittest.mock import Mock, call
+from unittest.mock import AsyncMock, Mock, call, patch
 
 import msgspec
 import pytest
@@ -25,9 +25,15 @@ from vllm.v1.engine import (
 )
 
 from tests.helpers.beam_requests import make_batch_request, make_multi_batch_request
-from tests.helpers.gr_config import publish_test_limits, worker_config
-from vllm_gr.config import GRConfig
+from tests.helpers.gr_config import publish_test_limits
 from vllm_gr.config.models import UserKVConfig
+from vllm_gr.entrypoints.beam_search.client import (
+    abort_gr_session_async,
+    abort_gr_session_sync,
+    submit_gr_session_async,
+    submit_gr_session_sync,
+    wait_gr_session_sync,
+)
 from vllm_gr.platforms.npu.user_kv import AscendUserKVGraphPolicy
 from vllm_gr.user_kv import USER_KV_EXTRA_ARG, UserKVRef, history_token_digest
 from vllm_gr.v1.beam.batch_contracts import (
@@ -47,6 +53,7 @@ from vllm_gr.v1.beam.dispatch import (
     GRStageKind,
     GRWorkerResult,
 )
+from vllm_gr.v1.beam.result import read_terminal_result as _terminal_result
 from vllm_gr.v1.core.sched.beam_async_scheduler import (
     _admit_owner,
     _first_prefill_cache_pins,
@@ -75,21 +82,8 @@ from vllm_gr.v1.core.sched.gr_scheduler import (
     _sync_gr_sessions_after_native_finish,
 )
 from vllm_gr.v1.core.user_kv_cache import UserKVCache
-from vllm_gr.v1.engine.beam_session_client import (
-    SyncGRSessionHandle,
-    _terminal_result,
-    abort_gr_session_async,
-    abort_gr_session_sync,
-    wait_gr_session_sync,
-)
 from vllm_gr.v1.engine.core import GREngineCore
-from vllm_gr.v1.engine.core_client import (
-    submit_gr_session_async as submit_gr_session_to_core_async,
-)
-from vllm_gr.v1.engine.core_client import (
-    sync_mp_submit_gr_session,
-)
-from vllm_gr.v1.engine.wire import register_engine_core_request_types
+from vllm_gr.v1.engine.core_proc import GREngineCoreProc
 
 
 class _RequestStub:
@@ -850,7 +844,9 @@ def test_backend_configuration_error_uses_request_error_channel() -> None:
         _handle_request_preproc_error=lambda native_request: errors.append(native_request),
     )
 
-    GREngineCore.submit_gr_session(engine, request)
+    core = object.__new__(GREngineCoreProc)
+    core.__dict__.update(vars(engine))
+    core.submit_gr_session(request)
 
     assert errors == [request.items[0].request]
 
@@ -864,10 +860,10 @@ def test_gr_submission_disables_native_stop_ownership() -> None:
     source.sampling_params.stop_token_ids = [2]
     added: list[Any] = []
 
-    def preprocess(owned: EngineCoreRequest) -> tuple[Request]:
+    def preprocess(owned: EngineCoreRequest) -> tuple[Request, int]:
         assert owned is not source
         assert owned.sampling_params is not source.sampling_params
-        return (Request.from_engine_core_request(owned, block_hasher=None),)
+        return (Request.from_engine_core_request(owned, block_hasher=None), 7)
 
     engine = SimpleNamespace(
         scheduler=SimpleNamespace(gr_trie_count=1, gr_batch_admission=lambda *_: nullcontext()),
@@ -880,15 +876,18 @@ def test_gr_submission_disables_native_stop_ownership() -> None:
         batch_queue=deque(maxlen=2),
         batch_queue_size=2,
         preprocess_add_request=preprocess,
-        add_request=lambda processed: added.append(processed),
+        add_request=lambda processed, wave: added.append((processed, wave)),
     )
     publish_test_limits(engine.vllm_config, "cuda")
 
-    GREngineCore.submit_gr_session(engine, request)
+    core = object.__new__(GREngineCore)
+    core.__dict__.update(vars(engine))
+    core.submit_gr_session(request)
 
     assert len(added) == 1
-    assert added[0].sampling_params.ignore_eos
-    assert added[0].sampling_params.stop_token_ids == []
+    assert added[0][1] == 7
+    assert added[0][0].sampling_params.ignore_eos
+    assert added[0][0].sampling_params.stop_token_ids == []
     assert source.sampling_params.stop_token_ids == [2]
 
 
@@ -1073,7 +1072,7 @@ def test_sync_wait_uses_the_native_external_output_id() -> None:
     result = wait_gr_session_sync(
         SimpleNamespace(step=step),
         request.batch_id,
-        SyncGRSessionHandle(request),
+        request,
     )
 
     assert result == expected
@@ -1082,39 +1081,39 @@ def test_sync_wait_uses_the_native_external_output_id() -> None:
 
 @pytest.mark.l1
 def test_mp_submit_without_beam_never_sends_or_starts_tasks() -> None:
-    client = SimpleNamespace(
-        vllm_config=SimpleNamespace(
-            additional_config={},
-            parallel_config=SimpleNamespace(data_parallel_size=1, data_parallel_backend="ray"),
-        ),
-        _send_input=Mock(),
-        _ensure_stats_update_task=Mock(),
-        _ensure_output_queue_task=Mock(),
-    )
-    with pytest.raises(GRAdmissionError, match="gr.beam_width"):
-        sync_mp_submit_gr_session(client, make_batch_request())
-    with pytest.raises(GRAdmissionError, match="gr.beam_width"):
-        asyncio.run(submit_gr_session_to_core_async(client, make_batch_request()))
-    client._send_input.assert_not_called()
-    client._ensure_stats_update_task.assert_not_called()
-    client._ensure_output_queue_task.assert_not_called()
+    from vllm.v1.engine.core_client import AsyncMPClient, SyncMPClient
+
+    for kind in (SyncMPClient, AsyncMPClient):
+        client = Mock(spec=kind)
+        client._send_input = Mock()
+        engine = SimpleNamespace(
+            engine_core=client,
+            vllm_config=SimpleNamespace(additional_config={}),
+            output_processor=Mock(),
+        )
+        with pytest.raises(GRAdmissionError, match="gr.beam_width"):
+            if kind is SyncMPClient:
+                submit_gr_session_sync(engine, make_batch_request())
+            else:
+                asyncio.run(submit_gr_session_async(engine, make_batch_request()))
+        engine.output_processor.add_request.assert_not_called()
+        client._send_input.assert_not_called()
+        if kind is AsyncMPClient:
+            client._ensure_output_queue_task.assert_not_called()
 
 
 def test_sync_mp_submit_defaults_the_missing_client_index() -> None:
-    register_engine_core_request_types()
-    request = make_batch_request()
-    sent = []
-    client = SimpleNamespace(
-        vllm_config=worker_config(GRConfig(beam_max_width=4)),
-        is_dp=False,
-        _send_input=lambda request_type, payload: sent.append((request_type, payload)),
-    )
+    from vllm.v1.engine.core_client import SyncMPClient
 
-    sync_mp_submit_gr_session(client, request)
+    from tests.v1.engine.test_inproc_engine_client import _frontend_engine
+    from vllm_gr.v1.engine.protocol import GRRequestType
 
-    assert request.items[0].request.client_index == 0
-    assert len(sent) == 1
-    assert sent[0][1] is request
+    request = make_multi_batch_request()
+    client = Mock(spec=SyncMPClient)
+    engine, _ = _frontend_engine(client)
+    assert submit_gr_session_sync(engine, request) is request
+    assert all(item.request.client_index == 0 for item in request.items)
+    client._send_input.assert_called_once_with(GRRequestType.SUBMIT_GR_SESSION, request)
 
 
 def _ranked_batch(first: int | None, second: int) -> BeamBatchRequest:
@@ -1130,72 +1129,50 @@ def _ranked_batch(first: int | None, second: int) -> BeamBatchRequest:
 @pytest.mark.l1
 @pytest.mark.parametrize("first", [None, 1])
 def test_dp_submit_rejects_mixed_ranks_before_routing(first: int | None) -> None:
-    from vllm_gr.v1.engine.beam_admission import validate_gr_request
-    from vllm_gr.v1.engine.beam_session_client import submit_gr_session_sync
+    from vllm_gr.v1.beam.admission import validate_gr_request
 
     batch = _ranked_batch(first, 0)
-    for submit in (submit_gr_session_sync, sync_mp_submit_gr_session):
-        with pytest.raises(ValueError, match="data_parallel_rank"):
-            submit(SimpleNamespace(), batch)
+    with pytest.raises(ValueError, match="data_parallel_rank"):
+        submit_gr_session_sync(SimpleNamespace(), batch)
     with pytest.raises(ValueError, match="data_parallel_rank"):
         validate_gr_request(batch)
     with pytest.raises(ValueError, match="data_parallel_rank"):
-        asyncio.run(submit_gr_session_to_core_async(SimpleNamespace(), batch))
+        asyncio.run(submit_gr_session_async(SimpleNamespace(), batch))
 
 
 @pytest.mark.l1
 def test_empty_batch_rejected_before_registration() -> None:
-    from vllm_gr.v1.engine.beam_session_client import (
-        submit_gr_session_async,
-        submit_gr_session_sync,
-    )
-
     batch = msgspec.structs.replace(make_batch_request(), items=())
-    for submit in (submit_gr_session_sync, sync_mp_submit_gr_session):
-        with pytest.raises(ValueError, match="must not be empty"):
-            submit(SimpleNamespace(), batch)
+    with pytest.raises(ValueError, match="must not be empty"):
+        submit_gr_session_sync(SimpleNamespace(), batch)
     with pytest.raises(ValueError, match="must not be empty"):
         asyncio.run(submit_gr_session_async(SimpleNamespace(), batch))
 
 
-def test_async_dp_submit_starts_stats_task_before_first_request() -> None:
-    register_engine_core_request_types()
+def test_async_mp_submit_checks_route_once_and_sends_whole_batch() -> None:
+    from vllm.v1.engine.core_client import AsyncMPClient
+
+    from tests.v1.engine.test_inproc_engine_client import _frontend_engine
+    from vllm_gr.v1.beam import batch_contracts
+    from vllm_gr.v1.engine.protocol import GRRequestType
+
     request = _ranked_batch(0, 0)
-    events: list[tuple[Any, ...]] = []
-
-    async def send_input(request_type: Any, payload: Any, engine: Any) -> None:
-        events.append(("send", request_type, payload, engine))
-
-    async def send_first_request(payload: Any) -> None:
-        events.append(("first", payload))
-
-    def route(native_request: Any) -> bytes:
-        assert native_request is request.items[0].request
-        assert native_request.data_parallel_rank == 0
-        return b"engine-0"
-
-    client = SimpleNamespace(
-        vllm_config=worker_config(GRConfig(beam_max_width=4)),
-        client_index=2,
-        current_wave=7,
-        engines_running=False,
-        first_req_send_socket=SimpleNamespace(send=send_first_request),
-        _ensure_stats_update_task=lambda: events.append(("stats",)),
-        _ensure_output_queue_task=lambda: events.append(("output",)),
-        get_core_engine_for_request=route,
-        _send_input=send_input,
+    client = Mock(spec=AsyncMPClient)
+    client.client_index = 2
+    client._send_input = AsyncMock()
+    engine, _ = _frontend_engine(client)
+    with patch.object(
+        batch_contracts,
+        "validate_gr_batch_routing",
+        wraps=batch_contracts.validate_gr_batch_routing,
+    ) as validate:
+        asyncio.run(submit_gr_session_async(engine, request))
+    validate.assert_called_once_with(
+        request, parallel_config=getattr(engine.vllm_config, "parallel_config", None)
     )
-
-    asyncio.run(submit_gr_session_to_core_async(client, request))
-
-    assert events[0] == ("stats",)
-    assert events[1][0] == "first"
-    assert events[2][0] == "send"
-    assert events[2][2] is request
-    assert events[2][3] == b"engine-0"
-    assert events[3:] == [("output",)]
-    assert request.items[0].request.client_index == 2
-    assert request.items[0].request.current_wave == 7
+    assert all(item.request.client_index == 2 for item in request.items)
+    client._send_input.assert_awaited_once_with(GRRequestType.SUBMIT_GR_SESSION, request)
+    client._ensure_output_queue_task.assert_called_once_with()
 
 
 def test_active_prefill_validates_worker_receipt_identity() -> None:

@@ -15,7 +15,7 @@ from unittest.mock import Mock
 
 import pytest
 from vllm.sampling_params import SamplingParams
-from vllm.v1.engine import EngineCoreRequest, EngineCoreRequestType, FinishReason
+from vllm.v1.engine import EngineCoreRequest, FinishReason
 from vllm.v1.engine.core import EngineShutdownState
 
 from vllm_gr.config import (
@@ -39,15 +39,9 @@ from vllm_gr.v1.beam.batch_contracts import (
 )
 from vllm_gr.v1.engine.core import GREngineCore
 from vllm_gr.v1.engine.core_proc import GREngineCoreProc
-from vllm_gr.v1.engine.wire import register_engine_core_request_types
+from vllm_gr.v1.engine.protocol import GRRequestType
 
 REASON = "For fixed-width Prefill, candidate_width must equal beam_width"
-
-
-@pytest.fixture(scope="module", autouse=True)
-def _register_gr_request_types() -> None:
-    # These tests bypass normal EngineCore startup, so initialize their wire ABI explicitly.
-    register_engine_core_request_types()
 
 
 def _config(
@@ -158,6 +152,7 @@ def _core(config: Any, *, inproc: bool = False) -> Any:
                 sampling_params=request.sampling_params,
                 abort_immediately=False,
             ),
+            0,
         )
     )
     core.add_request = Mock()
@@ -172,10 +167,10 @@ def _dispatch(core: Any, request: BeamBatchRequest, path: str) -> None:
         core._deferred_inputs = deque()
         core.has_work = lambda: True
         core._reported_idle = False
-        core.input_queue.put_nowait((EngineCoreRequestType.SUBMIT_GR_SESSION, request))
+        core.input_queue.put_nowait((GRRequestType.SUBMIT_GR_SESSION, request))
         core._process_input_queue()
     else:
-        core._handle_client_request(EngineCoreRequestType.SUBMIT_GR_SESSION, request)
+        core._handle_client_request(GRRequestType.SUBMIT_GR_SESSION, request)
     assert core.input_queue.empty()
 
 

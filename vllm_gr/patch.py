@@ -29,7 +29,6 @@ CORE_PATCH_IDS = (
     "GR-PATCH-004",
     "GR-PATCH-005",
     "GR-PATCH-007",
-    "GR-PATCH-008",
     "GR-PATCH-009",
     "GR-PATCH-010",
     "GR-PATCH-015",
@@ -101,34 +100,34 @@ def _module_patch(name: str, module_name: str, installer: str, validator: str) -
 
 def install_engine_session_hooks() -> None:
     """Install session transport for the frontend, in-process Core, and spawned Core."""
-    from vllm_gr.v1.engine.core_client_patch import apply_gr_session_patches
-    from vllm_gr.v1.engine.engine_core_patch import patch_engine_core_process_entrypoint
+    from vllm_gr.v1.engine.compat.creation import (
+        apply_engine_client_patches,
+        patch_engine_core_process_entrypoint,
+    )
+    from vllm_gr.v1.engine.compat.frontend import apply_frontend_patches
 
-    apply_gr_session_patches()
+    apply_engine_client_patches()
+    apply_frontend_patches()
     patch_engine_core_process_entrypoint()
 
 
 def _validate_engine_session_hooks() -> str | None:
     """Verify every target mutated by the grouped Beam engine installer."""
 
-    from vllm_gr.v1.engine.core_client_patch import (
-        validate_async_llm_patch,
+    from vllm_gr.v1.engine.compat.creation import (
         validate_engine_clients_patch,
-    )
-    from vllm_gr.v1.engine.engine_core_patch import (
         validate_engine_core_entrypoint_patch,
-        validate_engine_core_request_patch,
     )
-    from vllm_gr.v1.engine.wire import validate_request_types_patch
+    from vllm_gr.v1.engine.compat.frontend import validate_frontend_patches
+    from vllm_gr.v1.engine.protocol import validate_gr_wire_values
 
     failures = tuple(
         detail
         for detail in (
-            validate_request_types_patch(),
+            validate_gr_wire_values(),
             validate_engine_clients_patch(),
-            validate_async_llm_patch(),
+            validate_frontend_patches(),
             validate_engine_core_entrypoint_patch(),
-            validate_engine_core_request_patch(),
         )
         if detail is not None
     )
@@ -161,19 +160,6 @@ def _required_beam_patches() -> tuple[BeamPatch, ...]:
             name="batch_and_fork",
             apply=install_engine_session_hooks,
             verify=_validate_engine_session_hooks,
-        ),
-    )
-
-
-def _engine_core_beam_patches() -> tuple[BeamPatch, ...]:
-    """Return only responsibilities required inside an EngineCore process."""
-
-    return (
-        _module_patch(
-            "engine_core_requests",
-            "vllm_gr.v1.engine.engine_core_patch",
-            "register_engine_core_request_types",
-            "validate_engine_core_request_group",
         ),
     )
 
@@ -225,11 +211,6 @@ def _initialize_beam_patch_plan(patches: tuple[BeamPatch, ...]) -> BeamPatchRepo
 def initialize_required_beam_patches() -> BeamPatchReport:
     """Install the complete frontend/plugin Beam plan."""
     return _initialize_beam_patch_plan(_required_beam_patches())
-
-
-def initialize_engine_core_beam_patches() -> BeamPatchReport:
-    """Install only capabilities required by an EngineCore process."""
-    return _initialize_beam_patch_plan(_engine_core_beam_patches())
 
 
 def _apply_gr_beam_patches(integration: "GRPlatform") -> int:

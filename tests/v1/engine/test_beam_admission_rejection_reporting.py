@@ -1,73 +1,48 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
-"""A refused request has to reach its caller as the caller's own mistake.
+"""Route ordinary ADD refusals through native collectors and preserve SyncMP results."""
 
-The engine answers a request it will not run -- an ordinary one arriving while
-a beam session owns it, say -- with a bare ``FinishReason.ERROR`` output, and
-every serving loop turns that into an internal server error. The reason rides
-along in ``kv_transfer_params``. These tests pin both halves of recovering it:
-the frontend output processor parks the reason on its way past, and the shared
-generation-error check raises it as a client error instead of a server fault.
-"""
-
-from __future__ import annotations
-
+import asyncio
+from queue import Queue
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock, Mock
 
 import msgspec
 import pytest
-from vllm.entrypoints.generate.base.serving import GenerateBaseServing
-from vllm.exceptions import GenerationError, VLLMValidationError
-from vllm.v1.engine import EngineCoreOutput, FinishReason
-
-from vllm_gr.entrypoints.openai.beam_search_patch import (
-    patch_admission_rejection_reporting,
+from vllm.entrypoints.serve.exception_handling.error_response import (
+    create_error_response,
 )
+from vllm.exceptions import GenerationError, VLLMValidationError
+from vllm.sampling_params import RequestOutputKind, SamplingParams
+from vllm.v1.engine import (
+    EngineCoreOutput,
+    EngineCoreOutputs,
+    EngineCoreRequestType,
+    FinishReason,
+)
+from vllm.v1.engine.output_processor import OutputProcessor, RequestOutputCollector
+
+from tests.helpers.beam_requests import make_batch_request
 from vllm_gr.v1.beam.batch_contracts import (
     BEAM_BATCH_PROTOCOL_VERSION,
     GR_BATCH_RESULT_PARAM,
     BeamBatchFailure,
     BeamBatchResult,
+    GRAdmissionError,
     admission_rejected,
     admission_rejection,
 )
-from vllm_gr.v1.engine import output_processor
-from vllm_gr.v1.engine.output_processor import (
-    make_patched_process_outputs,
-    note_admission_rejections,
-    take_admission_rejection,
-)
+from vllm_gr.v1.engine.core_proc import GREngineCoreProc
 
-REASON = "Asynchronous scheduling requests cannot mix with ordinary or legacy Beam requests"
-# A second refusal, to tell two parked reasons apart.
-OTHER_REASON = "That is a different refusal"
-# Any code but the refusal: a broken engine or Worker, which stays a 500.
+pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
+REASON = "gr.beam_only accepts only GR Beam requests"
 ENGINE_FAULT = BeamBatchResult(
     BEAM_BATCH_PROTOCOL_VERSION,
     "cmpl-1",
     None,
     BeamBatchFailure("worker_protocol_error", "worker died", None),
 )
-
-
-def _record_outputs(self: Any, outputs: Any, *args: Any, **kwargs: Any) -> list[Any]:
-    """Stand-in for upstream's unbound ``OutputProcessor.process_outputs``."""
-    del args, kwargs
-    self.forwarded.append(list(outputs))
-    return []
-
-
-class _Processor:
-    """The little of ``OutputProcessor`` the parked reason lives on."""
-
-    def __init__(self) -> None:
-        self.request_states: dict[str, Any] = {}
-        self.forwarded: list[list[Any]] = []
-        # A plain function, because the patch reaches the original the way
-        # upstream's unbound method lookup does: ``original(self, outputs)``.
-        # A bound method here would receive the processor twice.
-        self.process_outputs = _record_outputs
 
 
 def error_output(request_id: str, params: dict[str, Any] | None = None) -> EngineCoreOutput:
@@ -83,74 +58,6 @@ def carrying(payload: Any, request_id: str = "cmpl-1") -> EngineCoreOutput:
 
 def refusal(request_id: str = "cmpl-1") -> EngineCoreOutput:
     return carrying(admission_rejected(request_id, REASON), request_id)
-
-
-def other_refusal(request_id: str) -> EngineCoreOutput:
-    return carrying(admission_rejected(request_id, OTHER_REASON), request_id)
-
-
-def client(processor: _Processor | None) -> Any:
-    """A stand-in for the frontend engine client the reason is parked on."""
-    return None if processor is None else SimpleNamespace(output_processor=processor)
-
-
-def serving(processor: _Processor | None) -> Any:
-    """A stand-in for ``GenerateBaseServing`` holding only what the patch reads."""
-    return SimpleNamespace(engine_client=client(processor))
-
-
-def raise_if_error(
-    processor: _Processor | None,
-    request_id: str = "cmpl-1",
-    client_request_id: str | None = None,
-) -> None:
-    """Run the serving layer's shared error check, patch and all."""
-    patch_admission_rejection_reporting()
-    # The frontend sets this while it handles a request; each request is its
-    # own task in production, so the test puts it back itself.
-    token = output_processor._CLIENT_REQUEST_ID.set(client_request_id)
-    try:
-        # Read through the class so the test exercises whatever patch is
-        # installed.
-        GenerateBaseServing._raise_if_error(serving(processor), "error", request_id)
-    finally:
-        output_processor._CLIENT_REQUEST_ID.reset(token)
-
-
-def test_ordinary_request_refusal_is_reported_as_a_client_error() -> None:
-    processor = _Processor()
-    note_admission_rejections(processor, [refusal()])
-
-    with pytest.raises(VLLMValidationError) as caught:
-        raise_if_error(processor)
-
-    assert str(caught.value) == REASON
-
-
-def test_a_refusal_is_reported_once() -> None:
-    processor = _Processor()
-    note_admission_rejections(processor, [refusal()])
-
-    with pytest.raises(VLLMValidationError):
-        raise_if_error(processor)
-
-    # The reason described one request. A later error for the same id is an
-    # engine fault again, not the same client mistake replayed.
-    with pytest.raises(GenerationError):
-        raise_if_error(processor)
-
-
-def test_every_other_engine_error_stays_a_server_error() -> None:
-    processor = _Processor()
-    note_admission_rejections(processor, [error_output("cmpl-1")])
-
-    with pytest.raises(GenerationError):
-        raise_if_error(processor)
-
-
-def test_an_engine_client_without_an_output_processor_is_unaffected() -> None:
-    with pytest.raises(GenerationError):
-        raise_if_error(None)
 
 
 @pytest.mark.parametrize(  # type: ignore[misc]
@@ -182,126 +89,105 @@ def test_a_refusal_carries_its_reason_across_the_wire() -> None:
     assert admission_rejection(carrying(wire)) == REASON
 
 
-def test_the_output_processor_parks_the_reason_and_forwards_the_output() -> None:
-    processor = _Processor()
-    wrapped = make_patched_process_outputs(processor.process_outputs)
-    refused = refusal()
-    other = error_output("cmpl-2")
-
-    wrapped(processor, [refused, other])
-
-    # Parking must not change what upstream processing sees.
-    assert [id(out) for out in processor.forwarded[0]] == [id(refused), id(other)]
-    assert take_admission_rejection(client(processor), "cmpl-1") == REASON
-    assert take_admission_rejection(client(processor), "cmpl-2") is None
-
-
-def test_parking_is_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(output_processor, "_ADMISSION_REJECTION_MAX", 2)
-    processor = _Processor()
-
-    note_admission_rejections(processor, [refusal(f"cmpl-{i}") for i in range(4)])
-
-    parked = getattr(processor, output_processor._ADMISSION_REJECTIONS_ATTR)
-    assert list(parked) == ["cmpl-2", "cmpl-3"]
+def _reject(request_id: str, message: str) -> EngineCoreOutput:
+    proc: Any = object.__new__(GREngineCoreProc)
+    proc.output_queue = Queue()
+    proc._reject_add_in_shutdown = Mock(return_value=False)
+    proc._reject_add_while_paused = Mock(return_value=False)
+    proc.add_request = Mock(side_effect=GRAdmissionError(message))
+    request = make_batch_request(request_id=request_id).items[0].request
+    request.client_index = 3
+    proc._handle_client_request(EngineCoreRequestType.ADD, (request, 0))
+    client, envelope = proc.output_queue.get_nowait()
+    assert client == 3
+    decoded: EngineCoreOutputs = msgspec.msgpack.decode(
+        msgspec.msgpack.encode(envelope), type=EngineCoreOutputs
+    )
+    assert list(decoded.finished_requests or ()) == [request_id]
+    return decoded.outputs[0]
 
 
-def test_an_id_that_extends_another_does_not_claim_its_refusal() -> None:
-    """A caller names its own request, so one id may extend another's."""
-    processor = _Processor()
-    note_admission_rejections(processor, [other_refusal("cmpl-1-child-0-884f2ecb")])
-
-    with pytest.raises(GenerationError):
-        raise_if_error(processor, "cmpl-1")
-
-
-def test_a_refusal_a_request_never_claims_is_not_reused() -> None:
-    """A refused V1 session reports off its own payload and claims nothing."""
-    processor = _Processor()
-    note_admission_rejections(processor, [refusal("cmpl-1-gr-beam-v1-9a1f0c")])
-
-    with pytest.raises(GenerationError):
-        raise_if_error(processor, "cmpl-1")
-
-
-def test_a_finished_request_leaves_no_refusal_for_the_next_one() -> None:
-    """An id the caller reuses must not inherit the first request's refusal."""
-    processor = _Processor()
-    note_admission_rejections(processor, [refusal("cmpl-1")])
-    note_admission_rejections(processor, [error_output("cmpl-1")])
-
-    with pytest.raises(GenerationError):
-        raise_if_error(processor, "cmpl-1")
+@pytest.mark.parametrize("kind", [RequestOutputKind.DELTA, RequestOutputKind.FINAL_ONLY])  # type: ignore[misc]
+def test_native_collectors_isolate_refusals_with_the_same_external_id(
+    kind: RequestOutputKind,
+) -> None:
+    processor = OutputProcessor(None, collect_stats=False)
+    queues = {}
+    for internal in ("cmpl-1", "cmpl-10"):
+        request = make_batch_request(request_id=internal).items[0].request
+        request.external_req_id = "same-caller-id"
+        queues[internal] = RequestOutputCollector(kind, internal)
+        processor.add_request(request, None, queue=queues[internal])
+    processor.process_outputs([_reject("cmpl-10", "other"), _reject("cmpl-1", REASON)])
+    for internal, reason in (("cmpl-1", REASON), ("cmpl-10", "other")):
+        with pytest.raises(VLLMValidationError) as exc:
+            queues[internal].get_nowait()
+        response = create_error_response(exc.value)
+        assert response.error.code == 400
+        assert response.error.message == reason
+        assert queues[internal].get_nowait() is None
+    assert not processor.request_states
+    assert not processor.external_req_ids
 
 
-def test_a_mapped_refusal_is_consumed_once_under_either_identity() -> None:
-    """The two exact identities refer to one consumable rejection."""
-    processor = _Processor()
-    note_admission_rejections(processor, [refusal("cmpl-1-8b31d4")])
-
-    output_processor.remember_client_request_id(processor, "caller-name", "cmpl-1-8b31d4")
-
-    with pytest.raises(VLLMValidationError) as caught:
-        raise_if_error(processor, "cmpl-1", "caller-name")
-
-    assert str(caught.value) == REASON
-    assert take_admission_rejection(client(processor), "cmpl-1-8b31d4") is None
-    assert take_admission_rejection(client(processor), "cmpl-1", "caller-name") is None
+def test_sync_mp_preserves_terminal_payload_without_collector() -> None:
+    processor = OutputProcessor(None, collect_stats=False)
+    request = make_batch_request().items[0].request
+    request.external_req_id = "caller"
+    processor.add_request(request, None)
+    output = _reject(request.request_id, REASON)
+    assert output.finish_reason == FinishReason.ERROR
+    results = processor.process_outputs([output]).request_outputs
+    assert len(results) == 1
+    assert admission_rejection(results[0]) == REASON
+    assert not processor.request_states
 
 
-def test_a_caller_name_finds_the_request_it_was_submitted_as() -> None:
-    """The engine extends the id it is handed, so the two names are paired."""
-    processor = _Processor()
-    note_admission_rejections(processor, [refusal("cmpl-1-0-884f2ecb")])
-    output_processor.remember_client_request_id(processor, "caller-name", "cmpl-1-0-884f2ecb")
+def test_child_refusal_cleans_up_parallel_sampling_siblings() -> None:
+    from vllm.v1.engine.async_llm import AsyncLLM
+    from vllm.v1.engine.parallel_sampling import ParentRequest
 
-    with pytest.raises(VLLMValidationError) as caught:
-        raise_if_error(processor, "cmpl-1", "caller-name")
+    processor = OutputProcessor(None, collect_stats=False)
+    request = make_batch_request().items[0].request
+    request.external_req_id = "caller"
+    params = SamplingParams(n=2)
+    request.sampling_params = params
+    parent = ParentRequest(request)
+    queue = RequestOutputCollector(params.output_kind, request.request_id)
+    children = []
+    for i in range(2):
+        child_id, sampling = parent.get_child_info(i)
+        children.append(child_id)
+        child = msgspec.structs.replace(request, request_id=child_id, sampling_params=sampling)
+        processor.add_request(child, None, parent, i, queue)
 
-    assert str(caught.value) == REASON
+    processor.process_outputs([_reject(children[0], REASON)])
+    abort = AsyncMock()
+    engine: Any = SimpleNamespace(
+        output_processor=processor,
+        engine_core=SimpleNamespace(abort_requests_async=abort),
+        add_request=AsyncMock(return_value=queue),
+        log_requests=False,
+    )
+    engine.abort = AsyncLLM.abort.__get__(engine)
 
+    async def generate() -> None:
+        with pytest.raises(VLLMValidationError, match=REASON):
+            await anext(AsyncLLM.generate(engine, request, params, request.request_id))
 
-def test_a_caller_name_does_not_answer_for_another_request() -> None:
-    """Both names are looked up exactly; neither is inferred from the other."""
-    processor = _Processor()
-    note_admission_rejections(processor, [refusal("cmpl-1-child-0-884f2ecb")])
-    output_processor.remember_client_request_id(processor, "caller-name", "cmpl-1-0-884f2ecb")
-
-    with pytest.raises(GenerationError):
-        raise_if_error(processor, "cmpl-1", "caller-name")
-
-
-def test_a_reused_caller_name_finds_the_latest_request_only() -> None:
-    """A name the caller reuses belongs to the request it was last given to."""
-    processor = _Processor()
-    note_admission_rejections(processor, [refusal("cmpl-1-0-884f2ecb")])
-    output_processor.remember_client_request_id(processor, "caller-name", "cmpl-1-0-884f2ecb")
-    output_processor.remember_client_request_id(processor, "caller-name", "cmpl-1-0-1a2b3c4d")
-
-    with pytest.raises(GenerationError):
-        raise_if_error(processor, "cmpl-1", "caller-name")
-
-
-def test_a_missing_mapped_refusal_does_not_consume_another_identity() -> None:
-    processor = _Processor()
-    note_admission_rejections(processor, [refusal("cmpl-1")])
-
-    output_processor.remember_client_request_id(processor, "caller-name", "cmpl-1-8b31d4")
-    assert take_admission_rejection(client(processor), "missing", "caller-name") is None
-    # The reason filed under the caller's own id is left where it was.
-    assert take_admission_rejection(client(processor), "cmpl-1") == REASON
+    asyncio.run(generate())
+    abort.assert_awaited_once_with([children[1]])
+    assert not processor.request_states
+    assert not processor.parent_requests
+    assert not processor.external_req_ids
 
 
-def test_a_refused_ordinary_request_reaches_the_caller_as_a_client_error() -> None:
-    """The whole path: engine output in, the caller's own status class out."""
-    processor = _Processor()
-    wrapped = make_patched_process_outputs(processor.process_outputs)
+def test_internal_failure_after_refusal_keeps_server_status() -> None:
+    from vllm.entrypoints.generate.base.serving import GenerateBaseServing
 
-    wrapped(processor, [refusal()])
-
-    with pytest.raises(VLLMValidationError) as caught:
-        raise_if_error(processor)
-    assert str(caught.value) == REASON
-
-
-pytestmark = pytest.mark.cpu_test
+    output = _reject("reused", REASON)
+    assert output.error is not None
+    assert create_error_response(output.error.to_exception()).error.code == 400
+    with pytest.raises(GenerationError) as exc:
+        GenerateBaseServing._raise_if_error(Mock(), "error", output.request_id)
+    assert create_error_response(exc.value).error.code == 500

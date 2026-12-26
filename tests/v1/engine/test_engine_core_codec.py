@@ -16,13 +16,11 @@ from vllm.v1.serial_utils import MsgpackEncoder
 
 from tests.helpers.beam_requests import make_batch_request
 from vllm_gr.v1.beam.batch_contracts import BeamBatchItem, BeamBatchRequest
-from vllm_gr.v1.engine.codec import (
+from vllm_gr.v1.engine.protocol import (
+    GRRequestType,
     build_engine_core_decoders,
     decode_engine_core_payload,
 )
-from vllm_gr.v1.engine.wire import register_engine_core_request_types
-
-register_engine_core_request_types()
 
 
 def _frames(payload: Any) -> list[Any]:
@@ -68,7 +66,7 @@ def test_oob_prompt_embeds_use_provider_even_for_uni(grouped: bool) -> None:
         batch if grouped else request
     )
     decoders = build_engine_core_decoders(provider, enable_prompt_embeds=True, uni_executor=True)
-    kind = EngineCoreRequestType.SUBMIT_GR_SESSION if grouped else EngineCoreRequestType.ADD
+    kind = GRRequestType.SUBMIT_GR_SESSION if grouped else EngineCoreRequestType.ADD
     decoded = decode_engine_core_payload(decoders, kind, frames)
     item = decoded.items[0].request if grouped else decoded
     assert item.prompt_embeds is embeds
@@ -87,7 +85,7 @@ def test_decode_whole_gr_batch(batch_size: int) -> None:
     )
     source = msgspec.structs.replace(source, items=items)
     decoded = decode_engine_core_payload(
-        build_engine_core_decoders(None), EngineCoreRequestType.SUBMIT_GR_SESSION, _frames(source)
+        build_engine_core_decoders(None), GRRequestType.SUBMIT_GR_SESSION, _frames(source)
     )
     assert isinstance(decoded, BeamBatchRequest)
     assert [bytes(frame) for frame in _frames(decoded)] == [
@@ -133,7 +131,7 @@ def test_invalid_v1_payload_rejected_at_decode() -> None:
     with pytest.raises(msgspec.ValidationError):
         decode_engine_core_payload(
             build_engine_core_decoders(None),
-            EngineCoreRequestType.SUBMIT_GR_SESSION,
+            GRRequestType.SUBMIT_GR_SESSION,
             _frames({"not": "a batch"}),
         )
 

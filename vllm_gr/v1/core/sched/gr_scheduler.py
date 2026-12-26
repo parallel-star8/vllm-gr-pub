@@ -15,6 +15,7 @@ from vllm_gr.config import GRConfig
 from vllm_gr.config.execution import validate_gr_execution_config
 from vllm_gr.v1.beam.batch_contracts import BeamBatchRequest, GRAdmissionError
 from vllm_gr.v1.beam.dispatch import GR_STAGE_OUTPUT_ATTR
+from vllm_gr.v1.beam.result import attach_terminal_result
 from vllm_gr.v1.core.sched import beam_async_scheduler as gr_sessions
 
 if TYPE_CHECKING:
@@ -259,9 +260,7 @@ def _finalize_ready_gr_session(scheduler, result, session) -> None:
         # externally visible terminal status.
         target_output.finish_reason = finish_reason
 
-    kv_params = dict(target_output.kv_transfer_params or {})
-    kv_params["gr_batch_result"] = terminal_result
-    target_output.kv_transfer_params = kv_params
+    attach_terminal_result(target_output, terminal_result)
     finished_requests = set(target_outputs.finished_requests or ())
     finished_requests.add(request_id)
     target_outputs.finished_requests = finished_requests

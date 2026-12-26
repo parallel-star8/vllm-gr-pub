@@ -10,7 +10,6 @@ from types import SimpleNamespace
 import msgspec
 import numpy as np
 import pytest
-from vllm.v1.engine import EngineCoreRequestType
 
 from tests.entrypoints.beam_search.test_beam_search_input_processor import (
     _canonical_gr_config,
@@ -36,12 +35,13 @@ from vllm_gr.entrypoints.beam_search.protocol import (
     OnlineBeamSearchRequest,
 )
 from vllm_gr.sampling_params import BeamSearchParams
+from vllm_gr.v1.beam.admission import validate_gr_request
 from vllm_gr.v1.beam.batch_contracts import BeamBatchItem, GRAdmissionError
 from vllm_gr.v1.core.sched.beam_async_scheduler import (
     _prepare_gr_session,
 )
-from vllm_gr.v1.engine.beam_admission import validate_gr_request
 from vllm_gr.v1.engine.core import GREngineCore
+from vllm_gr.v1.engine.protocol import GRRequestType
 
 core = _core_fixture
 scheduler = _scheduler_fixture
@@ -265,7 +265,7 @@ def test_npu_budget_rejection_before_native_add_then_valid_request_completes(cor
         core._process_input_queue()
         assert core.input_queue.empty()
     else:
-        core._handle_client_request(EngineCoreRequestType.SUBMIT_GR_SESSION, bad)
+        core._handle_client_request(GRRequestType.SUBMIT_GR_SESSION, bad)
     assert_one_error(core, bad.batch_id, client=bad.items[0].request.client_index)
     assert core.is_running()
     assert not scheduler.requests

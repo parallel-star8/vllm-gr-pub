@@ -25,16 +25,20 @@ from vllm.v1.engine import core as native
 from vllm_gr.v1.beam.batch_contracts import (
     BEAM_BATCH_PROTOCOL_VERSION,
     BeamBatchFailure,
+    BeamBatchRequest,
     BeamBatchResult,
     GRAdmissionError,
     admission_rejected,
 )
+from vllm_gr.v1.beam.request_processor import PreparedBatch
+from vllm_gr.v1.beam.result import attach_terminal_result
+from vllm_gr.v1.engine.compat.sockets import process_input_sockets
 from vllm_gr.v1.engine.core import (
     GREngineCore,
     check_gr_pause,
-    gr_pause_error,
+    paused_error,
 )
-from vllm_gr.v1.engine.core_socket import process_input_sockets
+from vllm_gr.v1.engine.protocol import GRRequestType
 
 logger = init_logger(__name__)
 
@@ -60,7 +64,7 @@ def send_gr_rejection(
     else:
         result = admission_rejected(request_id, message)
     output = EngineCoreOutput(request_id, [], finish_reason=FinishReason.ERROR, error=error)
-    output.kv_transfer_params = {"gr_batch_result": result}
+    attach_terminal_result(output, result)
     engine.output_queue.put_nowait(
         (
             engine_request.client_index,
@@ -133,17 +137,29 @@ class GREngineCoreProc(native.EngineCoreProc, GREngineCore):
         check_gr_pause(self.scheduler, mode, clear_cache)
         return super().pause_scheduler(mode, clear_cache, *args, **kwargs)
 
+    def _prepare_gr_batch(self, batch: BeamBatchRequest) -> PreparedBatch | None:
+        leader = batch.items[0].request
+        if getattr(self, "reject_new_requests", False):
+            error = paused_error()
+            send_gr_rejection(self, leader, error.message, error=error)
+            return None
+        # Keep the error boundary strictly before registration. A failed
+        # rollback must escape to the process failure handler.
+        try:
+            return super()._prepare_gr_batch(batch)
+        except (GRAdmissionError, VLLMValidationError):
+            # The dispatch boundary reports both preparation and admission rejections.
+            raise
+        except Exception:
+            self._handle_request_preproc_error(leader)
+        return None
+
     def _handle_client_request(self, request_type, request):
-        if request_type == EngineCoreRequestType.SUBMIT_GR_SESSION:
+        if request_type == GRRequestType.SUBMIT_GR_SESSION:
             if not request.items:
                 return self.submit_gr_session(request)
             leader = request.items[0].request
             if self._reject_add_in_shutdown(leader):
-                return
-            # The MP busy loop rejects paused work before inspecting its payload.
-            if getattr(self, "reject_new_requests", False):
-                error = gr_pause_error()
-                send_gr_rejection(self, leader, error.message, error=error)
                 return
             try:
                 self.submit_gr_session(request)
@@ -162,7 +178,14 @@ class GREngineCoreProc(native.EngineCoreProc, GREngineCore):
             if request_type != EngineCoreRequestType.ADD:
                 raise
             native_request, _wave = request
-            send_gr_rejection(self, native_request, str(error))
+            # Native async collectors route RequestError to this request alone.
+            # SyncMP has no collector and still reads the terminal payload.
+            send_gr_rejection(
+                self,
+                native_request,
+                str(error),
+                error=RequestError(code="validation_error", message=str(error)),
+            )
 
     def _process_engine_step(self) -> bool:
         if not hasattr(self.scheduler, "gr_progress"):
