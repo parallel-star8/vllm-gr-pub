@@ -300,7 +300,7 @@ def test_npu_budget_rejection_preserves_inflight_owner(core):
     core._process_input_queue()
     scheduler = core.scheduler
     session = scheduler._gr_v1_sessions["active"]
-    native = scheduler.requests["active"]
+    (native,) = session.pending_requests
     first = scheduler.schedule()
     free = scheduler.kv_cache_manager.block_pool.get_num_free_blocks()
     generation = scheduler._gr_owner_generation

@@ -274,7 +274,9 @@ def test_scheduler_contracts() -> None:
     assert inspect.signature(Scheduler.schedule).parameters["throttle_prefills"].default is False
     for method in (
         "schedule",
-        "_enqueue_waiting_request",
+        "has_request",
+        "get_num_unfinished_requests",
+        "has_unfinished_requests",
         "add_request",
         "finish_requests",
         "reset_prefix_cache",
@@ -283,6 +285,7 @@ def test_scheduler_contracts() -> None:
         assert _parameter_names(getattr(GRSchedulerMixin, method)) == _parameter_names(
             getattr(Scheduler, method)
         )
+    assert GRAsyncScheduler._enqueue_waiting_request is Scheduler._enqueue_waiting_request
     assert GRAsyncScheduler.__module__ == "vllm_gr.v1.core.sched.gr_scheduler"
     assert not hasattr(SchedulerOutput, "__slots__")
 

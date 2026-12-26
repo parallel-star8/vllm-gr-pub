@@ -187,6 +187,18 @@ class GREngineCoreProc(native.EngineCoreProc, GREngineCore):
                 error=RequestError(code="validation_error", message=str(error)),
             )
 
+    def _handle_shutdown(self) -> bool:
+        # Native drain exits when has_work() goes false. A paused engine
+        # will never activate its queued GR batches, so return their aborts.
+        if (
+            self.shutdown_state == native.EngineShutdownState.REQUESTED
+            and self.vllm_config.shutdown_timeout
+            and self.is_scheduler_paused()
+            and hasattr(self.scheduler, "abort_pending_gr_sessions")
+        ):
+            self._send_abort_outputs(self.scheduler.abort_pending_gr_sessions())
+        return super()._handle_shutdown()
+
     def _process_engine_step(self) -> bool:
         if not hasattr(self.scheduler, "gr_progress"):
             return super()._process_engine_step()

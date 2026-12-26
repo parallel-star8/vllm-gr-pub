@@ -13,6 +13,7 @@ from typing import Any
 from unittest.mock import Mock, patch
 
 import pytest
+from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.engine import EngineCoreRequestType
 from vllm.v1.engine import core as native
 
@@ -335,6 +336,7 @@ def test_shutdown_waits_for_inflight_batch_even_after_scheduler_drains() -> None
         proc.engines_running = False
         proc.batch_queue = [object()]
         proc.scheduler = Mock()
+        proc.scheduler.pause_state = PauseState.UNPAUSED
         proc.scheduler.has_requests.return_value = False
         proc.scheduler.get_num_unfinished_requests.return_value = 0
         proc.scheduler.finish_requests.return_value = []
@@ -343,6 +345,7 @@ def test_shutdown_waits_for_inflight_batch_even_after_scheduler_drains() -> None
         proc.batch_queue.clear()
         assert not proc._handle_shutdown()
         assert proc.scheduler.finish_requests.call_count == int(timeout == 0)
+        proc.scheduler.abort_pending_gr_sessions.assert_not_called()
 
 
 def test_cleanup_failure_surfaces_after_successful_loop() -> None:

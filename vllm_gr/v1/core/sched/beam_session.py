@@ -23,6 +23,8 @@ from vllm_gr.v1.beam.dispatch import (
 )
 
 if TYPE_CHECKING:
+    from vllm.v1.request import Request
+
     from vllm_gr.v1.core.user_kv_cache import UserKVSessionState
 
 
@@ -63,6 +65,7 @@ class GRSessionState:
     user_kv: UserKVSessionState | None = None
     # EngineCore-private lifecycle state. These fields are excluded from the
     # constructor and never cross the Scheduler/Worker boundary.
+    pending_requests: tuple[Request, ...] = field(default=(), init=False, repr=False)
     _next_dispatch_id: int = field(default=0, init=False, repr=False)
     _dispatch_records: dict[int, GRStageMetadata] = field(
         default_factory=dict, init=False, repr=False

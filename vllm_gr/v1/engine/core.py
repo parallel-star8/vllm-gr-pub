@@ -140,7 +140,7 @@ class GREngineCore(EngineCore):
         return prepare_beam_batch(self, batch, count)
 
     def submit_gr_session(self, batch_request: BeamBatchRequest) -> None:
-        """Publish the session only after every native ADD has succeeded."""
+        """Queue one complete session for activation on a later scheduling pass."""
         if not batch_request.items:
             logger.error("Rejecting an empty beam_search batch")
             return

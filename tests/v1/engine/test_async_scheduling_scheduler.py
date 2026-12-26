@@ -10,6 +10,7 @@ from dataclasses import replace
 from pathlib import Path
 from types import MethodType, SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import msgspec
 import numpy as np
@@ -475,7 +476,7 @@ def test_reentrant_arrival_waits_for_native_pass(
 
     def inject(self: Any, throttle_prefills: bool = False) -> Any:
         add(self, "C")
-        assert "C" in self.requests
+        assert self.has_request("C") and "C" not in self.requests
         assert [r.request_id for r in self.waiting] == ([] if decode else ["A"])
         assert "add_request" not in vars(self.waiting)
         if raises:
@@ -488,17 +489,15 @@ def test_reentrant_arrival_waits_for_native_pass(
             scheduler.schedule()
     else:
         assert scheduler.schedule().num_scheduled_tokens == {"A": 1 if decode else 7}
-    expected = (["A"] if raises and not decode else []) + (["B"] if has_waiter else []) + ["C"]
-    assert [r.request_id for r in scheduler.waiting] == expected
+    assert [r.request_id for r in scheduler.waiting] == (["A"] if raises and not decode else [])
+    assert list(scheduler._gr_v1_sessions) == (["A", "B", "C"] if has_waiter else ["A", "C"])
+    assert set(scheduler.requests) == {"A"}
 
 
 @pytest.mark.l2
 @pytest.mark.parametrize("policy", ["fcfs", "priority"])
-@pytest.mark.parametrize("interrupted", [False, True])
-def test_isolation_restores_tallied_queues(tmp_path, policy, interrupted):
-    from contextlib import nullcontext
-
-    from vllm_gr.v1.core.sched.beam_async_scheduler import _isolate_waiting_requests
+def test_only_active_members_enter_tallied_queues(tmp_path, policy, monkeypatch):
+    from vllm.v1.engine import EngineCoreEventType
 
     config, kv, structured = _scheduler_inputs(tmp_path)
     config.scheduler_config.policy = policy
@@ -510,32 +509,41 @@ def test_isolation_restores_tallied_queues(tmp_path, policy, interrupted):
     tally = scheduler.queued_workload_tally
     assert tally is not None
     queues = (scheduler.waiting, scheduler.kv_holding_waiting, scheduler.async_kv_waiting)
-    owners = set()
-    expected = []
-    for index, queue in enumerate(queues):
-        hidden = _beam_request(f"hidden-{index}", prompt=3)
-        owner = _beam_request(f"owner-{index}", prompt=5)
-        owner.priority = -1
-        owners.add(owner.request_id)
-        for request in (hidden, owner):
-            scheduler.requests[request.request_id] = request
-            queue.add_request(request)
-        expected.append(list(queue))
-    before = tally.summary()
-    assert before.num_prefill_requests == 6
-    with pytest.raises(RuntimeError, match="interrupted") if interrupted else nullcontext():
-        with _isolate_waiting_requests(queues, owners, scheduler.requests, policy=scheduler.policy):
-            assert tally.summary().sum_prefill_tokens == 15
-            assert all(len(queue) == 1 and queue.peek_request().priority == -1 for queue in queues)
-            if interrupted:
-                raise RuntimeError("interrupted")
-    assert queues == (scheduler.waiting, scheduler.kv_holding_waiting, scheduler.async_kv_waiting)
-    assert [list(queue) for queue in queues] == expected
-    assert tally.summary() == before
-    for queue in queues:
-        queue.pop_request()
-        queue.pop_request()
+    low = _beam_request("B", n=1)
+    if policy == "priority":
+        low.priority = low.gr_batch_request.items[0].request.priority = 10
+        scheduler.add_request(low)
+        with monkeypatch.context() as patch:
+            patch.setattr(scheduler.kv_cache_manager, "allocate_slots", Mock(return_value=None))
+            assert not scheduler.schedule().num_scheduled_tokens
+        assert scheduler.requests["B"] is low
+        assert tally.summary().num_prefill_requests == 1
+        add(scheduler, "A", n=1)
+    else:
+        add(scheduler, "A", n=1)
+        scheduler.add_request(low)
+        assert scheduler.get_request_counts() == (0, 0)
+        assert tally.summary().num_prefill_requests == 0
+    (queued,) = low.events
+    assert queued.type == EngineCoreEventType.QUEUED
+    assert scheduler.get_num_unfinished_requests() == 2
+    assert scheduler.make_stats().num_waiting_reqs == 2
+    first = scheduler.schedule()
+    assert set(scheduler.requests) == {"A"}
+    assert scheduler.make_stats().num_waiting_reqs == 1
+    assert scheduler._gr_v1_sessions["B"].pending_requests[0] is low
     assert tally.summary().num_prefill_requests == 0
+    assert queues == (scheduler.waiting, scheduler.kv_holding_waiting, scheduler.async_kv_waiting)
+    assert all(not queue for queue in queues)
+    scheduler.update_from_output(first, receipt(first))
+    assert scheduler.should_schedule()
+    second = scheduler.schedule()
+    assert second.num_scheduled_tokens == {"B": 7}
+    assert scheduler.requests["B"] is low
+    assert [e for e in low.events if e.type == EngineCoreEventType.QUEUED] == [queued]
+    scheduler.update_from_output(second, receipt(second))
+    assert tally.summary().num_prefill_requests == 0
+    assert scheduler.get_num_unfinished_requests() == 0
 
 
 @pytest.mark.parametrize("policy", ["fcfs", "priority"])
@@ -560,7 +568,7 @@ def test_cancel_hidden_waiter_during_schedule(
     scheduler.waiting = create_request_queue(scheduler.policy, tally)
     add(scheduler, "A", n=1)
     add(scheduler, "B", n=1)
-    cancelled = scheduler.requests["B"]
+    cancelled = scheduler._gr_v1_sessions["B"].pending_requests[0]
     native = AsyncScheduler.schedule
 
     def cancel(self: Any, throttle_prefills: bool = False) -> Any:
@@ -582,8 +590,8 @@ def test_cancel_hidden_waiter_during_schedule(
 
     expected = [scheduler.requests["A"]] if raises else []
     if reuse_id:
-        assert scheduler.requests["B"] is not cancelled
-        expected.append(scheduler.requests["B"])
+        assert scheduler._gr_v1_sessions["B"].pending_requests[0] is not cancelled
+    assert "B" not in scheduler.requests and cancelled.is_finished()
     assert list(scheduler.waiting) == expected
     if tally is not None:
         assert tally.summary().num_prefill_requests == len(expected)
@@ -598,51 +606,21 @@ def test_cancel_hidden_waiter_during_schedule(
     assert not scheduler.has_requests()
 
 
-@pytest.mark.parametrize("deferred", [False, True], ids=["hidden", "deferred"])
-def test_cancel_async_kv_waiter_during_schedule(
-    scheduler: Any, monkeypatch: pytest.MonkeyPatch, deferred: bool
-) -> None:
-    from vllm.v1.core.sched.async_scheduler import AsyncScheduler
-
-    add(scheduler, "A", n=1)
-    if not deferred:
-        add(scheduler, "B", n=1)
-        waiter = scheduler.requests["B"]
-        scheduler.waiting.remove_request(waiter)
-        waiter.status = RequestStatus.WAITING_FOR_REMOTE_KVS
-        scheduler.async_kv_waiting.add_request(waiter)
-    native = AsyncScheduler.schedule
-
-    def cancel(self: Any, throttle_prefills: bool = False) -> Any:
-        if deferred:
-            add(self, "B", n=1)
-            self.requests["B"].status = RequestStatus.WAITING_FOR_REMOTE_KVS
-        waiter = self.requests["B"]
-        assert not self.async_kv_waiting
-        self.finish_requests("B", RequestStatus.FINISHED_ABORTED)
-        # The remote load keeps the finished request registered until cleanup.
-        assert self.requests["B"] is waiter
-        assert waiter.is_finished()
-        return native(self, throttle_prefills=throttle_prefills)
-
-    monkeypatch.setattr(AsyncScheduler, "schedule", cancel)
-    scheduler.schedule()
-    assert not scheduler.async_kv_waiting
-    assert not scheduler.waiting
-
-
-def test_single_owner_and_empty_queues_bypass_isolation(
-    scheduler: Any, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from vllm_gr.v1.core.sched import beam_async_scheduler
-
-    def unexpected(*args: object) -> None:
-        pytest.fail("owner-only prefill and empty decode queues need no isolation")
-
-    monkeypatch.setattr(beam_async_scheduler, "_isolate_waiting_requests", unexpected)
+@pytest.mark.l2
+@pytest.mark.parametrize("count", [0, 4, 256, 1024])
+def test_decode_never_enqueues_the_backlog(scheduler, count, monkeypatch):
+    enqueue = Mock(wraps=scheduler._enqueue_waiting_request)
+    monkeypatch.setattr(scheduler, "_enqueue_waiting_request", enqueue)
     add(scheduler, "A")
+    for i in range(count):
+        add(scheduler, f"pending-{i}")
+    assert not scheduler.requests
     assert scheduler.schedule().num_scheduled_tokens == {"A": 7}
     assert scheduler.schedule().num_scheduled_tokens == {"A": 1}
+    assert enqueue.call_count == 1
+    assert set(scheduler.requests) == {"A"}
+    assert not scheduler.waiting and not scheduler.async_kv_waiting
+    assert not scheduler.kv_holding_waiting and not scheduler.deferred_waiting
 
 
 def test_fifo_owner_handoffs_on_terminal_receipt_without_retirement(scheduler):
@@ -654,7 +632,8 @@ def test_fifo_owner_handoffs_on_terminal_receipt_without_retirement(scheduler):
     assert a._in_flight_dispatches == {0, 1}
     assert b.resource_status is c.resource_status is GRResourceStatus.WAITING
     assert scheduler.schedule().total_num_scheduled_tokens == 0
-    assert [r.request_id for r in scheduler.waiting] == ["B", "C"]
+    assert not scheduler.waiting
+    assert all(s.pending_requests for s in (b, c))
     scheduler.finish_requests("B", RequestStatus.FINISHED_ABORTED)
     assert b.resource_status is GRResourceStatus.CLOSED
     scheduler.update_from_output(first, receipt(first))
@@ -887,7 +866,7 @@ def test_native_progress_retains_request_and_suppresses_placeholders(scheduler, 
     from tests.v1.engine.test_gr_admission_queue import worker_receipt
 
     session = add(scheduler, "A", prompt=17, n=n)
-    native = scheduler.requests["A"]
+    (native,) = session.pending_requests
     pending: list[Any] = []
     stages = []
     terminal: list[Any] = []

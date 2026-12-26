@@ -12,12 +12,18 @@ queues the batch as one message. Both local execution paths call
 `GREngineCore.submit_gr_session` on the Core thread. It validates the whole
 batch once and preprocesses all members before the first native ADD.
 
-During `GRSchedulerMixin.gr_batch_admission`, the scheduler checks live limits
-and accepts only the expected native requests in order. It publishes the
-session and member IDs after the last ADD succeeds. If registration fails,
-the scheduler removes the batch's requests and pending finish notifications
-before returning control to the client. A failed rollback stops the engine.
-Direct scheduler submissions still require full validation.
+During `GRSchedulerMixin.gr_batch_admission`, each member passes through
+`EngineCore.add_request`. GR checks the member order and reserves the IDs
+only after the entire batch is accepted. Waiting sessions retain the prepared
+requests outside the native scheduler queues. Direct scheduler calls still
+require full validation. Submit multi-prompt batches through EngineCore.
+
+Before the first Prefill, GR checks the current prefix hits, token budget,
+slots and KV capacity. Temporary shortages leave the batch queued. Only the
+selected batch enters the native scheduler, one member at a time, before a
+single scheduling pass. A registration failure rolls back the whole batch.
+An expected late rejection reaches the caller through the leader's terminal
+output. A failed rollback stops the engine.
 
 The diagram follows an admitted
 batch through one stage cycle and the terminal handoff. Solid arrows mark calls,
@@ -37,7 +43,8 @@ sequenceDiagram
         participant W as Device worker
     end
     F->>E: Submit fixed batch
-    E->>S: Register batch and requests
+    E->>S: Queue complete session and reserve IDs
+    S->>S: Select batch, check capacity and register all members
     loop Prefill and each scheduled Decode
         E->>S: Schedule stage
         S-->>E: Token counts and GR stage metadata

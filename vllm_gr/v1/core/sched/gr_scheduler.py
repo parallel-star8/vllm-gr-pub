@@ -9,6 +9,8 @@ from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
+from vllm.v1.core.sched.interface import PauseState
+from vllm.v1.engine import EngineCoreEventType
 from vllm.v1.request import RequestStatus
 
 from vllm_gr.config import GRConfig
@@ -269,7 +271,7 @@ def _finalize_ready_gr_session(scheduler, result, session) -> None:
     # publishing the same finished ID again on the next update. A Worker that
     # already proved the release has no cached request left, so the pending
     # native finish must not survive either.
-    for member_id in session.request_ids:
+    for member_id in native_requests if not session.pending_requests else ():
         _discard_pending_native_finish(
             scheduler,
             client_index,
@@ -289,7 +291,8 @@ class GRSchedulerMixin(_SchedulerBase):
 
     vllm_config: VllmConfig
     requests: dict[str, Request]
-    _gr_pending_enqueues: list[Request] | None = None
+    _gr_rejection: tuple[SchedulerOutput, gr_sessions.GRSessionState] | None = None
+    _gr_owner: str | None = None
     _gr_adding: Iterator[Request] | None = None
 
     add_gr_session = gr_sessions.add_gr_session
@@ -307,6 +310,7 @@ class GRSchedulerMixin(_SchedulerBase):
         super().__init__(*args, **kwargs)
 
         self._gr_v1_sessions: dict[str, gr_sessions.GRSessionState] = {}
+        self._gr_v1_request_sessions: dict[str, str] = {}
         self._gr_progress = 0
         self._gr_trie_count: int | None = None
 
@@ -333,19 +337,49 @@ class GRSchedulerMixin(_SchedulerBase):
     def has_requests(self) -> bool:
         return super().has_requests() or gr_sessions.has_gr_cleanup_work(self)
 
-    def _enqueue_waiting_request(self, request: Request) -> None:
-        # EngineCore normally admits requests between passes. On reentry, let
-        # vLLM register the new request now but defer its queue selection.
-        if self._gr_pending_enqueues is not None and request.request_id not in self.requests:
-            self._gr_pending_enqueues.append(request)
-            return
-        super()._enqueue_waiting_request(request)
+    def has_request(self, request_id: str) -> bool:
+        return request_id in self._gr_v1_request_sessions or super().has_request(request_id)
+
+    def abort_pending_gr_sessions(self) -> list[Request]:
+        """Drain callers that cannot be activated during a paused shutdown."""
+        return self.finish_requests(
+            [s.session_id for s in self._gr_v1_sessions.values() if s.pending_requests],
+            RequestStatus.FINISHED_ABORTED,
+        )
+
+    def _pending_members(self) -> int:
+        # Only one session can be registered or awaiting a pre-dispatch failure.
+        count = len(self._gr_v1_request_sessions)
+        if self._gr_owner is not None:
+            count -= self._gr_v1_sessions[self._gr_owner].batch_size
+        if self._gr_rejection is not None:
+            count -= self._gr_rejection[1].batch_size
+        return count
+
+    def get_num_unfinished_requests(self) -> int:
+        count = super().get_num_unfinished_requests()
+        if self.pause_state == PauseState.UNPAUSED:
+            count += self._pending_members()
+        return count
+
+    def has_unfinished_requests(self) -> bool:
+        # Backlog alone must not drive empty steps while an owner drains.
+        if self._gr_owner is not None or self._gr_rejection is not None:
+            return super().get_num_unfinished_requests() > 0
+        return super().has_unfinished_requests()
+
+    def make_stats(self, *args: Any, **kwargs: Any) -> Any:
+        stats = super().make_stats(*args, **kwargs)
+        if stats is not None:
+            # get_request_counts() is also used for native capacity decisions.
+            stats.num_waiting_reqs += self._pending_members()
+        return stats
 
     @contextmanager
     def gr_batch_admission(
         self, batch: BeamBatchRequest, members: tuple[Request, ...]
     ) -> Iterator[None]:
-        """Register one Core-validated batch synchronously, without publishing a prefix."""
+        """Accept a complete Core-validated batch without enqueuing its members."""
         if self._gr_adding is not None:
             raise RuntimeError("Nested GR batch admission")
         if any(getattr(r, "gr_batch_request", None) is None for r in self.requests.values()):
@@ -359,11 +393,40 @@ class GRSchedulerMixin(_SchedulerBase):
                 or member.request_id != item.request.request_id
             ):
                 raise RuntimeError("Preprocessed GR member does not match the validated batch")
-            if member.request_id in self.requests:
+            if member.abort_immediately:
+                raise GRAdmissionError("GR batch member aborted during admission")
+            if self.has_request(member.request_id):
                 raise GRAdmissionError(f"GR request already exists: {member.request_id}")
 
         session = gr_sessions._prepare_validated_session(self, batch)
+        self._gr_adding = iter(members)
+        try:
+            yield
+            if next(self._gr_adding, None) is not None:
+                raise RuntimeError("Incomplete GR batch submission")
+            self._queue_gr_batch(session, members)
+        finally:
+            self._gr_adding = None
+
+    def _queue_gr_batch(
+        self, session: gr_sessions.GRSessionState, members: tuple[Request, ...]
+    ) -> None:
         capacity = getattr(self, "_gr_execution_capacity", None)
+        session.pending_requests = members
+        if self.collect_stats:
+            for member in members:
+                member.record_event(EngineCoreEventType.QUEUED)
+        try:
+            gr_sessions._register_gr_session(self, session)
+        except BaseException:
+            if self._gr_v1_sessions.get(session.session_id) is session:
+                gr_sessions._release_owner(self, session)
+            self._gr_execution_capacity = capacity
+            raise
+
+    def _activate_gr_batch(self, session: gr_sessions.GRSessionState) -> None:
+        """Register every member before the first native scheduling pass."""
+        members = session.pending_requests
         # Native finish reports IDs to the Worker and optionally to each client.
         # A previous generation of an ID may already have a pending notification.
         by_client = self.finished_req_ids_dict
@@ -375,21 +438,22 @@ class GRSchedulerMixin(_SchedulerBase):
             if by_client
             else ()
         )
-        self._gr_adding = iter(members)
+        # Block nested submissions and scheduling during native registration.
+        self._gr_adding = iter(())
         try:
-            yield
-            if next(self._gr_adding, None) is not None or any(
-                self.requests.get(r.request_id) is not r
-                or r.is_finished()
-                or r.gr_batch_request is not batch
-                or r.gr_batch_member_index != index
-                for index, r in enumerate(members)
-            ):
-                raise RuntimeError("Incomplete GR batch registration")
-            gr_sessions._register_gr_session(self, session)
+            for member in members:
+                event_count = len(member.events)
+                super().add_request(member)
+                # Keep the original queue time, even after priority reselection.
+                if self.collect_stats and len(member.events) > event_count:
+                    if member.events[event_count].type == EngineCoreEventType.QUEUED:
+                        del member.events[event_count]
+                if self.requests.get(member.request_id) is not member or member.is_finished():
+                    raise RuntimeError("Incomplete GR batch registration")
+            session.pending_requests = ()
         except BaseException as error:
             try:
-                self._rollback_gr_batch(session, members, capacity)
+                self._rollback_gr_batch(members)
                 for r in members:
                     if r.request_id not in old_finishes:
                         self.finished_req_ids.discard(r.request_id)
@@ -397,22 +461,13 @@ class GRSchedulerMixin(_SchedulerBase):
                         _discard_pending_native_finish(self, r.client_index, r.request_id)
             except BaseException as cleanup:
                 raise GRBatchRollbackError(f"GR batch rollback failed: {cleanup!r}") from error
+            if not isinstance(error, GRAdmissionError):
+                gr_sessions._release_owner(self, session)
             raise
         finally:
             self._gr_adding = None
 
-    def _rollback_gr_batch(
-        self, session: gr_sessions.GRSessionState, members: tuple[Request, ...], capacity: Any
-    ) -> None:
-        # The session was absent at entry. Undo even a partial mapping update
-        # before calling the native finish path, which must not expand IDs.
-        if self._gr_v1_sessions.get(session.session_id) is session:
-            del self._gr_v1_sessions[session.session_id]
-            mapping = gr_sessions._request_sessions(self)
-            for request_id in session.request_ids:
-                if mapping.get(request_id) == session.session_id:
-                    del mapping[request_id]
-        self._gr_execution_capacity = capacity
+    def _rollback_gr_batch(self, members: tuple[Request, ...]) -> None:
         registered = [r.request_id for r in members if self.requests.get(r.request_id) is r]
         if registered:
             super().finish_requests(registered, RequestStatus.FINISHED_ABORTED)
@@ -423,9 +478,6 @@ class GRSchedulerMixin(_SchedulerBase):
         for queue in queues:
             queue.remove_requests(members)
         self.deferred_waiting.difference_update(members)
-        pending = self._gr_pending_enqueues
-        if pending:
-            pending[:] = [r for r in pending if r not in members]
         if (
             any(self.requests.get(r.request_id) is r for r in members)
             or any(r in members for queue in queues for r in queue)
@@ -437,7 +489,7 @@ class GRSchedulerMixin(_SchedulerBase):
         if self._gr_adding is not None:
             if next(self._gr_adding, None) is not request:
                 raise RuntimeError("Unexpected request during GR batch admission")
-            return super().add_request(request)
+            return
         batch_request = getattr(request, "gr_batch_request", None)
         if (
             batch_request is None
@@ -466,25 +518,12 @@ class GRSchedulerMixin(_SchedulerBase):
                 raise GRAdmissionError("native request does not match its GR batch member")
             if request.request_id in self.requests:
                 raise GRAdmissionError(f"GR request already exists: {request.request_id}")
-            session = sessions.get(batch_request.batch_id)
-            if session is not None:
-                if session.request is not batch_request:
-                    raise GRAdmissionError(f"GR session already exists: {batch_request.batch_id}")
-                return super().add_request(request)
-            # Direct Scheduler callers have no Core validation scope.
-            duplicate_id = next(
-                (
-                    item.request.request_id
-                    for item in batch_request.items
-                    if item.request.request_id in self.requests
-                ),
-                None,
-            )
-            if duplicate_id is not None:
-                raise GRAdmissionError(f"GR request already exists: {duplicate_id}")
+            # Standalone callers have no Core validation scope. A single
+            # member cannot establish an atomic multi-prompt submission.
             session = gr_sessions._prepare_gr_session(self, batch_request)
-            super().add_request(request)
-            gr_sessions._register_gr_session(self, session)
+            if session.batch_size != 1 or request.abort_immediately:
+                raise GRAdmissionError("Submit a complete GR batch through EngineCore")
+            self._queue_gr_batch(session, (request,))
             return
         return super().add_request(request)
 
@@ -492,7 +531,34 @@ class GRSchedulerMixin(_SchedulerBase):
         self, request_ids: str | Iterable[str] | None, finished_status: RequestStatus
     ) -> list[Request]:
         request_ids = _expand_gr_abort_request_ids(self, request_ids, finished_status)
+        if not self._gr_v1_sessions:
+            return super().finish_requests(request_ids, finished_status)
+        if request_ids is None:
+            sessions = list(self._gr_v1_sessions.values())
+        else:
+            if isinstance(request_ids, str):
+                request_ids = (request_ids,)
+            else:
+                request_ids = tuple(request_ids)
+            sessions = [
+                self._gr_v1_sessions[sid]
+                for sid in dict.fromkeys(
+                    self._gr_v1_request_sessions[key]
+                    for key in request_ids
+                    if key in self._gr_v1_request_sessions
+                )
+            ]
+        pending: list[Request] = []
+        for session in sessions:
+            if not session.pending_requests:
+                continue
+            if self._gr_rejection is not None and self._gr_rejection[1] is session:
+                self._gr_rejection = None
+            for member in session.pending_requests:
+                member.status = finished_status
+                pending.append(member)
         result = super().finish_requests(request_ids, finished_status)
+        result.extend(pending)
         _sync_gr_sessions_after_native_finish(self, result, finished_status)
         return result
 
@@ -526,10 +592,11 @@ class GRSchedulerMixin(_SchedulerBase):
             self._gr_cache_blocks_patch = cached_patch
         self.kv_cache_manager.coordinator.cache_blocks = cached_patch[1]
         try:
-            with gr_sessions.gr_admission(self):
-                if getattr(self, "_gr_owner", None) is not None:
-                    self._gr_pending_enqueues = []
+            with gr_sessions.gr_admission(self) as rejected:
                 output = super().schedule(throttle_prefills=throttle_prefills)
+            # A reentrant abort during the native pass can retire this session.
+            if rejected is not None and rejected.terminal_result_pending:
+                self._gr_rejection = (output, rejected)
             gr_stages = {}
             sessions = getattr(self, "_gr_v1_sessions", {})
             request_sessions = getattr(self, "_gr_v1_request_sessions", {})
@@ -550,15 +617,6 @@ class GRSchedulerMixin(_SchedulerBase):
             return output
         finally:
             self.kv_cache_manager.coordinator.cache_blocks = original_cache_blocks
-            pending = self._gr_pending_enqueues
-            self._gr_pending_enqueues = None
-            if pending:
-                for request in pending:
-                    if (
-                        self.requests.get(request.request_id) is request
-                        and not request.is_finished()
-                    ):
-                        super()._enqueue_waiting_request(request)
 
     def update_from_output(
         self, scheduler_output: SchedulerOutput, model_runner_output: ModelRunnerOutput
@@ -616,6 +674,11 @@ class GRSchedulerMixin(_SchedulerBase):
             _suppress_batch_member_outputs(result, session)
 
         updated_sessions = []
+        rejection = getattr(self, "_gr_rejection", None)
+        if rejection is not None and rejection[0] is scheduler_output:
+            self._gr_rejection = None
+            if sessions.get(rejection[1].session_id) is rejection[1]:
+                updated_sessions.append(rejection[1])
         for session in dispatched_sessions.values():
             _reconcile_native_gr_termination(self, result, session)
             updated_sessions.append(session)

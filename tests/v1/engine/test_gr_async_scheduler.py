@@ -55,10 +55,11 @@ from vllm_gr.v1.beam.dispatch import (
 )
 from vllm_gr.v1.beam.result import read_terminal_result as _terminal_result
 from vllm_gr.v1.core.sched.beam_async_scheduler import (
-    _admit_owner,
     _first_prefill_cache_pins,
     _gr_session_ready_to_finalize,
+    _publish_owner,
     _release_owner,
+    _select_candidate,
     abort_gr_session,
     add_gr_session,
     attach_gr_retirement,
@@ -123,7 +124,8 @@ def _scheduler_output() -> SimpleNamespace:
 
 def _add_scheduled_session(scheduler, request):
     session = add_gr_session(scheduler, request)
-    assert _admit_owner(scheduler) is session
+    assert _select_candidate(scheduler) is session
+    _publish_owner(scheduler, session)
     return session
 
 
@@ -197,10 +199,6 @@ def test_admission_restores_native_queues_and_prefix_cache_after_failure() -> No
         "async_kv_waiting": scheduler.async_kv_waiting,
     }
     scheduler.waiting.add_request(native)
-    for name, queue in queues.items():
-        ordinary = _RequestStub(request_id=name, is_finished=lambda: False)
-        scheduler.requests[name] = ordinary
-        queue.add_request(ordinary)
     initial_items = {name: list(queue) for name, queue in queues.items()}
     native.get_max_cache_hit_length = Mock(return_value=8)
 
@@ -400,7 +398,8 @@ def test_waiting_sessions_follow_scheduler_policy(policy: str, expected_order: l
     native = scheduler.requests.pop("session-0")
     native.request_id = "active"
     scheduler.requests["active"] = native
-    assert _admit_owner(scheduler) is active
+    assert _select_candidate(scheduler) is active
+    _publish_owner(scheduler, active)
     assert attach_gr_stage_metadata(
         scheduler, SimpleNamespace(num_scheduled_tokens={"active": 3}), active
     )
@@ -409,16 +408,16 @@ def test_waiting_sessions_follow_scheduler_policy(policy: str, expected_order: l
         enqueue("later-high", -10, 4.0),
         enqueue("earlier-high", -10, 3.0),
     )
-    assert _admit_owner(scheduler) is active
+    assert _select_candidate(scheduler) is active
     assert all(session.resource_status is GRResourceStatus.WAITING for session in waiting)
     _release_owner(scheduler, active)
 
     for expected in expected_order:
-        owner = _admit_owner(scheduler)
+        owner = _select_candidate(scheduler)
         assert owner is not None
         assert owner.session_id == expected
         _release_owner(scheduler, owner)
-    assert _admit_owner(scheduler) is None
+    assert _select_candidate(scheduler) is None
 
 
 @pytest.mark.parametrize("native_block_ids", [False, True])

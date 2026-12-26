@@ -35,12 +35,13 @@ The GR scheduler gives one fixed batch at a time ownership of native
 scheduling. With the default FCFS policy, waiting batches are selected in
 submission order. With the priority policy, the first request in each batch
 sets its order by numeric priority, arrival time and request ID. Lower
-priority values are selected first. While a batch owns execution, the native
-scheduler can see and schedule only that batch's members: ordinary requests
-are held back, and any allocation outside the owner raises. Up to two stages
-of the owning batch can await acknowledgement. The scheduler selects waiting
-batches when unpaused and can reconsider its selection until the first stage
-is issued.
+priority values are selected first. GR holds waiting batches outside the native
+request table and queues. Cancelling any waiting member cancels its whole
+batch without affecting the owner. Ordinary and GR requests cannot mix.
+A batch acquires ownership after all members enter the native scheduler.
+Priority can change that choice only before the first stage is issued and
+before any member holds KV. At most two stages of one batch can await
+acknowledgement.
 
 ### Native request accounting
 

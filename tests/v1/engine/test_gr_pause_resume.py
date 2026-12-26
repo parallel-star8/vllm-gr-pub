@@ -143,7 +143,8 @@ def test_pause_with_only_queued_gr_sessions_completes_and_resumes(core, mode):
     first = submit(core, "A")
     second = submit(core, "B")
     assert first.resource_status is GRResourceStatus.WAITING
-    assert core.scheduler.requests["A"].status is RequestStatus.WAITING
+    assert "A" not in core.scheduler.requests
+    assert core.scheduler._gr_v1_sessions["A"].pending_requests[0].status is RequestStatus.WAITING
     assert core.pause_scheduler(mode=mode, clear_cache=False) is None
     assert not core.has_work()
     assert core.scheduler._gr_v1_sessions == {"A": first, "B": second}
@@ -160,7 +161,8 @@ def test_new_gr_add_while_paused_stays_queued_until_resume(core, mode):
     session = submit(core, "A")
     assert not core.has_work()
     assert not session.worker_resources_allocated
-    assert core.scheduler.requests["A"].status is RequestStatus.WAITING
+    assert "A" not in core.scheduler.requests
+    assert core.scheduler._gr_v1_sessions["A"].pending_requests[0].status is RequestStatus.WAITING
     assert model_dispatches(core) == []
     assert core.pause_scheduler(mode=mode, clear_cache=False) is None
     core.resume_scheduler()
@@ -292,7 +294,8 @@ def test_wait_finishes_running_request_and_retirement_but_preserves_waiting(core
     assert active.resource_status is GRResourceStatus.CLOSED
     assert core.scheduler._gr_v1_sessions == {"B": waiting}
     assert not waiting.worker_resources_allocated
-    assert core.scheduler.requests["B"].status is RequestStatus.WAITING
+    assert "B" not in core.scheduler.requests
+    assert core.scheduler._gr_v1_sessions["B"].pending_requests[0].status is RequestStatus.WAITING
     assert model_dispatches(core) == [("A", 0), ("A", 1), ("A", 2)]
     core.resume_scheduler()
     drain(core)
