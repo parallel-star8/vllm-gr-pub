@@ -659,9 +659,12 @@ def test_direct_scheduler_does_not_trust_a_gr_member(scheduler):
 
 @pytest.mark.l2
 @pytest.mark.parametrize("position", [0, 1, 3])
-@pytest.mark.parametrize("fault", ["enqueue", "registered", "deferred", "immediate"])
+@pytest.mark.parametrize("fault", ["enqueue", "registered", "reentrant", "immediate"])
 def test_failed_batch_undoes_only_its_members(core, monkeypatch, position, fault):
     from collections import defaultdict
+    from contextlib import nullcontext
+
+    from vllm_gr.v1.core.sched.session_waiting import select_waiting
 
     scheduler = core.scheduler
     enqueue_gr_batch(core, batch("existing"))
@@ -681,7 +684,9 @@ def test_failed_batch_undoes_only_its_members(core, monkeypatch, position, fault
 
     def fail_after_enqueue(member):
         enqueue(member)
-        if member.gr_batch_member_index == position and fault in ("enqueue", "deferred"):
+        if fault == "reentrant":
+            assert list(scheduler.waiting) == [existing]
+        if member.gr_batch_member_index == position and fault in ("enqueue", "reentrant"):
             raise error
 
     def fail_after_registration(member, *args):
@@ -690,11 +695,10 @@ def test_failed_batch_undoes_only_its_members(core, monkeypatch, position, fault
         if member.gr_batch_member_index == position and fault == "registered":
             raise error
 
-    if fault == "deferred":
-        scheduler._gr_pending_enqueues = [existing]
-    elif fault == "immediate":
+    if fault == "immediate":
         request.items[position].request.abort_immediately = True
-    with monkeypatch.context() as scoped:
+    selection = select_waiting(scheduler, owner) if fault == "reentrant" else nullcontext()
+    with selection, monkeypatch.context() as scoped:
         scoped.setattr(scheduler, "_enqueue_waiting_request", fail_after_enqueue)
         scoped.setattr(core, "add_request", fail_after_registration)
         enqueue_gr_batch(core, request)
@@ -707,16 +711,15 @@ def test_failed_batch_undoes_only_its_members(core, monkeypatch, position, fault
             assert raised.value is error
     assert len(added) == position + 1
     assert all(
-        r.is_finished() for r in added if r is not added[-1] or fault not in ("enqueue", "deferred")
+        r.is_finished()
+        for r in added
+        if r is not added[-1] or fault not in ("enqueue", "reentrant")
     )
     assert scheduler._gr_adding is None
     assert scheduler.requests == {"existing": existing}
     assert list(scheduler.waiting) == [existing]
     assert not scheduler.kv_holding_waiting and not scheduler.async_kv_waiting
     assert not scheduler.deferred_waiting
-    if fault == "deferred":
-        assert scheduler._gr_pending_enqueues == [existing]
-        scheduler._gr_pending_enqueues = None
     assert scheduler._gr_v1_sessions == {"existing": owner}
     assert scheduler._gr_v1_request_sessions == {"existing": "existing"}
     assert scheduler._gr_execution_capacity is capacity
@@ -724,6 +727,30 @@ def test_failed_batch_undoes_only_its_members(core, monkeypatch, position, fault
     assert scheduler.finished_req_ids_dict == {0: {key}}
     assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == free
     assert core.output_queue.empty()
+
+
+@pytest.mark.l2
+def test_rollback_detects_unregistered_waiter_outside_selection(core, monkeypatch):
+    from vllm_gr.v1.core.sched.gr_scheduler import GRBatchRollbackError
+    from vllm_gr.v1.core.sched.session_waiting import select_waiting
+
+    scheduler = core.scheduler
+    core.submit_gr_session(batch("owner"))
+    owner = scheduler._gr_v1_sessions["owner"]
+    enqueue = scheduler._enqueue_waiting_request
+
+    def fail_after_enqueue(member):
+        enqueue(member)
+        assert member not in scheduler.waiting
+        raise RuntimeError("ADD failed before native registration")
+
+    monkeypatch.setattr(scheduler, "_enqueue_waiting_request", fail_after_enqueue)
+    # Simulate a broken queue deletion. The active view alone cannot detect it.
+    monkeypatch.setattr(scheduler.waiting, "remove_requests", lambda requests: None)
+    with select_waiting(scheduler, owner), pytest.raises(GRBatchRollbackError) as error:
+        core.submit_gr_session(batch("other"))
+    assert "Native GR requests remain" in str(error.value)
+    assert [r.request_id for r in scheduler.waiting] == ["owner", "other"]
 
 
 @pytest.mark.l2

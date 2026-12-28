@@ -9,6 +9,7 @@ from types import ModuleType
 from typing import Any
 
 import pytest
+from vllm.v1.core.sched.request_queue import SchedulingPolicy
 
 from vllm_gr.v1.core.sched.gr_scheduler import GRSchedulerMixin
 
@@ -21,7 +22,8 @@ class _VendorSchedulerWithProfiler:
 
 
 class _VendorScheduler(_VendorSchedulerWithProfiler):
-    pass
+    policy = SchedulingPolicy.FCFS
+    queued_workload_tally = None
 
 
 @pytest.fixture  # type: ignore[misc]

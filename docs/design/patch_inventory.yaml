@@ -173,10 +173,11 @@ patches:
 - id: GR-PATCH-010
   scope: core
   backend_id: null
-  owner: vllm_gr/v1/core/sched/gr_scheduler.py and beam_async_scheduler.py
+  owner: vllm_gr/v1/core/sched/gr_scheduler.py, beam_async_scheduler.py and session_waiting.py
   shared_helpers: vllm_gr/v1/core/sched/beam_session.py, vllm_gr/v1/beam/dispatch.py, vllm_gr/v1/core/user_kv_cache.py
-  installer: GRSchedulerMixin.schedule, gr_admission and _install_gr_prompt_cache_guard
+  installer: GRSchedulerMixin.__init__, GRSchedulerMixin.schedule, gr_admission and _install_gr_prompt_cache_guard
   activation: Only the configured Beam scheduler scopes native KV calls during scheduling.
+    Session selection applies to all three waiting queues, with immediate native enqueue and workload accounting.
     The Beam scheduler lifecycle supplies computed blocks and reclaims idle history during native allocation.
     If unused pages of the warm hit prevent a first Prefill allocation, it can replan once for cold Prefill.
     It publishes history after Worker retirement and preserves directory pins on failed native resets.
@@ -184,6 +185,7 @@ patches:
   validator_or_test:
   - tests/config/test_scheduler_selection.py
   - tests/v1/core/test_gr_waiting_queues.py
+  - tests/v1/engine/test_async_scheduling_scheduler.py::test_selection_keeps_all_waiters_tallied
   - tests/v1/engine/test_gr_async_scheduler.py
   - tests/patch/test_patch_initialization.py::test_engine_patch_plan_keeps_native_scheduler_classes_unchanged
   - tests/mlu/scheduler/test_mlu_scheduler.py

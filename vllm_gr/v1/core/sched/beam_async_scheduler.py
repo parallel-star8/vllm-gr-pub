@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 
@@ -12,12 +12,6 @@ from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.sched.interface import PauseState
-from vllm.v1.core.sched.request_queue import (
-    FCFSRequestQueue,
-    RequestQueue,
-    SchedulingPolicy,
-)
-from vllm.v1.request import Request
 
 from vllm_gr.config.execution import validate_gr_execution_config
 from vllm_gr.user_kv import USER_KV_EXTRA_ARG
@@ -51,6 +45,7 @@ from vllm_gr.v1.core.sched.beam_session import (
     GRSessionStatus,
     GRStageCompletion,
 )
+from vllm_gr.v1.core.sched.session_waiting import select_waiting
 from vllm_gr.v1.core.user_kv_cache import get_user_kv_cache
 from vllm_gr.v1.engine.beam_admission import validate_gr_request
 
@@ -156,85 +151,6 @@ def _admit_owner(scheduler: Any) -> GRSessionState | None:
     session.owner_generation = generation
     session.resource_status = GRResourceStatus.RUNNING
     return session
-
-
-@contextmanager
-def _isolate_waiting_requests(
-    queues: Sequence[RequestQueue],
-    owner_ids: Collection[str],
-    requests: Mapping[str, Request],
-    *,
-    policy: SchedulingPolicy,
-) -> Iterator[None]:
-    """Suspend only queues containing other batches, keeping the native objects."""
-
-    def can_restore(request: Request) -> bool:
-        # IDs can be reused, and an in-flight KV load can delay removal after abort.
-        return requests.get(request.request_id) is request and not request.is_finished()
-
-    suspended = []
-    try:
-        for queue in queues:
-            if not queue or (len(queue) == 1 and queue.peek_request().request_id in owner_ids):
-                continue
-            original = list(queue)
-            hidden = [r for r in original if r.request_id not in owner_ids]
-            if hidden:
-                if type(queue) is FCFSRequestQueue:
-                    # remove_requests builds a set and filters the entire deque.
-                    # During Decode there are normally no owner slots to keep.
-                    queue.clear()
-                    if len(hidden) != len(original):
-                        queue.extend(r for r in original if r.request_id in owner_ids)
-                else:
-                    queue.remove_requests(hidden)
-                suspended.append((queue, original, hidden))
-        yield
-    finally:
-        for queue, original, hidden in reversed(suspended):
-            _restore_waiting_queue(queue, original, hidden, owner_ids, can_restore, policy)
-
-
-def _restore_waiting_queue(
-    queue: RequestQueue,
-    original: list[Request],
-    hidden: list[Request],
-    owner_ids: Collection[str],
-    can_restore: Callable[[Request], bool],
-    policy: SchedulingPolicy,
-) -> None:
-    if type(queue) is FCFSRequestQueue and not queue:
-        queue.extend(filter(can_restore, hidden))
-        return
-
-    # A tally can wrap the heap without changing its ordering policy.
-    if policy == SchedulingPolicy.PRIORITY or not queue:
-        for request in hidden:
-            if can_restore(request):
-                queue.add_request(request)
-        return
-
-    # Keep preemptions at the front and native cached-prefix order
-    # in the surviving owner slots. Do not resurrect consumed owners.
-    current = list(queue)
-    remaining = set(current)
-    initial = set(original)
-    survivors = (r for r in current if r in initial)
-    added = [r for r in current if r not in initial]
-    # Tallied queues must see every removal and insertion.
-    queue.remove_requests(remaining)
-    for request in added:
-        if request.request_id in owner_ids:
-            queue.add_request(request)
-    for request in original:
-        if request.request_id in owner_ids:
-            if request in remaining:
-                queue.add_request(next(survivors))
-        elif can_restore(request):
-            queue.add_request(request)
-    for request in added:
-        if request.request_id not in owner_ids:
-            queue.add_request(request)
 
 
 def _prefill_token_budget(scheduler: Any) -> int:
@@ -408,8 +324,9 @@ def gr_admission(scheduler: Any) -> Iterator[None]:
         owner_id = getattr(scheduler, "_gr_owner", None)
         owner = None if owner_id is None else _sessions(scheduler).get(owner_id)
     cache = get_user_kv_cache(scheduler)
+    selection = select_waiting(scheduler, owner)
     if owner is None:
-        with _user_kv_allocation(scheduler, None, cache):
+        with selection, _user_kv_allocation(scheduler, None, cache):
             yield
         return
     budget = scheduler.max_num_scheduled_tokens
@@ -460,9 +377,11 @@ def gr_admission(scheduler: Any) -> Iterator[None]:
             ):
                 _retry_user_kv_prefill(scheduler, owner, cache)
 
-    owner_ids = owner.request_ids
-    owner_id_set = frozenset(owner_ids)
-    with _user_kv_allocation(scheduler, owner, cache, planned_prefill=issue and planned_user_kv):
+    owner_id_set = frozenset(owner.request_ids)
+    with (
+        selection,
+        _user_kv_allocation(scheduler, owner, cache, planned_prefill=issue and planned_user_kv),
+    ):
         allocate = manager.allocate_slots
 
         def reserve(request, num_new_tokens, *args, **kwargs):
@@ -484,26 +403,7 @@ def gr_admission(scheduler: Any) -> Iterator[None]:
             manager.allocate_slots = reserve
             if not issue:
                 scheduler.max_num_scheduled_tokens = 0
-            waiting = scheduler.waiting
-            holding = scheduler.kv_holding_waiting
-            loading = scheduler.async_kv_waiting
-            if (
-                not holding
-                and not loading
-                and (
-                    not waiting
-                    or (len(waiting) == 1 and waiting.peek_request().request_id in owner_id_set)
-                )
-            ):
-                yield
-            else:
-                with _isolate_waiting_requests(
-                    (waiting, holding, loading),
-                    owner_id_set,
-                    scheduler.requests,
-                    policy=scheduler.policy,
-                ):
-                    yield
+            yield
         finally:
             scheduler.max_num_scheduled_tokens = budget
             manager.allocate_slots = allocate

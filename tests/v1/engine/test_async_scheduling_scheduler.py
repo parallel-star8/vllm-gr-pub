@@ -498,10 +498,11 @@ def test_reentrant_arrival_waits_for_native_pass(
 @pytest.mark.l2
 @pytest.mark.parametrize("policy", ["fcfs", "priority"])
 @pytest.mark.parametrize("interrupted", [False, True])
-def test_isolation_restores_tallied_queues(tmp_path, policy, interrupted):
+def test_selection_keeps_all_waiters_tallied(tmp_path, policy, interrupted):
     from contextlib import nullcontext
 
-    from vllm_gr.v1.core.sched.beam_async_scheduler import _isolate_waiting_requests
+    from vllm_gr.v1.core.sched.beam_session import GRSessionState
+    from vllm_gr.v1.core.sched.session_waiting import select_waiting
 
     config, kv, structured = _scheduler_inputs(tmp_path)
     config.scheduler_config.policy = policy
@@ -513,13 +514,20 @@ def test_isolation_restores_tallied_queues(tmp_path, policy, interrupted):
     tally = scheduler.queued_workload_tally
     assert tally is not None
     queues = (scheduler.waiting, scheduler.kv_holding_waiting, scheduler.async_kv_waiting)
-    owners = set()
+    members = [_beam_request(f"owner-{i}", prompt=5) for i in range(3)]
+    batch = msgspec.structs.replace(
+        members[0].gr_batch_request,
+        items=tuple(
+            msgspec.structs.replace(r.gr_batch_request.items[0], item_index=i)
+            for i, r in enumerate(members)
+        ),
+    )
+    session = GRSessionState(batch.batch_id, batch, 2)
     expected = []
-    for index, queue in enumerate(queues):
+    for index, (queue, owner) in enumerate(zip(queues, members)):
         hidden = _beam_request(f"hidden-{index}", prompt=3)
-        owner = _beam_request(f"owner-{index}", prompt=5)
+        owner.gr_batch_request = batch
         owner.priority = -1
-        owners.add(owner.request_id)
         for request in (hidden, owner):
             scheduler.requests[request.request_id] = request
             queue.add_request(request)
@@ -527,8 +535,8 @@ def test_isolation_restores_tallied_queues(tmp_path, policy, interrupted):
     before = tally.summary()
     assert before.num_prefill_requests == 6
     with pytest.raises(RuntimeError, match="interrupted") if interrupted else nullcontext():
-        with _isolate_waiting_requests(queues, owners, scheduler.requests, policy=scheduler.policy):
-            assert tally.summary().sum_prefill_tokens == 15
+        with select_waiting(scheduler, session):
+            assert tally.summary() == before
             assert all(len(queue) == 1 and queue.peek_request().priority == -1 for queue in queues)
             if interrupted:
                 raise RuntimeError("interrupted")
@@ -554,13 +562,15 @@ def test_cancel_hidden_waiter_during_schedule(
     raises: bool,
 ) -> None:
     from vllm.v1.core.sched.async_scheduler import AsyncScheduler
-    from vllm.v1.core.sched.request_queue import SchedulingPolicy, create_request_queue
+    from vllm.v1.core.sched.request_queue import SchedulingPolicy
     from vllm.v1.metrics.iteration_workload import QueuedWorkloadTally
+
+    from vllm_gr.v1.core.sched.session_waiting import create_session_queue
 
     tally = QueuedWorkloadTally() if tallied else None
     scheduler.scheduler_config.policy = policy
     scheduler.policy = SchedulingPolicy(policy)
-    scheduler.waiting = create_request_queue(scheduler.policy, tally)
+    scheduler.waiting = create_session_queue(scheduler.policy, tally)
     add(scheduler, "A", n=1)
     add(scheduler, "B", n=1)
     cancelled = scheduler.requests["B"]
@@ -571,6 +581,9 @@ def test_cancel_hidden_waiter_during_schedule(
         self.finish_requests("B", RequestStatus.FINISHED_ABORTED)
         if reuse_id:
             add(self, "B", n=1)
+            assert self.requests["B"] not in self.waiting
+            if tally is not None:
+                assert tally.summary().num_prefill_requests == 2
         if raises:
             raise RuntimeError("interrupted pass")
         return native(self, throttle_prefills=throttle_prefills)
@@ -634,18 +647,128 @@ def test_cancel_async_kv_waiter_during_schedule(
     assert not scheduler.waiting
 
 
-def test_single_owner_and_empty_queues_bypass_isolation(
-    scheduler: Any, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from vllm_gr.v1.core.sched import beam_async_scheduler
-
-    def unexpected(*args: object) -> None:
-        pytest.fail("owner-only prefill and empty decode queues need no isolation")
-
-    monkeypatch.setattr(beam_async_scheduler, "_isolate_waiting_requests", unexpected)
+@pytest.mark.l1
+def test_single_owner_reuses_waiting_queues(scheduler: Any) -> None:
+    queues = scheduler.waiting, scheduler.kv_holding_waiting, scheduler.async_kv_waiting
     add(scheduler, "A")
     assert scheduler.schedule().num_scheduled_tokens == {"A": 7}
     assert scheduler.schedule().num_scheduled_tokens == {"A": 1}
+    assert queues == (scheduler.waiting, scheduler.kv_holding_waiting, scheduler.async_kv_waiting)
+
+
+@pytest.mark.l2
+@pytest.mark.parametrize("policy", ["fcfs", "priority"])
+def test_session_view_keeps_native_registration_and_tally(tmp_path, policy):
+    from vllm_gr.v1.core.sched.session_waiting import select_waiting
+
+    config, kv, structured = _scheduler_inputs(tmp_path)
+    config.scheduler_config.policy = policy
+    config.observability_config.enable_logging_iteration_details = True
+    select_gr_scheduler(config)
+    scheduler = config.scheduler_config.get_scheduler_cls()(
+        config, kv, structured, block_size=16, collect_stats=True
+    )
+    for name in ("A", "B", "C"):
+        add(scheduler, name)
+    assert set(scheduler.requests) == {"A", "B", "C"}
+    assert scheduler.get_request_counts() == (0, 3)
+    tally = scheduler.queued_workload_tally
+    with select_waiting(scheduler, None):
+        assert not scheduler.waiting
+    with select_waiting(scheduler, scheduler._gr_v1_sessions["A"]):
+        assert list(scheduler.waiting) == [scheduler.requests["A"]]
+        assert tally.summary().num_prefill_requests == 3
+        scheduler.finish_requests("B", RequestStatus.FINISHED_ABORTED)
+        assert tally.summary().num_prefill_requests == 2
+    assert scheduler.get_request_counts() == (0, 2)
+    assert scheduler.schedule().num_scheduled_tokens == {"A": 7}
+    assert scheduler.schedule().num_scheduled_tokens == {"A": 1}
+    assert list(scheduler.waiting) == [scheduler.requests["C"]]
+    assert scheduler.get_request_counts() == (1, 1)
+    assert tally.summary().num_prefill_requests == 1
+
+
+@pytest.mark.l2
+@pytest.mark.parametrize("policy", ["fcfs", "priority"])
+def test_session_view_counts_actual_mutations_when_tally_raises(policy):
+    from unittest.mock import Mock
+
+    from vllm.v1.core.sched.request_queue import SchedulingPolicy
+
+    from vllm_gr.v1.core.sched.session_waiting import (
+        SessionWaitingQueue,
+        TalliedSessionWaitingQueue,
+    )
+
+    tally = Mock()
+    queue = TalliedSessionWaitingQueue(SessionWaitingQueue(SchedulingPolicy(policy)), tally)
+    a, b = _beam_request("A"), _beam_request("B")
+    queue.add_request(a)
+    # TalliedRequestQueue mutates the native queue before reporting the event.
+    tally.add.side_effect = RuntimeError("after insert")
+    with pytest.raises(RuntimeError, match="after insert"):
+        queue.add_request(b)
+    queue.remove_requests([b])
+    assert len(queue) == 1 and queue.peek_request() is a
+    with pytest.raises(ValueError):
+        queue.remove_request(b)
+    tally.discard.side_effect = RuntimeError("after pop")
+    with pytest.raises(RuntimeError, match="after pop"):
+        queue.pop_request()
+    assert not queue and not list(queue)
+    tally.add.side_effect = tally.discard.side_effect = None
+    queue.prepend_request(b)
+    queue.remove_request(b)
+    assert not queue
+
+
+@pytest.mark.l2
+@pytest.mark.parametrize("policy", ["fcfs", "priority"])
+def test_session_view_reuses_working_queue_and_preserves_skip_order(policy, monkeypatch):
+    from vllm.v1.core.sched.request_queue import SchedulingPolicy
+
+    from vllm_gr.v1.core.sched import session_waiting
+    from vllm_gr.v1.core.sched.beam_session import GRSessionState
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("neither registration nor a successful pass needs a per-session queue")
+
+    queue = session_waiting.SessionWaitingQueue(SchedulingPolicy(policy))
+    monkeypatch.setattr(session_waiting, "create_request_queue", unexpected)
+    a, b = _beam_request("A"), _beam_request("B")
+    a.priority, b.priority = 1, 2
+    batch = msgspec.structs.replace(
+        a.gr_batch_request,
+        items=(
+            a.gr_batch_request.items[0],
+            msgspec.structs.replace(b.gr_batch_request.items[0], item_index=1),
+        ),
+    )
+    a.gr_batch_request = b.gr_batch_request = batch
+    owner = GRSessionState(batch.batch_id, batch, 2)
+    hidden = _beam_request("other")
+    lookup = {r.request_id: r for r in (a, b, hidden)}
+    for request in (a, hidden, b):
+        queue.add_request(request)
+    with queue.select(session_waiting.session_members(owner, lookup)):
+        assert queue.pop_request() is a
+        assert queue.pop_request() is b
+        assert not queue
+        queue.prepend_requests([a, b])
+        assert list(queue) == ([b, a] if policy == "fcfs" else [a, b])
+        queue.remove_requests([hidden])
+        queue.pop_request()
+        queue.pop_request()
+    assert not queue
+    # After preemption the next pass must use actual queue order and exclude
+    # the member moved to a different queue, even with an unchanged status.
+    queue.prepend_request(a)
+    queue.prepend_request(b)
+    with queue.select(session_waiting.session_members(owner, lookup)):
+        assert queue.peek_request() is (b if policy == "fcfs" else a)
+        queue.remove_request(b)
+        assert queue.pop_request() is a
+    assert not queue
 
 
 def test_fifo_owner_handoffs_on_terminal_receipt_without_retirement(scheduler):

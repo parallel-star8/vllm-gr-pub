@@ -16,6 +16,7 @@ from vllm_gr.config.execution import validate_gr_execution_config
 from vllm_gr.v1.beam.batch_contracts import BeamBatchRequest, GRAdmissionError
 from vllm_gr.v1.beam.dispatch import GR_STAGE_OUTPUT_ATTR
 from vllm_gr.v1.core.sched import beam_async_scheduler as gr_sessions
+from vllm_gr.v1.core.sched.session_waiting import create_session_queue
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -24,6 +25,8 @@ if TYPE_CHECKING:
     from vllm.v1.engine import EngineCoreOutputs
     from vllm.v1.outputs import ModelRunnerOutput
     from vllm.v1.request import Request
+
+    from vllm_gr.v1.core.sched.session_waiting import SessionQueue
 else:
     _SchedulerBase = object
 
@@ -290,10 +293,8 @@ class GRSchedulerMixin(_SchedulerBase):
 
     vllm_config: VllmConfig
     requests: dict[str, Request]
-    _gr_pending_enqueues: list[Request] | None = None
     _gr_adding: Iterator[Request] | None = None
 
-    add_gr_session = gr_sessions.add_gr_session
     can_issue_gr_stage = gr_sessions.can_issue_gr_stage
     attach_gr_stage_metadata = gr_sessions.attach_gr_stage_metadata
     update_gr_from_output = gr_sessions.update_gr_from_output
@@ -307,6 +308,10 @@ class GRSchedulerMixin(_SchedulerBase):
             validate_gr_execution_config(config)
         super().__init__(*args, **kwargs)
 
+        tally = self.queued_workload_tally
+        self.waiting: SessionQueue = create_session_queue(self.policy, tally)
+        self.kv_holding_waiting: SessionQueue = create_session_queue(self.policy, tally)
+        self.async_kv_waiting: SessionQueue = create_session_queue(self.policy, tally)
         self._gr_v1_sessions: dict[str, gr_sessions.GRSessionState] = {}
         self._gr_progress = 0
         self._gr_trie_count: int | None = None
@@ -334,13 +339,27 @@ class GRSchedulerMixin(_SchedulerBase):
     def has_requests(self) -> bool:
         return super().has_requests() or gr_sessions.has_gr_cleanup_work(self)
 
-    def _enqueue_waiting_request(self, request: Request) -> None:
-        # EngineCore normally admits requests between passes. On reentry, let
-        # vLLM register the new request now but defer its queue selection.
-        if self._gr_pending_enqueues is not None and request.request_id not in self.requests:
-            self._gr_pending_enqueues.append(request)
-            return
-        super()._enqueue_waiting_request(request)
+    def _check_request_mode(self, *, beam: bool) -> None:
+        sessions = getattr(self, "_gr_v1_sessions", None)
+        if beam:
+            # All three Beam entry points reject ordinary traffic. Only the
+            # first Beam admission after the session table empties must scan.
+            if sessions or not any(
+                getattr(r, "gr_batch_request", None) is None for r in self.requests.values()
+            ):
+                return
+        else:
+            if GRConfig.from_vllm_config(self.vllm_config).deployment.beam_only:
+                raise GRAdmissionError("gr.beam_only accepts only GR Beam requests")
+            if not sessions:
+                return
+        raise GRAdmissionError(
+            "Asynchronous scheduling requests cannot mix with ordinary or legacy Beam requests"
+        )
+
+    def add_gr_session(self, request: BeamBatchRequest) -> gr_sessions.GRSessionState:
+        self._check_request_mode(beam=True)
+        return gr_sessions.add_gr_session(self, request)
 
     @contextmanager
     def gr_batch_admission(
@@ -349,10 +368,7 @@ class GRSchedulerMixin(_SchedulerBase):
         """Register one Core-validated batch synchronously, without publishing a prefix."""
         if self._gr_adding is not None:
             raise RuntimeError("Nested GR batch admission")
-        if any(getattr(r, "gr_batch_request", None) is None for r in self.requests.values()):
-            raise GRAdmissionError(
-                "Asynchronous scheduling requests cannot mix with ordinary or legacy Beam requests"
-            )
+        self._check_request_mode(beam=True)
         for index, (member, item) in enumerate(zip(members, batch.items, strict=True)):
             if (
                 member.gr_batch_request is not batch
@@ -424,12 +440,9 @@ class GRSchedulerMixin(_SchedulerBase):
         for queue in queues:
             queue.remove_requests(members)
         self.deferred_waiting.difference_update(members)
-        pending = self._gr_pending_enqueues
-        if pending:
-            pending[:] = [r for r in pending if r not in members]
         if (
             any(self.requests.get(r.request_id) is r for r in members)
-            or any(r in members for queue in queues for r in queue)
+            or any(queue.has_beam_waiter(r) for queue in queues for r in members)
             or any(r in self.deferred_waiting or r in self.running for r in members)
         ):
             raise RuntimeError("Native GR requests remain after rollback")
@@ -440,19 +453,8 @@ class GRSchedulerMixin(_SchedulerBase):
                 raise RuntimeError("Unexpected request during GR batch admission")
             return super().add_request(request)
         batch_request = getattr(request, "gr_batch_request", None)
-        if (
-            batch_request is None
-            and GRConfig.from_vllm_config(self.vllm_config).deployment.beam_only
-        ):
-            raise GRAdmissionError("gr.beam_only accepts only GR Beam requests")
+        self._check_request_mode(beam=batch_request is not None)
         sessions = getattr(self, "_gr_v1_sessions", {})
-        if (batch_request is None and sessions) or (
-            batch_request is not None
-            and any(getattr(r, "gr_batch_request", None) is None for r in self.requests.values())
-        ):
-            raise GRAdmissionError(
-                "Asynchronous scheduling requests cannot mix with ordinary or legacy Beam requests"
-            )
         if batch_request is not None:
             member_index = getattr(request, "gr_batch_member_index", None)
             matching_indices = tuple(
@@ -528,8 +530,6 @@ class GRSchedulerMixin(_SchedulerBase):
         self.kv_cache_manager.coordinator.cache_blocks = cached_patch[1]
         try:
             with gr_sessions.gr_admission(self):
-                if getattr(self, "_gr_owner", None) is not None:
-                    self._gr_pending_enqueues = []
                 output = super().schedule(throttle_prefills=throttle_prefills)
             gr_stages = {}
             sessions = getattr(self, "_gr_v1_sessions", {})
@@ -551,15 +551,6 @@ class GRSchedulerMixin(_SchedulerBase):
             return output
         finally:
             self.kv_cache_manager.coordinator.cache_blocks = original_cache_blocks
-            pending = self._gr_pending_enqueues
-            self._gr_pending_enqueues = None
-            if pending:
-                for request in pending:
-                    if (
-                        self.requests.get(request.request_id) is request
-                        and not request.is_finished()
-                    ):
-                        super()._enqueue_waiting_request(request)
 
     def update_from_output(
         self, scheduler_output: SchedulerOutput, model_runner_output: ModelRunnerOutput

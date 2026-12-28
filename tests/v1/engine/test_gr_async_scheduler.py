@@ -5,8 +5,9 @@
 import asyncio
 from collections import deque
 from contextlib import nullcontext
+from pathlib import Path
 from types import MethodType, SimpleNamespace
-from typing import Any, cast
+from typing import Any, NoReturn, cast
 from unittest.mock import Mock, call
 
 import msgspec
@@ -15,7 +16,7 @@ from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.kv_cache_utils import BlockHash, make_block_hash_with_group_id
 from vllm.v1.core.sched.interface import PauseState
-from vllm.v1.core.sched.request_queue import FCFSRequestQueue, SchedulingPolicy
+from vllm.v1.core.sched.request_queue import SchedulingPolicy
 from vllm.v1.core.single_type_kv_cache_manager import SingleTypeKVCacheManager
 from vllm.v1.engine import (
     EngineCoreOutput,
@@ -75,6 +76,7 @@ from vllm_gr.v1.core.sched.gr_scheduler import (
     _finalize_ready_gr_session,
     _sync_gr_sessions_after_native_finish,
 )
+from vllm_gr.v1.core.sched.session_waiting import SessionWaitingQueue
 from vllm_gr.v1.core.user_kv_cache import UserKVCache
 from vllm_gr.v1.engine.beam_session_client import (
     SyncGRSessionHandle,
@@ -90,6 +92,46 @@ from vllm_gr.v1.engine.core_client import (
 from vllm_gr.v1.engine.core_client import (
     sync_mp_submit_gr_session,
 )
+
+
+@pytest.mark.l2
+def test_later_beam_submissions_do_not_scan_the_native_request_table(tmp_path: Path) -> None:
+    from vllm.v1.request import Request, RequestStatus
+
+    from tests.v1.engine.test_async_scheduling_scheduler import (
+        _beam_request,
+        _make_scheduler,
+        packed_request,
+    )
+    from tests.v1.engine.test_gr_admission_queue import bare_core, batch
+
+    class NoScan(dict[str, Request]):
+        def values(self) -> NoReturn:
+            raise AssertionError("unexpected scan of previously registered requests")
+
+    scheduler = _make_scheduler(tmp_path)
+    core = bare_core(scheduler, GREngineCore)
+    core.submit_gr_session(batch("first"))
+    scheduler.requests = NoScan(scheduler.requests)
+    core.submit_gr_session(batch("second"))
+    scheduler.add_request(_beam_request("third"))
+    assert set(scheduler.requests) == {"first", "second", "third"}
+    ordinary = Request.from_engine_core_request(
+        packed_request(batch("ordinary").items[0].request), block_hasher=None
+    )
+    with pytest.raises(GRAdmissionError, match="cannot mix"):
+        scheduler.add_request(ordinary)
+    scheduler.requests = dict(scheduler.requests)
+    scheduler.finish_requests(None, RequestStatus.FINISHED_ABORTED)
+    assert not scheduler._gr_v1_sessions
+    scheduler.add_request(ordinary)
+    with pytest.raises(GRAdmissionError, match="cannot mix"):
+        core.submit_gr_session(batch("later"))
+
+    with pytest.raises(GRAdmissionError, match="cannot mix"):
+        scheduler.add_gr_session(batch("direct"))
+    assert not scheduler._gr_v1_sessions
+    assert scheduler.requests == {"ordinary": ordinary}
 
 
 class _RequestStub:
@@ -115,9 +157,9 @@ def _scheduler() -> SimpleNamespace:
         scheduler_config=SimpleNamespace(async_scheduling=True, max_num_batched_tokens=4096),
         requests={"session-0": native_request},
         policy=SchedulingPolicy.FCFS,
-        waiting=FCFSRequestQueue(),
-        kv_holding_waiting=FCFSRequestQueue(),
-        async_kv_waiting=FCFSRequestQueue(),
+        waiting=SessionWaitingQueue(SchedulingPolicy.FCFS),
+        kv_holding_waiting=SessionWaitingQueue(SchedulingPolicy.FCFS),
+        async_kv_waiting=SessionWaitingQueue(SchedulingPolicy.FCFS),
         running=[],
         pause_state=PauseState.UNPAUSED,
     )
@@ -165,7 +207,11 @@ def test_paused_new_drains_unissued_owner_with_native_kv(
     native = scheduler.requests["session-0"]
     native.num_prompt_tokens = 32 - owner.max_decode_steps
     native.num_computed_tokens = 16
-    getattr(scheduler, queue).append(native)
+    native.gr_batch_request = owner.request
+    if queue == "running":
+        scheduler.running.append(native)
+    else:
+        scheduler.kv_holding_waiting.add_request(native)
     scheduler.max_num_active_reqs = max_active
     scheduler.max_num_scheduled_tokens = 32
     pool = BlockPool(num_gpu_blocks=free_blocks + 2, enable_caching=False, hash_block_size=16)
@@ -202,6 +248,7 @@ def test_admission_restores_native_queues_and_prefix_cache_after_failure() -> No
         "kv_holding_waiting": scheduler.kv_holding_waiting,
         "async_kv_waiting": scheduler.async_kv_waiting,
     }
+    native.gr_batch_request = make_batch_request()
     scheduler.waiting.add_request(native)
     for name, queue in queues.items():
         ordinary = _RequestStub(request_id=name, is_finished=lambda: False)
@@ -226,7 +273,7 @@ def test_admission_restores_native_queues_and_prefix_cache_after_failure() -> No
         watermark_blocks=0,
     )
     scheduler.kv_cache_manager = manager
-    add_gr_session(scheduler, make_batch_request())
+    add_gr_session(scheduler, native.gr_batch_request)
 
     with pytest.raises(RuntimeError, match="native scheduling failed"), gr_admission(scheduler):
         assert list(scheduler.waiting) == [native]
@@ -271,6 +318,8 @@ def test_scheduler_mixin_processes_subclass_super_chain_once(
             )
             self.cache_config = SimpleNamespace(block_size=16)
             self.requests = {}
+            self.policy = SchedulingPolicy.FCFS
+            self.queued_workload_tally = None
             self.pause_state = PauseState.UNPAUSED
 
         def has_requests(self):
@@ -1553,10 +1602,17 @@ def test_user_kv_full_history_pressure_retries_once_or_releases_owner(
     native.client_index = 0
     native.is_finished = lambda: False
     successor = _RequestStub(
-        **{**vars(native), "request_id": following_batch.batch_id, "num_prompt_tokens": 1}
+        **{
+            **vars(native),
+            "request_id": following_batch.batch_id,
+            "num_prompt_tokens": 1,
+            "gr_batch_request": following_batch,
+        }
     )
     scheduler.requests[successor.request_id] = successor
-    scheduler.waiting = FCFSRequestQueue([native, successor])
+    native.gr_batch_request = batch
+    scheduler.waiting.add_request(native)
+    scheduler.waiting.add_request(successor)
     owner = add_gr_session(scheduler, batch)
     waiting = add_gr_session(scheduler, following_batch)
     state = owner.user_kv
@@ -1564,7 +1620,7 @@ def test_user_kv_full_history_pressure_retries_once_or_releases_owner(
 
     def finish_requests(request_ids: str | list[str], _status: object) -> None:
         for request_id in [request_ids] if isinstance(request_ids, str) else request_ids:
-            scheduler.waiting.remove(scheduler.requests.pop(request_id))
+            scheduler.waiting.remove_request(scheduler.requests.pop(request_id))
             pool.free_blocks(tables.pop(request_id, ()))
 
     scheduler.finish_requests = finish_requests
@@ -1768,9 +1824,11 @@ def test_user_kv_cold_fallback_evicts_only_the_other_idle_history(
     native = scheduler.requests[request.request_id]
     native.num_prompt_tokens = 4
     native.num_computed_tokens = 0
-    scheduler.waiting = FCFSRequestQueue([native])
+    native.gr_batch_request = batch
+    scheduler.waiting.add_request(native)
     owner = add_gr_session(scheduler, batch)
     with gr_admission(scheduler):
+        assert scheduler.waiting.peek_request() is native
         assert scheduler.max_num_scheduled_tokens == 8
         assert manager.get_computed_blocks(native) == (empty, 0, 0)
         allocated = manager.allocate_slots(native, 4)

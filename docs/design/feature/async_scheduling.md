@@ -42,6 +42,16 @@ of the owning batch can await acknowledgement. The scheduler selects waiting
 batches when unpaused and can reconsider its selection until the first stage
 is issued.
 
+The scheduler installs a session-aware queue for each of `waiting`,
+`kv_holding_waiting` and `async_kv_waiting`. Native enqueue chooses the
+destination immediately, even when an arrival interrupts a scheduling pass.
+Each queue indexes waiting Beam requests by object identity and enqueue order.
+The active session supplies the member IDs. Native FCFS or priority ordering
+applies to the members still waiting in that queue. The shared workload
+tally counts all arrivals, including other sessions. A cancellation removes
+the actual waiter immediately, so a later request with the same ID cannot
+inherit its place. Ending the pass discards only the temporary selection.
+
 ### Native request accounting
 
 The native scheduler tracks one request per prompt and allocates paged KV for

@@ -224,18 +224,20 @@ reload cleanup, and selector-cache fences remain active.
 
 Scope: `core`; backend ID: `null`
 
-Owner: `vllm_gr/v1/core/sched/gr_scheduler.py and beam_async_scheduler.py`
+Owner: `vllm_gr/v1/core/sched/gr_scheduler.py, beam_async_scheduler.py and session_waiting.py`
 
-Installer: `GRSchedulerMixin.schedule`, `gr_admission` and `_install_gr_prompt_cache_guard`
+Installer: `GRSchedulerMixin.__init__`, `GRSchedulerMixin.schedule`, `gr_admission`
+and `_install_gr_prompt_cache_guard`
 
 Beam engines select an importable scheduler class through `scheduler_cls` at
 configuration time and recheck it before EngineCore construction. Native
-Scheduler classes are never modified. Native FCFS and priority queues keep
-their identity and methods. Empty queues and a single waiting owner take
-the direct path. Other batches are suspended only where present. The
-scheduler defers new arrivals at `_enqueue_waiting_request` until the native
-pass exits and preserves native reordering of remaining requests. Beam
-uses the standard async scheduler or an explicit platform composition
+Scheduler classes are never modified. The GR scheduler installs a stable
+session-aware queue for each of the three native waiting paths at construction.
+Native enqueue routes each arrival immediately. A scheduling pass selects
+ordinary requests or just the current batch members from the queue index.
+Selection uses native FCFS or priority ordering. Only actual queue mutations
+update the shared workload tally, including during reentrant registration.
+Beam uses the standard async scheduler or an explicit platform composition
 with GRSchedulerMixin. Engines without Beam retain their native scheduler selection.
 The manager prompt guard persists across output handling. The coordinator
 guard and allocation overrides are restored when scheduling exits.
