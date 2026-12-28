@@ -360,6 +360,43 @@ class TestBeamFallback:
         assert has_beam_queue_accounting(processor, count=False)
         assert not has_beam_queue_accounting(processor, count=True)
 
+    def test_reinstall_preserves_unmarked_token_wrapper(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from vllm.exceptions import VLLMValidationError
+        from vllm.v1.engine.output_processor import OutputProcessor
+
+        from tests.helpers.beam_requests import make_multi_batch_request
+        from vllm_gr.entrypoints.beam_search.client import AsyncBeamSearchClient
+        from vllm_gr.v1.engine.compat.frontend import install_beam_queue_accounting
+
+        async def run() -> None:
+            engine = _beam_queue_engine(monkeypatch)
+            engine.engine_core.call_utility_async.return_value = True
+            client = AsyncBeamSearchClient(engine_client=engine)
+            batch = make_multi_batch_request()
+            batch.items[0].request.external_req_id = batch.batch_id
+            session = await client.submit_once(batch)
+            previous = OutputProcessor.get_num_queued_tokens
+
+            def instrumented(self: Any) -> int:
+                tokens: int = previous(self)
+                return tokens
+
+            try:
+                assert engine.output_processor.get_num_queued_tokens() == 5
+                monkeypatch.setattr(OutputProcessor, "get_num_queued_tokens", instrumented)
+                install_beam_queue_accounting()
+                assert engine.output_processor.get_num_queued_tokens() == 5
+                assert OutputProcessor.get_num_queued_tokens is instrumented
+            finally:
+                await client.close(session)
+            with pytest.raises(VLLMValidationError, match="accounting hooks"):
+                await client.submit_once(batch)
+            engine.engine_core.submit_gr_session_async.assert_awaited_once()
+
+        asyncio.run(run())
+
     def test_class_replacement_cannot_copy_hook_identity(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:

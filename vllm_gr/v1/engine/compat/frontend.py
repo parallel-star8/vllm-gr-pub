@@ -222,9 +222,12 @@ def install_beam_queue_accounting() -> None:
         ("_finish_request", finish_with_beam),
         ("abort_requests", abort_with_beam),
     ):
-        # A foreign wrapper may still call through to GR. Do not double-count
-        # by stacking hooks. Admission rejects an unverifiable replacement.
-        if getattr(getattr(OutputProcessor, name), "_gr_batch_queue_accounting", None) is None:
+        # An unmarked replacement may delegate to an installed GR hook.
+        # Only the original method is safe to wrap again.
+        current = getattr(OutputProcessor, name)
+        if getattr(current, "_gr_batch_queue_accounting", None) is not None:
+            continue
+        if current is _FRONTEND_NATIVE.setdefault(name, current):
             setattr(wrapper, "_gr_batch_queue_accounting", wrapper)
             setattr(OutputProcessor, name, wrapper)
 

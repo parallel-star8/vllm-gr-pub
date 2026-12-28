@@ -1109,6 +1109,154 @@ def test_async_core_requires_cleanup_before_submission(missing, monkeypatch):
 class TestAsyncBeamHandoff:
     pytestmark = pytest.mark.l2
 
+    @pytest.mark.parametrize("multi", [False, True], ids=["single", "batch"])
+    @pytest.mark.parametrize("fail_at", ["abort", "retirement"])
+    def test_waiter_cannot_end_abort_retries(self, monkeypatch, multi, fail_at):
+        import asyncio
+
+        from tests.v1.engine.test_inproc_engine_client import _beam_queue_engine
+        from vllm_gr.entrypoints.beam_search.client import (
+            AsyncBeamSearchClient,
+            drain_async_cleanup,
+        )
+
+        async def run():
+            engine = _beam_queue_engine(monkeypatch)
+            core = engine.engine_core
+            client = AsyncBeamSearchClient(engine_client=engine)
+            batch = make_multi_batch_request() if multi else make_batch_request()
+            batch.items[0].request.external_req_id = batch.batch_id
+            if fail_at == "abort":
+                core.abort_requests_async.side_effect = [RuntimeError("lost abort"), None, None]
+                core.call_utility_async.return_value = True
+            else:
+                core.call_utility_async.side_effect = [RuntimeError("lost retirement"), True, True]
+
+            session = await client.submit_once(batch)
+            waiter = asyncio.create_task(client.wait_final(session))
+            await asyncio.sleep(0)
+            with pytest.raises(RuntimeError, match="lost"):
+                await client.close(session)
+            # The local ABORT wakes the waiter before the Core acknowledges retirement.
+            await asyncio.wait_for(waiter, timeout=2)
+            assert session.terminal
+            await asyncio.wait_for(drain_async_cleanup(), timeout=2)
+            assert core.abort_requests_async.await_count == 2
+            assert core.call_utility_async.await_count == (1 if fail_at == "abort" else 2)
+            core.call_utility_async.assert_awaited_with("is_gr_session_retired", batch.batch_id)
+            assert session.closed and not engine.output_processor._gr_beam_members
+            retry = await client.submit_once(batch)
+            await client.close(retry)
+
+        asyncio.run(run())
+
+    @pytest.mark.parametrize("multi", [False, True], ids=["single", "batch"])
+    @pytest.mark.parametrize("fail_at", ["abort", "retirement"])
+    def test_rollback_retries_cancelled_rpc(self, monkeypatch, multi, fail_at):
+        import asyncio
+
+        from tests.v1.engine.test_inproc_engine_client import _beam_queue_engine
+        from vllm_gr.entrypoints.beam_search.client import (
+            AsyncBeamSearchClient,
+            drain_async_cleanup,
+        )
+        from vllm_gr.entrypoints.beam_search.exceptions import BeamSearchEngineError
+
+        async def run():
+            engine = _beam_queue_engine(monkeypatch)
+            core = engine.engine_core
+            client = AsyncBeamSearchClient(engine_client=engine)
+            batch = make_multi_batch_request() if multi else make_batch_request()
+            batch.items[0].request.external_req_id = batch.batch_id
+            core.submit_gr_session_async.side_effect = [RuntimeError("uncertain handoff"), None]
+            core.call_utility_async.return_value = True
+            rpc = core.abort_requests_async if fail_at == "abort" else core.call_utility_async
+
+            async def cancel_first_reply(*args):
+                if rpc.await_count == 1:
+                    reply = asyncio.get_running_loop().create_future()
+                    reply.cancel()
+                    await reply
+                return True
+
+            rpc.side_effect = cancel_first_reply
+            with pytest.raises(BeamSearchEngineError, match="uncertain handoff"):
+                await client.submit_once(batch)
+            await asyncio.wait_for(drain_async_cleanup(), timeout=2)
+            assert rpc.await_count == 2
+            core.call_utility_async.assert_awaited_with("is_gr_session_retired", batch.batch_id)
+            assert not engine.output_processor._gr_beam_members
+            retry = await client.submit_once(batch)
+            await client.close(retry)
+
+        asyncio.run(run())
+
+    @pytest.mark.parametrize("multi", [False, True], ids=["single", "batch"])
+    @pytest.mark.parametrize("rollback", [False, True], ids=["close", "rollback"])
+    def test_wrapped_queue_keeps_cleanup_ownership(self, monkeypatch, multi, rollback):
+        import asyncio
+        from types import SimpleNamespace
+
+        from tests.v1.engine.test_inproc_engine_client import _beam_queue_engine
+        from vllm_gr.entrypoints.beam_search.client import (
+            AsyncBeamSearchClient,
+            drain_async_cleanup,
+        )
+        from vllm_gr.entrypoints.beam_search.exceptions import BeamSearchEngineError
+
+        async def run():
+            engine = _beam_queue_engine(monkeypatch)
+            processor, core = engine.output_processor, engine.engine_core
+            register = processor.add_request
+
+            def instrumented(request, prompt, *, queue):
+                register(request, prompt, queue=SimpleNamespace(put=queue.put))
+
+            processor.add_request = instrumented
+            core.call_utility_async.return_value = True
+            client = AsyncBeamSearchClient(engine_client=engine)
+            batch = make_multi_batch_request() if multi else make_batch_request()
+            batch.items[0].request.external_req_id = batch.batch_id
+            if rollback:
+                core.submit_gr_session_async.side_effect = [RuntimeError("uncertain handoff"), None]
+                with pytest.raises(BeamSearchEngineError, match="uncertain handoff"):
+                    await client.submit_once(batch)
+            else:
+                session = await client.submit_once(batch)
+                await client.close(session)
+                await asyncio.wait_for(client.wait_final(session), timeout=2)
+            await asyncio.wait_for(drain_async_cleanup(), timeout=2)
+            core.abort_requests_async.assert_awaited_once_with([batch.batch_id])
+            assert not processor.request_states and not processor._gr_beam_members
+            assert processor.get_num_queued_tokens() == 0
+            retry = await client.submit_once(batch)
+            await client.close(retry)
+
+        asyncio.run(run())
+
+    def test_cleanup_task_cancellation_is_not_an_rpc_failure(self):
+        import asyncio
+
+        from vllm_gr.entrypoints.beam_search.client import _start_async_cleanup
+
+        async def run():
+            started = asyncio.Event()
+
+            async def cleanup():
+                if not started.is_set():
+                    started.set()
+                    await asyncio.Event().wait()
+
+            task, first_attempt = _start_async_cleanup(cleanup, "cancelled")
+            await asyncio.wait_for(started.wait(), timeout=2)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            await asyncio.sleep(0)
+            assert first_attempt.cancelled()
+
+        asyncio.run(run())
+
     @pytest.mark.parametrize("failure", ["close", "cancel", "uncertain"])
     @pytest.mark.parametrize("reuse", ["single", "leader", "member"])
     def test_late_cleanup_preserves_new_owner(self, monkeypatch, failure, reuse):

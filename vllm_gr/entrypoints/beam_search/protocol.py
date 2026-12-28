@@ -155,3 +155,5 @@ class AsyncBeamSearchFrontend(Protocol):
 class AsyncGRSessionHandle:
     request: BeamBatchRequest
     output_collector: Any
+    # A frontend may register a forwarding queue around the reader.
+    route_owner: Any

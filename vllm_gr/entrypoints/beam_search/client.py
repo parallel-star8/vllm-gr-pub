@@ -103,7 +103,13 @@ def _start_async_cleanup(
                 if not first_attempt.done():
                     first_attempt.set_exception(exc)
                 raise
-            except Exception as exc:
+            except (Exception, asyncio.CancelledError) as exc:
+                if isinstance(exc, asyncio.CancelledError):
+                    # A cancelled RPC future does not cancel the retained cleanup task.
+                    task = asyncio.current_task()
+                    if task is None or task.cancelling():
+                        raise
+                    exc = RuntimeError("GR cleanup RPC was cancelled")
                 if not first_attempt.done():
                     first_attempt.set_exception(exc)
                 logger.exception("GR session %s cleanup failed; retrying", session_id)
@@ -196,7 +202,7 @@ def _require_core_method(core: Any, name: str, *, stub: Callable[..., Any] | Non
         raise GRLocalAdmissionError(f"GR Beam submission requires an implementation of {name}")
 
 
-def _register_beam_route(processor: Any, request: BeamBatchRequest, collector: Any = None) -> None:
+def _register_beam_route(processor: Any, request: BeamBatchRequest, collector: Any = None) -> Any:
     # Duplicate checks and registration run without yielding to another submission.
     leader = request.items[0].request
     try:
@@ -204,7 +210,12 @@ def _register_beam_route(processor: Any, request: BeamBatchRequest, collector: A
             processor.add_request(leader, None)
         else:
             processor.add_request(leader, None, queue=collector)
+            if len(request.items) == 1:
+                # Only single requests use the native queue to identify their route.
+                state = getattr(processor, "request_states", {}).get(leader.request_id)
+                collector = getattr(state, "queue", collector)
         track_beam_members(processor, request, collector)
+        return collector
     except BaseException:
         if leader.request_id in getattr(processor, "request_states", {}):
             processor.abort_requests([leader.request_id], internal=True)
@@ -330,12 +341,12 @@ async def submit_gr_session_async(engine: Any, request: BeamBatchRequest) -> Asy
             sum(len(item.request.prompt_token_ids) for item in request.items[1:]),
         )
     try:
-        _register_beam_route(engine.output_processor, request, collector)
+        route_owner = _register_beam_route(engine.output_processor, request, collector)
     except BaseException:
         if tracked:
             remove_beam_queue_usage(engine.output_processor, native_request.request_id)
         raise
-    handle = AsyncGRSessionHandle(request, collector)
+    handle = AsyncGRSessionHandle(request, collector, route_owner)
     try:
         if isinstance(core, AsyncMPClient):
             await send_beam_batch_async(core, request)
@@ -656,9 +667,7 @@ class AsyncBeamSearchClient:
 
     async def _abort_session(self, session_id: str, handle: object) -> None:
         if self._transport is None:
-            collector = (
-                handle.output_collector if isinstance(handle, AsyncGRSessionHandle) else None
-            )
+            collector = handle.route_owner if isinstance(handle, AsyncGRSessionHandle) else None
             await abort_gr_session_async(self.engine, session_id, collector)
             return
         result = self._transport.abort_gr_session(session_id)
@@ -677,15 +686,18 @@ class AsyncBeamSearchClient:
         if session.terminal and self._transport is None:
             session.closed = True
             return
+        # A local ABORT can wake wait_final and set terminal before Core
+        # retirement. Retries must finish the operation selected here.
+        abort = not session.terminal
         task, first_attempt = _start_async_cleanup(
-            lambda: self._close_session(session), session.batch_id
+            lambda: self._close_session(session, abort=abort), session.batch_id
         )
         self._close_tasks[key] = task
         task.add_done_callback(lambda _: self._close_tasks.pop(key, None))
         await asyncio.shield(first_attempt)
 
-    async def _close_session(self, session: BeamSearchSession) -> None:
-        if not session.terminal:
+    async def _close_session(self, session: BeamSearchSession, *, abort: bool) -> None:
+        if abort:
             await self._abort_session(session.batch_id, session.handle)
         elif self._transport is not None:
             result = self._transport.release_gr_session(session.batch_id)
