@@ -12,7 +12,10 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 from vllm.exceptions import (
+    EngineFaultedError,
     GracefulHTTPError,
+    MaxQueuedTokensError,
+    QueueOverflowError,
     RetryableRequestError,
     VLLMValidationError,
 )
@@ -24,11 +27,13 @@ from vllm_gr.entrypoints.beam_search.output_processor import (
     BeamSearchOutputProcessor,
 )
 from vllm_gr.entrypoints.beam_search.protocol import (
+    AsyncGRSessionHandle,
     BeamSearchSession,
     OfflineBeamSearchRequest,
     OnlineBeamSearchRequest,
 )
 from vllm_gr.logger import init_logger
+from vllm_gr.v1.beam.admission import validate_gr_submission_route
 from vllm_gr.v1.beam.batch_contracts import (
     ADMISSION_REJECTED_CODE,
     BEAM_BATCH_PROTOCOL_VERSION,
@@ -36,11 +41,24 @@ from vllm_gr.v1.beam.batch_contracts import (
     BeamBatchRequest,
     BeamBatchResult,
     GRAdmissionError,
+    GRDuplicateRequestError,
     GRLocalAdmissionError,
     materialize_beam_result,
 )
+from vllm_gr.v1.beam.result import read_terminal_result
+from vllm_gr.v1.engine.compat.frontend import (
+    abort_beam_route,
+    ensure_beam_members,
+    forget_beam_members,
+    has_beam_queue_accounting,
+    track_beam_members,
+)
 
 logger = init_logger(__name__)
+
+# Only the Core guarantees that GRAdmissionError precedes acceptance.
+_HTTP_REFUSALS = (EngineFaultedError, QueueOverflowError, MaxQueuedTokensError)
+_CORE_REFUSALS = (GRAdmissionError, *_HTTP_REFUSALS)
 
 # Clients are created per request. Keep cleanup alive even after the request
 # and its client have been dropped; asyncio.shield alone only holds weak refs.
@@ -112,11 +130,260 @@ def _start_async_cleanup(
     return task, first_attempt
 
 
-def _get_engine_method(owner: Any, name: str) -> Any:
-    method = getattr(owner, name, None)
-    if method is None:
-        raise NotImplementedError(f"A3 must install {type(owner).__name__}.{name}")
-    return method
+def _validate_frontend_route(
+    engine: Any, request: BeamBatchRequest, *, online: bool = False
+) -> bool:
+    """Validate the route and return whether to track extra queue usage."""
+    from vllm.v1.engine.core_client import MPClient
+
+    config = getattr(engine, "vllm_config", None)
+    validate_gr_submission_route(request, config)
+    core = getattr(engine, "engine_core", None)
+    if core is None:
+        raise GRLocalAdmissionError("Native Beam submission requires engine_core")
+    if isinstance(core, MPClient):
+        # A custom frontend can wrap a native-only MP Core.
+        core_config = getattr(core, "vllm_config", None)
+        if core_config is not config:
+            validate_gr_submission_route(request, core_config)
+    # Native OutputProcessor registers only the leader, but a Core abort by
+    # any member ID would cancel that member's entire batch.
+    processor = getattr(engine, "output_processor", None)
+    for method in ("add_request", "abort_requests"):
+        if not callable(getattr(processor, method, None)):
+            raise GRLocalAdmissionError(f"GR Beam submission requires output_processor.{method}")
+    if online:
+        for method in ("check_admission", "_run_output_handler"):
+            if not callable(getattr(engine, method, None)):
+                raise GRLocalAdmissionError(f"GR Beam submission requires engine.{method}")
+    tracked = False
+    if len(request.items) > 1:
+        if online:
+            scheduler = getattr(engine, "scheduler_config", None)
+            if scheduler is None:
+                raise GRLocalAdmissionError("GR Beam batch requires scheduler_config")
+            for field in ("max_num_queued_reqs", "max_num_queued_tokens"):
+                if not hasattr(scheduler, field):
+                    raise GRLocalAdmissionError(
+                        f"GR Beam submission requires scheduler_config.{field}"
+                    )
+            tracked = (
+                scheduler.max_num_queued_reqs is not None
+                or scheduler.max_num_queued_tokens is not None
+            )
+        if not has_beam_queue_accounting(processor, count=tracked):
+            raise GRLocalAdmissionError("GR Beam batch requires output_processor accounting hooks")
+    states = getattr(processor, "request_states", {})
+    members = (
+        ensure_beam_members(processor) if online else getattr(processor, "_gr_beam_members", {})
+    )
+    if states or members:
+        if request.batch_id in states or request.batch_id in members:
+            raise GRDuplicateRequestError(f"GR request already exists: {request.batch_id}")
+        for item in request.items:
+            request_id = item.request.request_id
+            if request_id in states or request_id in members:
+                raise GRDuplicateRequestError(f"GR request already exists: {request_id}")
+    if request.batch_id != request.items[0].request.request_id:
+        raise GRLocalAdmissionError("batch_id and the first native request_id must match")
+    return tracked
+
+
+def _require_core_method(core: Any, name: str, *, stub: Callable[..., Any] | None = None) -> None:
+    method = getattr(core, name, None)
+    # EngineCoreClient's default abort methods are callable but raise NotImplementedError.
+    if not callable(method) or (stub is not None and getattr(method, "__func__", method) is stub):
+        raise GRLocalAdmissionError(f"GR Beam submission requires an implementation of {name}")
+
+
+def _register_beam_route(processor: Any, request: BeamBatchRequest, collector: Any = None) -> None:
+    # Duplicate checks and registration run without yielding to another submission.
+    leader = request.items[0].request
+    try:
+        if collector is None:
+            processor.add_request(leader, None)
+        else:
+            processor.add_request(leader, None, queue=collector)
+        track_beam_members(processor, request, collector)
+    except BaseException:
+        if leader.request_id in getattr(processor, "request_states", {}):
+            processor.abort_requests([leader.request_id], internal=True)
+        raise
+
+
+def submit_gr_session_sync(engine: Any, request: BeamBatchRequest) -> BeamBatchRequest:
+    _validate_frontend_route(engine, request)
+    if not callable(getattr(engine, "step", None)):
+        raise GRLocalAdmissionError("Synchronous Beam submission requires engine.step")
+    native_request = request.items[0].request
+    from vllm.v1.engine.core_client import EngineCoreClient, SyncMPClient
+
+    from vllm_gr.v1.engine.core_client import GRInprocClient, send_beam_batch
+
+    core = engine.engine_core
+    if not isinstance(core, SyncMPClient):
+        _require_core_method(core, "submit_gr_session")
+        _require_core_method(core, "abort_requests", stub=EngineCoreClient.abort_requests)
+        # Match the retirement path used by abort_gr_session_sync.
+        if hasattr(core, "engine_core"):
+            _require_core_method(core.engine_core, "is_gr_session_retired")
+        else:
+            _require_core_method(core, "call_utility")
+    _register_beam_route(engine.output_processor, request)
+    try:
+        if isinstance(core, SyncMPClient):
+            send_beam_batch(core, request)
+        else:
+            core.submit_gr_session(request)
+    except BaseException as exc:
+        # In-process admission has already unwound synchronously.
+        if (
+            isinstance(exc, Exception)
+            and not isinstance(exc, (EngineDeadError, *_CORE_REFUSALS))
+            and not isinstance(core, GRInprocClient)
+        ):
+            _run_sync_cleanup(
+                lambda: abort_gr_session_sync(engine, request.batch_id), request.batch_id
+            )
+        else:
+            engine.output_processor.abort_requests([native_request.request_id], internal=True)
+        raise
+    return request
+
+
+def wait_gr_session_sync(engine: Any, session_id: str, handle: object) -> BeamBatchResult:
+    if not isinstance(handle, BeamBatchRequest) or handle.batch_id != session_id:
+        raise ValueError("GR session handle does not match session_id")
+    native_request = handle.items[0].request
+    output_id = getattr(native_request, "external_req_id", None) or session_id
+    while True:
+        for output in engine.step():
+            if output.request_id == output_id and output.finished:
+                return read_terminal_result(handle, output)
+
+
+def abort_gr_session_sync(engine: Any, session_id: str) -> None:
+    # A retry must reach Core even after frontend routing has been removed.
+    engine.output_processor.abort_requests([session_id], internal=True)
+    core = engine.engine_core
+    if hasattr(core, "engine_core"):
+        from vllm_gr.v1.engine.core_client import inproc_engine_failure
+
+        if inproc_engine_failure(core) is not None:
+            # EngineCore failed during a step. Its in-flight dispatches will
+            # never drain, so the session cannot retire; the caller already
+            # holds the EngineDeadError that carries the failure as its cause.
+            return
+    core.abort_requests([session_id])
+    if hasattr(core, "engine_core"):
+        while not core.engine_core.is_gr_session_retired(session_id):
+            engine.step()
+    else:
+        while not core.call_utility("is_gr_session_retired", session_id):
+            time.sleep(0.001)
+
+
+class _UncertainCoreSend(Exception):
+    """The Core may have accepted the batch before the send failed."""
+
+    def __init__(
+        self, error: Exception | asyncio.CancelledError, handle: AsyncGRSessionHandle
+    ) -> None:
+        super().__init__(error)
+        self.error = error
+        self.handle = handle
+
+
+async def submit_gr_session_async(engine: Any, request: BeamBatchRequest) -> AsyncGRSessionHandle:
+    from vllm.v1.engine.core_client import AsyncMPClient, EngineCoreClient
+    from vllm.v1.engine.exceptions import EngineDeadError
+    from vllm.v1.engine.output_processor import RequestOutputCollector
+
+    from vllm_gr.v1.engine.compat.frontend import (
+        add_beam_queue_usage,
+        remove_beam_queue_usage,
+    )
+    from vllm_gr.v1.engine.core_client import send_beam_batch_async
+
+    tracked = _validate_frontend_route(engine, request, online=True)
+    count = len(request.items)
+    native_request = request.items[0].request
+    core = engine.engine_core
+    if not isinstance(core, AsyncMPClient):
+        _require_core_method(core, "submit_gr_session_async")
+        _require_core_method(
+            core, "abort_requests_async", stub=EngineCoreClient.abort_requests_async
+        )
+        _require_core_method(core, "call_utility_async")
+    if native_request.sampling_params is None:
+        raise GRLocalAdmissionError("Beam submission requires sampling_params")
+    engine.check_admission(count, native_request.request_id)
+    engine._run_output_handler()
+    collector = RequestOutputCollector(native_request.sampling_params.output_kind, request.batch_id)
+    if tracked:
+        # Native admission checks current queue pressure. Account for the
+        # full admitted batch before the next request checks that pressure.
+        add_beam_queue_usage(
+            engine.output_processor,
+            native_request.request_id,
+            count,
+            sum(len(item.request.prompt_token_ids) for item in request.items[1:]),
+        )
+    try:
+        _register_beam_route(engine.output_processor, request, collector)
+    except BaseException:
+        if tracked:
+            remove_beam_queue_usage(engine.output_processor, native_request.request_id)
+        raise
+    handle = AsyncGRSessionHandle(request, collector)
+    try:
+        if isinstance(core, AsyncMPClient):
+            await send_beam_batch_async(core, request)
+        else:
+            await core.submit_gr_session_async(request)
+    except (EngineDeadError, *_CORE_REFUSALS):
+        # A dead Core or a definite refusal cannot produce a terminal output.
+        # Uncertain sends still require the caller's Core rollback.
+        engine.output_processor.abort_requests([native_request.request_id], internal=True)
+        raise
+    except (Exception, asyncio.CancelledError) as exc:
+        raise _UncertainCoreSend(exc, handle) from exc
+    return handle
+
+
+async def wait_gr_session_async(engine: Any, session_id: str, handle: object) -> BeamBatchResult:
+    if not isinstance(handle, AsyncGRSessionHandle) or handle.request.batch_id != session_id:
+        raise ValueError("GR session handle does not match session_id")
+    while True:
+        output = await handle.output_collector.get()
+        if output.finished:
+            return read_terminal_result(handle.request, output)
+
+
+async def abort_gr_session_async(engine: Any, session_id: str, collector: Any = None) -> None:
+    processor = engine.output_processor
+    core = engine.engine_core
+    try:
+        if not abort_beam_route(processor, session_id, collector):
+            return
+        await core.abort_requests_async([session_id])
+        while not await core.call_utility_async("is_gr_session_retired", session_id):
+            await asyncio.sleep(0.001)
+    except EngineDeadError:
+        # A dead Core cannot acknowledge retirement or receive another abort.
+        forget_beam_members(processor, session_id)
+        raise
+    forget_beam_members(processor, session_id)
+
+
+def _session_transport(engine: Any) -> Any | None:
+    """Validate an explicit transport once, before it can accept a session."""
+    if not hasattr(engine, "submit_gr_session"):
+        return None
+    for name in ("submit_gr_session", "abort_gr_session", "release_gr_session", "wait_gr_session"):
+        if not callable(getattr(engine, name, None)):
+            raise NotImplementedError(f"Missing transport method {name}")
+    return engine
 
 
 def _create_failure_result(batch_id: str, code: str, exc: Exception) -> BeamBatchResult:
@@ -140,11 +407,12 @@ def _submission_failure(exc: Exception) -> BeamBatchFailure:
 
 
 class BeamSearchClient:
-    """Offline A2 adapter. A3 supplies the EngineCore transport methods."""
+    """Offline session owner for native engines and explicit transports."""
 
     def __init__(self, llm: Any) -> None:
         self.llm = llm
         self.engine = llm.llm_engine
+        self._transport = _session_transport(self.engine)
         self._boundary_tokens: tuple[str, tuple[int | None, int | None]] | None = None
         self._original_prompt_token_ids: tuple[tuple[int, ...], ...] | None = None
         self._compact_batch_id: str | None = None
@@ -158,39 +426,36 @@ class BeamSearchClient:
         return request
 
     def submit_once(self, request: BeamBatchRequest) -> BeamSearchSession:
-        submit = _get_engine_method(self.engine, "submit_gr_session")
-        abort = _get_engine_method(self.engine, "abort_gr_session")
-        _get_engine_method(self.engine, "release_gr_session")
         try:
-            handle = submit(request)
+            handle = (
+                submit_gr_session_sync(self.engine, request)
+                if self._transport is None
+                else self._transport.submit_gr_session(request)
+            )
         except EngineDeadError:
             raise
         except Exception as exc:
             from vllm_gr.v1.engine.core_client import GRInprocClient
 
-            # A synchronous in-process failure has already unwound admission
-            # and frontend routing. Aborting by ID could cancel an older owner.
-            if not isinstance(exc, GRLocalAdmissionError) and not isinstance(
-                getattr(self.engine, "engine_core", None), GRInprocClient
+            if (
+                self._transport is not None
+                and not isinstance(exc, GRLocalAdmissionError)
+                and not isinstance(getattr(self.engine, "engine_core", None), GRInprocClient)
             ):
-                _run_sync_cleanup(lambda: abort(request.batch_id), request.batch_id)
+                _run_sync_cleanup(lambda: self._abort_session(request.batch_id), request.batch_id)
             raise failure_exception(_submission_failure(exc)) from exc
-        return BeamSearchSession(
-            batch_id=request.batch_id,
-            session_id=request.batch_id,
-            handle=handle,
-            data_parallel_rank=request.items[0].request.data_parallel_rank,
-        )
+        return BeamSearchSession(batch_id=request.batch_id, handle=handle)
 
     def wait_final(self, session: BeamSearchSession) -> BeamBatchResult:
         try:
-            result = _get_engine_method(self.engine, "wait_gr_session")(
-                session.session_id, session.handle
+            result = (
+                wait_gr_session_sync(self.engine, session.batch_id, session.handle)
+                if self._transport is None
+                else self._transport.wait_gr_session(session.batch_id, session.handle)
             )
             if not isinstance(result, BeamBatchResult):
                 raise TypeError("EngineCore returned a non-BeamBatchResult terminal value")
             session.terminal = True
-            session.failed = result.failure is not None
             if session.batch_id == self._compact_batch_id:
                 # The compact converter consumes validated columns directly.
                 return result
@@ -198,7 +463,6 @@ class BeamSearchClient:
         except EngineDeadError:
             raise
         except Exception as exc:  # noqa: BLE001 - EngineCore failure boundary
-            session.failed = True
             return _create_failure_result(session.batch_id, "execution_failed", exc)
 
     def build_output(
@@ -232,26 +496,37 @@ class BeamSearchClient:
     def close(self, session: BeamSearchSession) -> None:
         if session.closed:
             return
-        _run_sync_cleanup(lambda: self._close_session(session), session.session_id)
+        if session.terminal and self._transport is None:
+            session.closed = True
+            return
+        _run_sync_cleanup(lambda: self._close_session(session), session.batch_id)
+
+    def _abort_session(self, session_id: str) -> None:
+        if self._transport is None:
+            abort_gr_session_sync(self.engine, session_id)
+        else:
+            self._transport.abort_gr_session(session_id)
 
     def _close_session(self, session: BeamSearchSession) -> None:
-        method = "release_gr_session" if session.terminal else "abort_gr_session"
-        _get_engine_method(self.engine, method)(session.session_id)
+        # The native scheduler retires a terminal session after queued stages drain.
         if not session.terminal:
-            session.failed = True
+            self._abort_session(session.batch_id)
+        elif self._transport is not None:
+            self._transport.release_gr_session(session.batch_id)
         session.closed = True
 
 
 class AsyncBeamSearchClient:
-    """Online A2 adapter using the same request and EngineCore session ID."""
+    """Online session owner using the same request and EngineCore session ID."""
 
     def __init__(self, serving: Any = None, *, engine_client: Any = None) -> None:
         if (serving is None) == (engine_client is None):
             raise ValueError("provide exactly one of serving or engine_client")
         self.serving = serving
         self.engine = serving.engine_client if serving is not None else engine_client
+        self._transport = _session_transport(self.engine)
         self._boundary_tokens: tuple[str, tuple[int | None, int | None]] | None = None
-        self._close_tasks: dict[str, asyncio.Task[None]] = {}
+        self._close_tasks: dict[int, asyncio.Task[None]] = {}
 
     async def prepare_request(self, call: OnlineBeamSearchRequest) -> BeamBatchRequest:
         if self.serving is None:
@@ -262,14 +537,13 @@ class AsyncBeamSearchClient:
         return request
 
     async def submit_once(self, request: BeamBatchRequest) -> BeamSearchSession:
-        submit = _get_engine_method(self.engine, "submit_gr_session")
-        # Reject unsupported transports before they can accept a session that
-        # this client has no way to roll back.
-        _get_engine_method(self.engine, "abort_gr_session")
-        _get_engine_method(self.engine, "release_gr_session")
         submission: asyncio.Future[object] | None = None
         try:
-            handle = submit(request)
+            handle = (
+                submit_gr_session_async(self.engine, request)
+                if self._transport is None
+                else self._transport.submit_gr_session(request)
+            )
             if inspect.isawaitable(handle):
                 submission = asyncio.ensure_future(handle)
                 handle = await asyncio.shield(submission)
@@ -279,15 +553,19 @@ class AsyncBeamSearchClient:
         except (EngineDeadError, GracefulHTTPError):
             raise
         except Exception as exc:
-            if not isinstance(exc, GRLocalAdmissionError):
+            if isinstance(exc, _UncertainCoreSend):
                 await self._rollback_submission(request.batch_id, submission)
+                if isinstance(exc.error, (GracefulHTTPError, asyncio.CancelledError)):
+                    raise exc.error from None
+                exc = exc.error
+            elif self._transport is not None:
+                if not isinstance(exc, GRLocalAdmissionError):
+                    await self._rollback_submission(request.batch_id, submission)
+            elif not isinstance(exc, GRAdmissionError):
+                # Local preparation failed before the Core handoff.
+                raise
             raise failure_exception(_submission_failure(exc)) from exc
-        return BeamSearchSession(
-            batch_id=request.batch_id,
-            session_id=request.batch_id,
-            handle=handle,
-            data_parallel_rank=request.items[0].request.data_parallel_rank,
-        )
+        return BeamSearchSession(batch_id=request.batch_id, handle=handle)
 
     async def _rollback_submission(
         self, session_id: str, submission: asyncio.Future[object] | None
@@ -295,17 +573,21 @@ class AsyncBeamSearchClient:
         async def cleanup() -> None:
             # Fence acceptance before aborting. Request cancellation must not
             # cancel the transport while it may still be accepting the session.
+            handle = None
             if submission is not None:
                 try:
-                    await submission
-                except GRLocalAdmissionError:
-                    # The shielded submission was rejected before any send.
+                    handle = await submission
+                except (GRLocalAdmissionError, *_HTTP_REFUSALS):
                     return
                 except EngineDeadError:
                     raise
-                except (Exception, asyncio.CancelledError):
-                    pass
-            await self._abort_session(session_id)
+                except (Exception, asyncio.CancelledError) as exc:
+                    # A cancelled caller must also respect the handoff boundary.
+                    if isinstance(exc, _UncertainCoreSend):
+                        handle = exc.handle
+                    elif self._transport is None:
+                        return
+            await self._abort_session(session_id, handle)
 
         _, first_attempt = _start_async_cleanup(cleanup, session_id)
         try:
@@ -321,15 +603,16 @@ class AsyncBeamSearchClient:
         self, session: BeamSearchSession, *, materialize: bool = True
     ) -> BeamBatchResult:
         try:
-            result = _get_engine_method(self.engine, "wait_gr_session")(
-                session.session_id, session.handle
+            result = (
+                wait_gr_session_async(self.engine, session.batch_id, session.handle)
+                if self._transport is None
+                else self._transport.wait_gr_session(session.batch_id, session.handle)
             )
             if inspect.isawaitable(result):
                 result = await result
             if not isinstance(result, BeamBatchResult):
                 raise TypeError("EngineCore returned a non-BeamBatchResult terminal value")
             session.terminal = True
-            session.failed = result.failure is not None
             if materialize:
                 return materialize_beam_result(result)
             return result
@@ -337,10 +620,8 @@ class AsyncBeamSearchClient:
             raise
         except (RetryableRequestError, VLLMValidationError):
             session.terminal = True
-            session.failed = True
             raise
         except Exception as exc:  # noqa: BLE001 - EngineCore failure boundary
-            session.failed = True
             return _create_failure_result(session.batch_id, "execution_failed", exc)
 
     def build_output(
@@ -373,31 +654,41 @@ class AsyncBeamSearchClient:
             return
         await self.close(session)
 
-    async def _abort_session(self, session_id: str) -> None:
-        result = _get_engine_method(self.engine, "abort_gr_session")(session_id)
+    async def _abort_session(self, session_id: str, handle: object) -> None:
+        if self._transport is None:
+            collector = (
+                handle.output_collector if isinstance(handle, AsyncGRSessionHandle) else None
+            )
+            await abort_gr_session_async(self.engine, session_id, collector)
+            return
+        result = self._transport.abort_gr_session(session_id)
         if inspect.isawaitable(result):
             await result
 
     async def close(self, session: BeamSearchSession) -> None:
         if session.closed:
             return
-        task = self._close_tasks.get(session.session_id)
-        if task is None:
-            task, first_attempt = _start_async_cleanup(
-                lambda: self._close_session(session), session.session_id
-            )
-            self._close_tasks[session.session_id] = task
-            task.add_done_callback(lambda _: self._close_tasks.pop(session.session_id, None))
-            await asyncio.shield(first_attempt)
+        # Two handles may outlive successive uses of the same batch ID.
+        key = id(session)
+        task = self._close_tasks.get(key)
+        if task is not None:
+            await asyncio.shield(task)
             return
-        await asyncio.shield(task)
+        if session.terminal and self._transport is None:
+            session.closed = True
+            return
+        task, first_attempt = _start_async_cleanup(
+            lambda: self._close_session(session), session.batch_id
+        )
+        self._close_tasks[key] = task
+        task.add_done_callback(lambda _: self._close_tasks.pop(key, None))
+        await asyncio.shield(first_attempt)
 
     async def _close_session(self, session: BeamSearchSession) -> None:
-        if session.terminal:
-            result = _get_engine_method(self.engine, "release_gr_session")(session.session_id)
+        if not session.terminal:
+            await self._abort_session(session.batch_id, session.handle)
+        elif self._transport is not None:
+            result = self._transport.release_gr_session(session.batch_id)
             if inspect.isawaitable(result):
                 await result
-        else:
-            await self._abort_session(session.session_id)
-            session.failed = True
         session.closed = True

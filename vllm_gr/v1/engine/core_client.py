@@ -5,56 +5,38 @@ import logging
 import traceback
 import weakref
 from collections.abc import Callable
-from typing import Any
+from typing import Any, cast
 
 from vllm.config import VllmConfig
 from vllm.v1.engine import EngineCoreOutputs, EngineCoreRequest, EngineCoreRequestType
-from vllm.v1.engine.core_client import InprocClient
+from vllm.v1.engine.core_client import AsyncMPClient, InprocClient, SyncMPClient
 from vllm.v1.engine.exceptions import EngineDeadError
 from vllm.v1.executor import Executor
 
 from vllm_gr.v1.beam.batch_contracts import BeamBatchRequest
-from vllm_gr.v1.engine.beam_admission import validate_gr_submission_route
 from vllm_gr.v1.engine.core import GREngineCore
+from vllm_gr.v1.engine.protocol import GRRequestType
 
 logger = logging.getLogger(__name__)
 
-
-async def submit_gr_session_async(self, batch_request: BeamBatchRequest) -> None:
-    """Submit the whole GR session once; Decode stages stay inside EngineCore."""
-    validate_gr_submission_route(batch_request, getattr(self, "vllm_config", None))
-    for item in batch_request.items:
-        request = item.request
-        request.client_index = self.client_index
-        if hasattr(self, "current_wave"):
-            request.current_wave = self.current_wave
-    ensure_stats_task = getattr(self, "_ensure_stats_update_task", None)
-    if ensure_stats_task is not None:
-        ensure_stats_task()
-    engine = None
-    if hasattr(self, "get_core_engine_for_request"):
-        engine = self.get_core_engine_for_request(batch_request.items[0].request)
-    to_await = self._send_input(EngineCoreRequestType.SUBMIT_GR_SESSION, batch_request, engine)
-    # Legacy vendor clients wake DP peers here. In rc0 EngineCore publishes
-    # start_wave from add_request instead.
-    if hasattr(self, "first_req_send_socket") and not self.engines_running:
-        import msgspec
-
-        await self.first_req_send_socket.send(msgspec.msgpack.encode(("FIRST_REQ", engine)))
-    await to_await
-    self._ensure_output_queue_task()
+# vLLM annotates _send_input with the native enum. Both MP clients
+# serialize only .value. Keep that version dependency local to the senders.
+_SUBMIT_FRAME = cast(EngineCoreRequestType, GRRequestType.SUBMIT_GR_SESSION)
 
 
-def sync_mp_submit_gr_session(self: Any, batch_request: BeamBatchRequest) -> None:
-    validate_gr_submission_route(batch_request, getattr(self, "vllm_config", None))
-    for item in batch_request.items:
-        request = item.request
-        request.client_index = getattr(self, "client_index", 0)
-        if hasattr(self, "current_wave"):
-            request.current_wave = self.current_wave
-    if getattr(self, "is_dp", False):
-        self.engines_running = True
-    self._send_input(EngineCoreRequestType.SUBMIT_GR_SESSION, batch_request)
+# Beam admission requires DP=1. The frontend checks the route before
+# registration. Send one frame to the native client's sole Core.
+async def send_beam_batch_async(client: AsyncMPClient, batch: BeamBatchRequest) -> None:
+    for item in batch.items:
+        item.request.client_index = client.client_index
+    await client._send_input(_SUBMIT_FRAME, batch)
+    client._ensure_output_queue_task()
+
+
+def send_beam_batch(client: SyncMPClient, batch: BeamBatchRequest) -> None:
+    for item in batch.items:
+        item.request.client_index = 0
+    client._send_input(_SUBMIT_FRAME, batch)
 
 
 def inproc_engine_failure(client: Any) -> BaseException | None:

@@ -21,7 +21,7 @@ from tests.v1.engine.test_async_scheduling_scheduler import (
 from vllm_gr.config import GRAttentionBackend, GRConfig
 from vllm_gr.v1.attention.backends.beam_attn import BeamAttentionBackend
 from vllm_gr.v1.core.sched.gr_scheduler import GRAsyncScheduler
-from vllm_gr.v1.engine import worker_readiness
+from vllm_gr.v1.engine import startup as worker_readiness
 from vllm_gr.v1.engine.core import GREngineCore
 from vllm_gr.v1.engine.core_proc import GREngineCoreProc
 

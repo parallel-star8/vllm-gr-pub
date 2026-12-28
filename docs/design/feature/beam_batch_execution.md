@@ -142,7 +142,9 @@ selection.
 | File | Responsibility |
 | --- | --- |
 | [Batch schema](../../../vllm_gr/v1/beam/batch_contracts.py) | Request and result shapes, width rules and protocol version. |
-| [Wire codec](../../../vllm_gr/v1/engine/codec.py) | Encodes what crosses the engine boundary. |
+| [Wire codec](../../../vllm_gr/v1/engine/protocol.py) | Decodes GR submissions and delegates native discriminators to vLLM. |
 | [Dispatch validation](../../../vllm_gr/v1/beam/dispatch.py) | Rejects unsupported request forms and checks the fixed beam width. |
-| [Runtime admission](../../../vllm_gr/v1/engine/beam_admission.py) | Checks a prepared batch against engine capacity. |
-| [Session client](../../../vllm_gr/v1/engine/beam_session_client.py) | Submits the request and validates its terminal result. |
+| [Request preparation](../../../vllm_gr/v1/beam/request_processor.py) | Validates the batch and preprocesses owned members before the first native ADD. |
+| [Terminal results](../../../vllm_gr/v1/beam/result.py) | Attaches and validates the shared terminal payload for both transports. |
+| [Runtime admission](../../../vllm_gr/v1/beam/admission.py) | Checks a prepared batch against engine capacity. |
+| [Session client](../../../vllm_gr/entrypoints/beam_search/client.py) | Submits the request and validates its terminal result. |

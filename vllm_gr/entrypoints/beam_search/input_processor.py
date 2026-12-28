@@ -162,8 +162,10 @@ def _prepare_prompt(request: EngineCoreRequest, begin_token_id: int | None) -> l
 
 
 def _validate_request(request: BeamBatchRequest, vllm_config: Any) -> None:
-    from vllm_gr.v1.beam.admission import validate_gr_device_config
-    from vllm_gr.v1.engine.beam_admission import validate_gr_request
+    from vllm_gr.v1.beam.admission import (
+        validate_gr_device_config,
+        validate_gr_request,
+    )
 
     try:
         validate_gr_execution_config(vllm_config)

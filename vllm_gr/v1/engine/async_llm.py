@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
-"""Compatibility import for :mod:`vllm_gr.v1.engine.output_processor`."""
+"""Compatibility import for :mod:`vllm_gr.v1.engine.compat.frontend`."""
 
 import sys
 
-from vllm_gr.v1.engine import output_processor as _impl
+from vllm_gr.v1.engine.compat import frontend as _impl
 
 sys.modules[__name__] = _impl

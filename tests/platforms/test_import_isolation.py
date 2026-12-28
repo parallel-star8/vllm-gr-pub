@@ -441,7 +441,8 @@ for suffix in (
     "worker.model_runner_patch",
     "worker.gr_startup",
     "worker.runner",
-    "engine.worker_readiness",
+    "worker.readiness",
+    "engine.startup",
 ):
     importlib.import_module("vllm_gr.v1." + suffix)
 

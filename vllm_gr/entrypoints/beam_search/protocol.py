@@ -69,11 +69,8 @@ class BeamSearchSession:
     """Frontend handle for one submitted EngineCore Beam batch."""
 
     batch_id: str
-    session_id: str
     handle: object
-    data_parallel_rank: int | None = None
     terminal: bool = False
-    failed: bool = False
     closed: bool = False
 
 
@@ -152,3 +149,9 @@ class AsyncBeamSearchFrontend(Protocol):
         Mark the session closed only after acknowledgement.
         """
         ...
+
+
+@dataclass(slots=True)
+class AsyncGRSessionHandle:
+    request: BeamBatchRequest
+    output_collector: Any

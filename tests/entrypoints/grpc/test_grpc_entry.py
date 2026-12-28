@@ -762,7 +762,7 @@ def test_trie_selection_over_grpc(binary: bool, method: str, device: str) -> Non
 def test_invalid_trie_uses_core_admission_and_service_recovers(
     trie_count: int, method: str, device: str
 ) -> None:
-    from vllm_gr.v1.engine.core import _validate_gr_submission
+    from vllm_gr.v1.beam.request_processor import validate_beam_request
 
     async def run() -> None:
         async with connection() as (stub, backend, submitted, servicer):
@@ -775,7 +775,7 @@ def test_invalid_trie_uses_core_admission_and_service_recovers(
 
             async def submit(request: Any) -> Any:
                 # Exercise the real Core admission boundary against the loaded count.
-                _validate_gr_submission(core, request)
+                validate_beam_request(core.vllm_config, request, core.scheduler.gr_trie_count)
                 return await original_submit(request)
 
             backend.submit_gr_session = submit
@@ -806,7 +806,11 @@ def test_invalid_trie_uses_core_admission_and_service_recovers(
 @pytest.mark.parametrize("invalid_index", [1, 3])  # type: ignore[misc]
 @pytest.mark.parametrize("cleanup_delay", [0.0, 0.01])  # type: ignore[misc]
 def test_mixed_batch_queue_rejection_is_atomic_and_service_recovers(
-    grpc_admission_core: Any, binary: bool, invalid_index: int, cleanup_delay: float
+    grpc_admission_core: Any,
+    binary: bool,
+    invalid_index: int,
+    cleanup_delay: float,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Route a later member's rejection through Core output and the RPC collector."""
     import msgspec
@@ -814,12 +818,14 @@ def test_mixed_batch_queue_rejection_is_atomic_and_service_recovers(
     from vllm.v1.engine.output_processor import OutputProcessor
 
     from tests.v1.engine.test_gr_admission_queue import enqueue_gr_batch, worker_receipt
-    from vllm_gr.v1.beam.dispatch import GR_BATCH_RESULT_ATTR
-    from vllm_gr.v1.engine.beam_session_client import (
+    from tests.v1.engine.test_inproc_engine_client import _install_beam_queue_hooks
+    from vllm_gr.entrypoints.beam_search.client import (
         submit_gr_session_async,
         wait_gr_session_async,
     )
+    from vllm_gr.v1.beam.dispatch import GR_BATCH_RESULT_ATTR
 
+    _install_beam_queue_hooks(monkeypatch)
     core = grpc_admission_core
     import torch
 
@@ -891,7 +897,11 @@ def test_mixed_batch_queue_rejection_is_atomic_and_service_recovers(
             async def wait(session_id: str, handle: Any) -> Any:
                 return await wait_gr_session_async(backend, session_id, handle)
 
-            backend.engine_core = SimpleNamespace(submit_gr_session_async=send)
+            backend.engine_core = SimpleNamespace(
+                submit_gr_session_async=send,
+                abort_requests_async=AsyncMock(),
+                call_utility_async=AsyncMock(),
+            )
             backend.submit_gr_session = submit
             backend.wait_gr_session = wait
             original_close = servicer.client.close

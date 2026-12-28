@@ -2,19 +2,21 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 # Copyright contributors to the vLLM project
 # Adapted from https://github.com/vllm-project/vllm
-"""Select the GR process at the single native launch point."""
+"""Select the in-process client and launch GR children at the native entry point."""
 
 from __future__ import annotations
 
 import gc
 import signal
-from inspect import unwrap
+from functools import wraps
+from inspect import signature, unwrap
+from typing import Any
 
 from vllm.logger import init_logger
+from vllm.v1.engine.core_client import EngineCoreClient
 
-from vllm_gr.v1.engine.wire import (
-    register_engine_core_request_types as register_engine_core_request_types,
-)
+from vllm_gr.v1.engine.core_client import GRInprocClient
+from vllm_gr.v1.engine.startup import has_gr_config
 
 logger = init_logger(__name__)
 _run_engine_core_active = False
@@ -70,7 +72,6 @@ def _resolve_child_entrypoint(platform):
 
 def _use_gr_core(config, dp_rank: int) -> bool:
     from vllm_gr.config import GRAttentionBackend, GRConfig
-    from vllm_gr.v1.engine.core import has_gr_config
 
     if not has_gr_config(config):
         return False
@@ -110,7 +111,7 @@ def run_engine_core(*args, dp_rank: int = 0, local_dp_rank: int = 0, **kwargs):
 
         from vllm.v1.engine import core as native
 
-        from vllm_gr.patch import initialize_engine_core_beam_patches
+        from vllm_gr.v1.engine.protocol import check_gr_wire_values
 
         # A platform hook alone does not establish that an unrelated wrapper
         # is safe to skip. Require the exact vendor entry it prepared.
@@ -121,7 +122,7 @@ def run_engine_core(*args, dp_rank: int = 0, local_dp_rank: int = 0, **kwargs):
         if not is_native and delegate is not vendor_entry:
             raise RuntimeError("GR cannot bypass an unrecognized EngineCore process entrypoint")
 
-        initialize_engine_core_beam_patches()
+        check_gr_wire_values()
         _run_gr_core(integration, *args, dp_rank=dp_rank, local_dp_rank=local_dp_rank, **kwargs)
     finally:
         _run_engine_core_active = False
@@ -234,6 +235,43 @@ def _run_gr_core(integration, *args, dp_rank: int = 0, local_dp_rank: int = 0, *
         raise normal_exit
 
 
+_native_make_client = EngineCoreClient.make_client
+_client_signature = signature(_native_make_client)
+
+
+@wraps(_native_make_client)
+def _make_client(*args: Any, **kwargs: Any) -> EngineCoreClient:
+    """Intercept only synchronous, in-process GR. Preserve native MP arguments."""
+    bound = _client_signature.bind(*args, **kwargs)
+    bound.apply_defaults()
+    params = bound.arguments
+    if not params["multiprocess_mode"] and not params["asyncio_mode"]:
+        config = params["vllm_config"]
+        if has_gr_config(config):
+            # Legacy vendor clients still call the stats flag log_stats.
+            stats = params["collect_stats"] if "collect_stats" in params else params["log_stats"]
+            return GRInprocClient(config, params["executor_class"], stats)
+    return _native_make_client(*args, **kwargs)
+
+
+def apply_engine_client_patches() -> None:
+    """Route in-process GR at creation and retain native multiprocess clients."""
+    factory = vars(EngineCoreClient).get("make_client")
+    if not isinstance(factory, staticmethod) or factory.__func__ not in (
+        _native_make_client,
+        _make_client,
+    ):
+        raise RuntimeError("Unexpected EngineCoreClient.make_client override")
+    if factory.__func__ is _native_make_client:
+        EngineCoreClient.make_client = staticmethod(_make_client)
+
+
+def validate_engine_clients_patch() -> str | None:
+    factory = vars(EngineCoreClient).get("make_client")
+    valid = isinstance(factory, staticmethod) and factory.__func__ is _make_client
+    return None if valid else "GR client factory is not installed"
+
+
 def validate_engine_core_entrypoint_patch() -> str | None:
     from vllm.v1.engine.core import EngineCoreProc
 
@@ -245,39 +283,3 @@ def validate_engine_core_entrypoint_patch() -> str | None:
     if not callable(delegate) or _has_gr_entrypoint(delegate):
         return "Invalid EngineCore process entrypoint delegate"
     return None
-
-
-def validate_engine_core_request_patch() -> str | None:
-    from vllm_gr.v1.engine import hot_update
-    from vllm_gr.v1.engine.core import GREngineCore
-    from vllm_gr.v1.engine.core_proc import GREngineCoreProc
-    from vllm_gr.v1.engine.core_socket import process_input_sockets
-
-    for name in ("submit_gr_session", "is_gr_session_retired"):
-        method = vars(GREngineCore).get(name)
-        if not callable(method) or getattr(GREngineCoreProc, name, None) is not method:
-            return f"Missing GR Core method: {name}"
-    methods = {
-        "service_status": hot_update.service_status,
-        "pause": hot_update.pause,
-        "resume": hot_update.resume,
-        "reload_trie": hot_update.reload_trie,
-    }
-    if not all(
-        getattr(cls, key, None) is fn
-        for cls in (GREngineCore, GREngineCoreProc)
-        for key, fn in methods.items()
-    ):
-        return "GR Core service methods are not fully installed"
-    if GREngineCoreProc.process_input_sockets is not process_input_sockets or not all(
-        callable(vars(GREngineCoreProc).get(key))
-        for key in ("_handle_client_request", "_process_engine_step", "pause_scheduler")
-    ):
-        return "GR Core process dispatch is incomplete"
-    return None
-
-
-def validate_engine_core_request_group() -> str | None:
-    from vllm_gr.v1.engine.wire import validate_request_types_patch
-
-    return validate_request_types_patch() or validate_engine_core_request_patch()

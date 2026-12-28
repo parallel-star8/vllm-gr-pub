@@ -157,13 +157,12 @@ class _ProfiledGRScheduler(GRSchedulerMixin, _ProfilingScheduler):
 def _first_direct_engine_core(tmp_path, case):
     from unittest.mock import Mock, patch
 
-    import vllm.plugins as plugins
-    import vllm.v1.engine.core as core
+    from vllm import plugins
+    from vllm.v1.engine import core
 
     from vllm_gr.platforms import get_current_gr_platform
     from vllm_gr.v1.core.sched.gr_scheduler import GRAsyncScheduler
     from vllm_gr.v1.engine.core import GREngineCore
-    from vllm_gr.v1.engine.wire import register_engine_core_request_types
 
     config, kv, structured = _scheduler_inputs(tmp_path)
     original = config.scheduler_config
@@ -192,7 +191,7 @@ def _first_direct_engine_core(tmp_path, case):
 
     factory = Mock(return_value=executor)
     platform = get_current_gr_platform(required=False)
-    # Discover the wire registration only inside the native constructor.
+    # Native plugin discovery must not be needed to select the scheduler.
     with (
         patch.object(plugins, "plugins_loaded", False),
         patch.object(platform, "validate_user_kv_startup") as validate_user_kv,
@@ -204,15 +203,13 @@ def _first_direct_engine_core(tmp_path, case):
         patch.object(
             plugins,
             "load_plugins_by_group",
-            return_value={"gr": register_engine_core_request_types},
+            return_value={"gr": Mock()},
         ),
         patch.object(core.EngineCore, "_initialize_kv_caches", lambda self, vllm_config: kv),
         patch.object(core.EngineCore, "_initialize_effective_attention_block_size"),
         patch.object(core, "StructuredOutputManager", return_value=structured),
         patch.object(core, "measure_encoder_output_widths"),
-        patch(
-            "vllm_gr.v1.engine.worker_readiness.verify_engine_backend_readiness", return_value=2
-        ) as ready,
+        patch("vllm_gr.v1.engine.startup.verify_engine_backend_readiness", return_value=2) as ready,
     ):
         if case == "shutdown-error":
             ready.side_effect = RuntimeError("readiness failed")

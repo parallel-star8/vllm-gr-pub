@@ -165,16 +165,14 @@ def test_user_pause_preserves_native_cache_and_admission_policy(mode: str) -> No
     from unittest.mock import Mock
 
     from vllm.v1.core.sched.interface import PauseState
-    from vllm.v1.engine import EngineCoreRequestType
     from vllm.v1.engine.core import CheckpointState, EngineShutdownState
     from vllm.v1.request import RequestStatus
 
     from tests.helpers.beam_requests import make_batch_request
     from vllm_gr.v1.core.sched.beam_session import GRSessionStatus
     from vllm_gr.v1.engine.core_proc import GREngineCoreProc
-    from vllm_gr.v1.engine.wire import register_engine_core_request_types
+    from vllm_gr.v1.engine.protocol import GRRequestType
 
-    register_engine_core_request_types()
     # Exercise native pause_generation, its idle callback and resume without a model.
     core = object.__new__(GREngineCoreProc)
     core._checkpoint_state = CheckpointState.RUNNING
@@ -214,7 +212,7 @@ def test_user_pause_preserves_native_cache_and_admission_policy(mode: str) -> No
         core.shutdown_state = EngineShutdownState.RUNNING
         core.output_queue = Queue()
         batch = make_batch_request()
-        core._handle_client_request(EngineCoreRequestType.SUBMIT_GR_SESSION, batch)
+        core._handle_client_request(GRRequestType.SUBMIT_GR_SESSION, batch)
         _, result = core.output_queue.get_nowait()
         (output,) = result.outputs
         assert output.request_id == batch.batch_id

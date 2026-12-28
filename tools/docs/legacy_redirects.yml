@@ -260,7 +260,7 @@ design/runtime_patch_inventory.md:
       gr-patch-011-gpu-modelrunner-v1v2-overrides, gr-patch-011-cuda-modelrunner-v1v2-overrides,
       gr-patch-012-npu-modelrunner-override, gr-patch-012-ascend-stage-projection-updates,
       gr-patch-018-ascend-penalties-warmup-oom-guard, gr-patch-019-ascend-additional_config-sanitizer,
-      gr-patch-021-contiguous-beam-prefix-kv]
+      gr-patch-021-contiguous-beam-prefix-kv, gr-patch-008-enginecorerequesttype-extension]
     contributing/dependency_policy.md#runtime-compatibility-and-package-versions: [supported-runtime]
     design/runtime_patch_inventory.md#activation-and-maintenance: [benchmark-only-runtime-mutations, shared-implicit-contracts,
       dynamic-attributes, maintenance-rules]
@@ -362,14 +362,13 @@ design/module/runtime_patches.md:
     design/runtime_patch_inventory.md#gr-patch-004-openai-beam-serving-override: [gr-patch-004-openai-beam-serving-override]
     design/runtime_patch_inventory.md#gr-patch-005-engineargs-configuration-override: [gr-patch-005-engineargs-configuration-override]
     design/runtime_patch_inventory.md#gr-patch-007-enginecore-client-and-asyncllm-extensions: [gr-patch-007-enginecore-client-and-asyncllm-extensions]
-    design/runtime_patch_inventory.md#gr-patch-008-enginecorerequesttype-extension: [gr-patch-008-enginecorerequesttype-extension]
     design/runtime_patch_inventory.md#gr-patch-009-enginecore-lifecycle-and-socket-processing: [gr-patch-009-enginecore-lifecycle-and-socket-processing]
     design/runtime_patch_inventory.md#gr-patch-010-beam-kv-and-waiting-queue-guards: [gr-patch-010-scheduler-beam-override]
     design/runtime_patch_inventory.md#gr-patch-015-sliced-vocabulary-projection: [gr-patch-015-sliced-vocabulary-projection]
     design/runtime_patch_inventory.md#gr-patch-016-npu-aware-spawn-start-method: [gr-patch-016-npu-aware-spawn-start-method]
     design/runtime_patch_inventory.md#gr-patch-024-ascend-allocator-cleanup-compatibility: [gr-patch-023-ascend-allocator-cleanup-compatibility]
     design/runtime_patch_inventory.md#retired-patches: [retired-patches, gr-patch-002-npuworker-initialization-hook,
-      gr-patch-003-flatlogprobs-fast-append-override,
+      gr-patch-003-flatlogprobs-fast-append-override, gr-patch-008-enginecorerequesttype-extension,
       gr-patch-011-gpu-modelrunner-v1v2-overrides, gr-patch-011-cuda-modelrunner-v1v2-overrides,
       gr-patch-011-cuda-array-staging,
       gr-patch-012-npu-modelrunner-override, gr-patch-012-ascend-stage-projection-updates,

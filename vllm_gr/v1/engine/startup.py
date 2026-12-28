@@ -4,16 +4,52 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
+
+from vllm.logger import init_logger
+from vllm.v1.engine import core as native
 
 from vllm_gr.config import GRAttentionBackend, GRConfig
 from vllm_gr.config.models import runtime_constraint_table
-from vllm_gr.config.parser import gr_config_to_mapping
+from vllm_gr.config.parser import GR_CONFIG_KEY, gr_config_to_mapping
 from vllm_gr.v1.worker.readiness import (
     _checked_decode_mode,
     _runtime_versions,
     worker_backend_readiness,
 )
+
+logger = init_logger(__name__)
+
+
+def has_gr_config(runtime: Any) -> bool:
+    additional = getattr(runtime, "additional_config", None)
+    return isinstance(additional, Mapping) and GR_CONFIG_KEY in additional
+
+
+def _release_partial_core(engine: Any) -> None:
+    # Native shutdown expects all three objects. Construction can fail
+    # after executor creation but before the scheduler has been assigned.
+    if not hasattr(engine, "model_executor"):
+        return
+    for attr, method in (
+        ("structured_output_manager", "clear_backend"),
+        ("model_executor", "shutdown"),
+        ("scheduler", "shutdown"),
+    ):
+        if attr == "model_executor" and not engine._gr_owns_startup_cleanup:
+            continue
+        resource = getattr(engine, attr, None)
+        if resource is not None:
+            try:
+                getattr(resource, method)()
+            except Exception:
+                logger.exception("Could not release %s after Core startup failure", attr)
+    try:
+        # The native helper also unfreezes the GC heap.
+        native.cleanup_dist_env_and_memory()
+    except Exception:
+        logger.exception("Could not release distributed state after Core startup failure")
 
 
 def validate_worker_readiness(config: Any, reports: Any, *, expected_workers: int) -> int:

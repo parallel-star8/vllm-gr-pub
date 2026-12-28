@@ -73,7 +73,7 @@ def test_mlu_child_prepares_native_hooks_before_gr_launch(
 
     from vllm_gr import platforms
     from vllm_gr.platforms.mlu import config_patch
-    from vllm_gr.v1.engine import engine_core_patch as entry
+    from vllm_gr.v1.engine.compat import creation as entry
 
     platform, _ = platform_and_scheduler
     config = _config()

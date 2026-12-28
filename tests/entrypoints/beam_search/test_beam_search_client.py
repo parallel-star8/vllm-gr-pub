@@ -60,6 +60,9 @@ class _Backend:
             raise RuntimeError("submission failed after acceptance")
         return object()
 
+    async def wait_gr_session(self, session_id: str, handle: object) -> BeamBatchResult:
+        raise AssertionError("unexpected wait")
+
     async def _cleanup(self, method: str, session_id: str) -> None:
         self.cleanup_calls.append((method, session_id))
         self.cleanup_started.set()
@@ -92,9 +95,7 @@ def test_close_survives_cancellation_and_joins_existing_cleanup(terminal: bool) 
         backend = _Backend()
         backend.active.add("session-1")
         client = AsyncBeamSearchClient(SimpleNamespace(engine_client=backend))
-        session = BeamSearchSession(
-            batch_id="session-1", session_id="session-1", handle=object(), terminal=terminal
-        )
+        session = BeamSearchSession(batch_id="session-1", handle=object(), terminal=terminal)
 
         closing = asyncio.create_task(client.close(session))
         await asyncio.wait_for(backend.cleanup_started.wait(), timeout=2)
@@ -217,14 +218,46 @@ def test_failed_submission_rollback_retries_after_request_disappears(
     asyncio.run(run())
 
 
+def test_incomplete_session_transport_cannot_submit() -> None:
+    engine = SimpleNamespace(
+        submit_gr_session=Mock(), abort_gr_session=Mock(), release_gr_session=Mock()
+    )
+    with pytest.raises(NotImplementedError, match="wait_gr_session"):
+        BeamSearchClient(SimpleNamespace(llm_engine=engine))
+    with pytest.raises(NotImplementedError, match="wait_gr_session"):
+        AsyncBeamSearchClient(engine_client=engine)
+    engine.submit_gr_session.assert_not_called()
+
+
+def test_native_terminal_close_needs_no_cleanup(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vllm_gr.entrypoints.beam_search import client
+
+    unexpected = Mock(side_effect=AssertionError("a terminal native session is already retired"))
+    monkeypatch.setattr(client, "_run_sync_cleanup", unexpected)
+    monkeypatch.setattr(client, "_start_async_cleanup", unexpected)
+    engine = SimpleNamespace(engine_core=object())
+    offline = BeamSearchClient(SimpleNamespace(llm_engine=engine))
+    sync_session = BeamSearchSession("sync", object(), terminal=True)
+    offline.close(sync_session)
+    offline.close(sync_session)
+    assert sync_session.closed
+
+    async def run() -> None:
+        online = AsyncBeamSearchClient(engine_client=engine)
+        session = BeamSearchSession("async", object(), terminal=True)
+        await online.close(session)
+        await online.close(session)
+        assert session.closed
+        assert not online._close_tasks
+
+    asyncio.run(run())
+    unexpected.assert_not_called()
+
+
 def test_submission_requires_abort_support_before_sending() -> None:
     submit = AsyncMock(side_effect=AssertionError("must not submit without abort support"))
-    client = AsyncBeamSearchClient(
-        SimpleNamespace(engine_client=SimpleNamespace(submit_gr_session=submit))
-    )
-    request = cast(BeamBatchRequest, SimpleNamespace(batch_id="session-1"))
     with pytest.raises(NotImplementedError, match="abort_gr_session"):
-        asyncio.run(client.submit_once(request))
+        AsyncBeamSearchClient(engine_client=SimpleNamespace(submit_gr_session=submit))
     submit.assert_not_called()
 
 
@@ -376,7 +409,6 @@ def test_cleanup_outlives_request_and_client(operation: str) -> None:
                 backend.active.add("session-1")
                 session = BeamSearchSession(
                     batch_id="session-1",
-                    session_id="session-1",
                     handle=object(),
                     terminal=True,
                 )
@@ -459,6 +491,7 @@ def test_submission_failure_classification(online: bool, admission: bool) -> Non
     error = GRAdmissionError("capacity exceeded") if admission else RuntimeError("transport failed")
     engine = SimpleNamespace(
         submit_gr_session=AsyncMock(side_effect=error) if online else Mock(side_effect=error),
+        wait_gr_session=AsyncMock() if online else Mock(),
         abort_gr_session=AsyncMock() if online else Mock(),
         release_gr_session=AsyncMock() if online else Mock(),
     )
@@ -520,7 +553,7 @@ def test_engine_dead_propagates_without_sync_cleanup_retries(operation: str) -> 
         release_gr_session=dead,
     )
     client = BeamSearchClient(SimpleNamespace(llm_engine=engine))
-    session = BeamSearchSession(batch_id="A", session_id="A", handle=object())
+    session = BeamSearchSession(batch_id="A", handle=object())
     with pytest.raises(EngineDeadError):
         if operation == "submit":
             client.submit_once(make_batch_request())
@@ -542,12 +575,6 @@ def test_inproc_step_failure_reaches_the_caller_with_its_cause() -> None:
     from vllm.v1.engine.exceptions import EngineDeadError
 
     from tests.helpers.beam_requests import make_batch_request
-    from vllm_gr.v1.engine.beam_session_client import (
-        abort_gr_session_sync,
-        release_gr_session_sync,
-        submit_gr_session_sync,
-        wait_gr_session_sync,
-    )
     from vllm_gr.v1.engine.core_client import GRInprocClient
 
     oom = RuntimeError("CUDA out of memory (test)")
@@ -584,11 +611,6 @@ def test_inproc_step_failure_reaches_the_caller_with_its_cause() -> None:
         ),
     )
     engine.step = lambda: core_client.get_output().outputs
-    engine.submit_gr_session = lambda request: submit_gr_session_sync(engine, request)
-    engine.wait_gr_session = lambda sid, handle: wait_gr_session_sync(engine, sid, handle)
-    engine.abort_gr_session = lambda sid: abort_gr_session_sync(engine, sid)
-    engine.release_gr_session = lambda sid: release_gr_session_sync(engine, sid)
-
     frontend = BeamSearchClient(SimpleNamespace(llm_engine=engine))
     frontend.prepare_request = lambda call: make_batch_request()
     with pytest.raises(EngineDeadError) as raised:
@@ -619,7 +641,7 @@ def test_engine_dead_propagates_and_ends_async_cleanup(operation: str) -> None:
             release_gr_session=dead,
         )
         client = AsyncBeamSearchClient(SimpleNamespace(engine_client=engine))
-        session = BeamSearchSession(batch_id="A", session_id="A", handle=object())
+        session = BeamSearchSession(batch_id="A", handle=object())
         before = set(_ASYNC_CLEANUP_TASKS)
         with pytest.raises(EngineDeadError):
             if operation == "submit":
