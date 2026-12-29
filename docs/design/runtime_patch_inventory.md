@@ -150,6 +150,15 @@ When frontend queue limits are enabled, `OutputProcessor` counts extra Beam
 members alongside native requests. The finish and abort hooks release their
 queue usage before native admission statistics are published.
 
+When GR rejects an ordinary `ADD`, the native output processor converts
+`RequestError` into a `VLLMValidationError` for the matching async collector.
+For synchronous multiprocess generation (SyncMP), the native processor
+returns a finished `RequestOutput` with `finish_reason="error"` on the
+completion. The detailed reason is available in the engine log.
+Synchronous in-process calls raise `GRAdmissionError` directly.
+Only Beam sessions carry
+`gr_batch_result` in `kv_transfer_params`.
+
 Risk: `critical`; process roles: `main`, `api_server`
 
 Client extensions submit a whole Beam session and route its wait, abort and

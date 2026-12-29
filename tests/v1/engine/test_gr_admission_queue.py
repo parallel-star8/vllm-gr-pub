@@ -106,7 +106,7 @@ def enqueue_gr_batch(core: GREngineCoreProc, request: Any) -> None:
     core.input_queue.put_nowait((EngineCoreRequestType.SUBMIT_GR_SESSION, request))
 
 
-def assert_one_error(core, name, client=3):
+def assert_one_error(core, name, client=3, *, session=True):
     target, output = core.output_queue.get_nowait()
     assert target == client
     assert output.finished_requests == [name]
@@ -114,15 +114,17 @@ def assert_one_error(core, name, client=3):
     assert output.outputs[0].request_id == name
     assert output.outputs[0].finish_reason is FinishReason.ERROR
     assert output.outputs[0].new_token_ids == []
-    # A bare error output says only that something went wrong, so the frontend
-    # can only report a server fault. The rejection is the request's answer and
-    # has to travel as the terminal result the session never produced.
+    assert core.output_queue.empty()
+    if not session:
+        error = output.outputs[0].error
+        assert error.code == "validation_error" and error.message.strip()
+        assert output.outputs[0].kv_transfer_params is None
+        return
     rejection = output.outputs[0].kv_transfer_params["gr_batch_result"]
     assert rejection.batch_id == name
     assert rejection.output is None
     assert rejection.failure.code == ADMISSION_REJECTED_CODE
     assert rejection.failure.message.strip()
-    assert core.output_queue.empty()
 
 
 @pytest.mark.l1
@@ -441,7 +443,7 @@ def test_queued_rejection_preserves_existing_gr_owner_and_in_flight_work(core, r
     else:
         enqueue_gr_batch(core, rejected)
     core._process_input_queue()
-    assert_one_error(core, name, client=9)
+    assert_one_error(core, name, client=9, session=rejection != "ordinary")
     assert scheduler._gr_v1_sessions == {"active": session}
     assert scheduler.requests["active"] is native
     assert scheduler._gr_owner == "active"
@@ -880,7 +882,7 @@ def test_mp_rejection_logs_owner_and_reason_once(core, monkeypatch, session):
         prepared = core.preprocess_add_request(packed_request(request.items[0].request))
         monkeypatch.setattr(core, "add_request", Mock(side_effect=rejection))
         core._handle_client_request(EngineCoreRequestType.ADD, prepared)
-    assert_one_error(core, request.batch_id)
+    assert_one_error(core, request.batch_id, session=session)
     warning.assert_called_once_with("Rejected GR request %s: %s", request.batch_id, str(rejection))
 
 

@@ -29,13 +29,11 @@ from vllm_gr.config import (
 from vllm_gr.v1.beam.batch_contracts import (
     ADMISSION_REJECTED_CODE,
     BEAM_BATCH_PROTOCOL_VERSION,
-    GR_BATCH_RESULT_PARAM,
     BeamBatchItem,
     BeamBatchParams,
     BeamBatchRequest,
     BeamOutputOptions,
     GRAdmissionError,
-    admission_rejection,
 )
 from vllm_gr.v1.engine.core import GREngineCore
 from vllm_gr.v1.engine.core_proc import GREngineCoreProc
@@ -211,8 +209,7 @@ def test_npu_width_refusal_preserves_reason_without_preprocessing(
     _dispatch(core, _request(2, None), path)
 
     output = _output(core)
-    assert admission_rejection(output) == REASON
-    failure = output.kv_transfer_params[GR_BATCH_RESULT_PARAM].failure
+    failure = output.kv_transfer_params["gr_batch_result"].failure
     assert failure.code == ADMISSION_REJECTED_CODE
     assert failure.message == REASON
     core._handle_request_preproc_error.assert_not_called()
@@ -281,8 +278,7 @@ def test_constrained_per_parent_capacity_refusal_precedes_allocation_and_recover
     else:
         _dispatch(core, request, path)
         output = _output(core)
-        assert admission_rejection(output) == reason
-        failure = output.kv_transfer_params[GR_BATCH_RESULT_PARAM].failure
+        failure = output.kv_transfer_params["gr_batch_result"].failure
         assert failure.code == ADMISSION_REJECTED_CODE and failure.message == reason
     core._handle_request_preproc_error.assert_not_called()
     _assert_no_allocation(core)
@@ -330,7 +326,9 @@ def test_deployment_and_preprocessing_faults_keep_the_real_error_path(
     # These outputs come from upstream EngineCoreProc's real handler. A plain
     # ERROR remains a server fault even when validation raised ValueError.
     core._handle_request_preproc_error.assert_called_once_with(request.items[0].request)
-    assert admission_rejection(_output(core)) is None
+    output = _output(core)
+    assert output.error is None
+    assert output.kv_transfer_params is None
     core.add_request.assert_not_called()
     if fault != "preprocessing":
         _assert_no_allocation(core)
@@ -368,7 +366,9 @@ def test_unrepresentable_npu_temperature_is_an_admission_rejection(
         assert str(caught.value) == reason
     else:
         _dispatch(core, request, path)
-        assert admission_rejection(_output(core)) == reason
+        failure = _output(core).kv_transfer_params["gr_batch_result"].failure
+        assert failure.code == ADMISSION_REJECTED_CODE
+        assert failure.message == reason
     core._handle_request_preproc_error.assert_not_called()
     _assert_no_allocation(core)
 

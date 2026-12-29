@@ -22,7 +22,6 @@ from vllm_gr.v1.engine.core_client import (
     submit_gr_session_async,
     sync_mp_submit_gr_session,
 )
-from vllm_gr.v1.engine.output_processor import make_patched_process_outputs
 
 _native_make_client = EngineCoreClient.make_client
 _client_signature = signature(_native_make_client)
@@ -60,11 +59,9 @@ def apply_engine_client_patches() -> None:
 def apply_async_llm_patches() -> None:
     from vllm.v1.engine.async_llm import AsyncLLM
     from vllm.v1.engine.llm_engine import LLMEngine
-    from vllm.v1.engine.output_processor import OutputProcessor
 
     from vllm_gr.v1.engine.beam_session_client import install_gr_frontend_methods
 
-    OutputProcessor.process_outputs = make_patched_process_outputs(OutputProcessor.process_outputs)
     install_gr_frontend_methods(LLMEngine, AsyncLLM)
     for owner, name, key, patched in (
         (LLMEngine, "add_request", "llm_engine_add_request", llm_engine_add_request),
@@ -99,14 +96,11 @@ def validate_engine_clients_patch() -> str | None:
 def validate_async_llm_patch() -> str | None:
     from vllm.v1.engine.async_llm import AsyncLLM
     from vllm.v1.engine.llm_engine import LLMEngine
-    from vllm.v1.engine.output_processor import OutputProcessor
 
     from vllm_gr.v1.engine import beam_session_client
-    from vllm_gr.v1.engine.output_processor import _PROCESS_OUTPUTS_PATCH_MARKER
 
     valid = (
-        bool(getattr(OutputProcessor.process_outputs, _PROCESS_OUTPUTS_PATCH_MARKER, False))
-        and getattr(LLMEngine, "add_request", None) is llm_engine_add_request
+        getattr(LLMEngine, "add_request", None) is llm_engine_add_request
         and getattr(AsyncLLM, "_add_request", None) is async_llm_add_request
     )
     for cls, suffix in ((LLMEngine, "sync"), (AsyncLLM, "async")):

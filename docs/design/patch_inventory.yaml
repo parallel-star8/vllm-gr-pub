@@ -65,6 +65,7 @@ patches:
   - tests/entrypoints/beam_search/test_beam_search_online_entry.py
   - tests/e2e/test_onerec_scheduler_gpu.py::test_onerec_completion_batch_online
   - tests/entrypoints/openai/test_beam_search_dispatch.py
+  - tests/v1/engine/test_beam_admission_rejection_reporting.py::test_frontend_keeps_native_error_routing
   process_roles:
   - api_server
   target: GenerateBaseServing.beam_search and _preflight, OpenAIServingChat.render_chat_request,
@@ -116,7 +117,7 @@ patches:
   - api_server
   target: EngineCoreClient.make_client, multiprocess Beam submission, AsyncLLM, and OutputProcessor queue counts, finish, and abort methods
   risk: critical
-  contract: null
+  contract: Ordinary ADD refusals use native RequestError routing. Only Beam sessions carry gr_batch_result.
   removal_condition: vLLM exposes stable grouped request, control-message, and routing hooks
 - id: GR-PATCH-008
   scope: core

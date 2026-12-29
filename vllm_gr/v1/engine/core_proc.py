@@ -162,7 +162,14 @@ class GREngineCoreProc(native.EngineCoreProc, GREngineCore):
             if request_type != EngineCoreRequestType.ADD:
                 raise
             native_request, _wave = request
-            send_gr_rejection(self, native_request, str(error))
+            reason = RequestError(code="validation_error", message=str(error))
+            logger.warning("Rejected GR request %s: %s", native_request.request_id, reason.message)
+            self._send_finish_outputs_to_client(
+                [native_request.request_id],
+                native_request.client_index,
+                FinishReason.ERROR,
+                reason,
+            )
 
     def _process_engine_step(self) -> bool:
         if not hasattr(self.scheduler, "gr_progress"):
