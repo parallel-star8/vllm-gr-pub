@@ -25,8 +25,7 @@ from vllm.v1.engine import (
 )
 
 from tests.helpers.beam_requests import make_batch_request, make_multi_batch_request
-from tests.helpers.gr_config import publish_test_limits, worker_config
-from vllm_gr.config import GRConfig
+from tests.helpers.gr_config import publish_test_limits
 from vllm_gr.config.models import UserKVConfig
 from vllm_gr.platforms.npu.gr.user_kv import AscendUserKVGraphPolicy
 from vllm_gr.user_kv import USER_KV_EXTRA_ARG, UserKVRef, history_token_digest
@@ -81,15 +80,12 @@ from vllm_gr.v1.engine.beam_session_client import (
     _terminal_result,
     abort_gr_session_async,
     abort_gr_session_sync,
+    submit_gr_session_async,
+    submit_gr_session_sync,
     wait_gr_session_sync,
 )
 from vllm_gr.v1.engine.core import GREngineCore
-from vllm_gr.v1.engine.core_client import (
-    submit_gr_session_async as submit_gr_session_to_core_async,
-)
-from vllm_gr.v1.engine.core_client import (
-    sync_mp_submit_gr_session,
-)
+from vllm_gr.v1.engine.wire import GRRequestType
 
 
 class _RequestStub:
@@ -1089,39 +1085,70 @@ def test_sync_wait_uses_the_native_external_output_id() -> None:
 
 
 @pytest.mark.l1
-def test_mp_submit_without_beam_never_sends_or_starts_tasks() -> None:
-    client = SimpleNamespace(
-        vllm_config=SimpleNamespace(
-            additional_config={},
-            parallel_config=SimpleNamespace(data_parallel_size=1, data_parallel_backend="ray"),
+@pytest.mark.parametrize("online", [True, False])
+@pytest.mark.parametrize("fault", ["disabled", "dp", "ray", "multiple", "unsupported"])
+def test_mp_submit_rejects_invalid_route_before_registration(online, fault):
+    from tests.helpers.beam_requests import make_mp_client
+    from tests.v1.engine.test_inproc_engine_client import _frontend_engine
+
+    core = make_mp_client(online=online)
+    if fault == "unsupported":
+        # A similarly named method does not provide the native client contract.
+        core = Mock()
+    elif fault == "multiple":
+        core.core_engines = [b"0", b"1"]
+    engine, states = _frontend_engine(core)
+    engine.vllm_config = SimpleNamespace(
+        additional_config={} if fault == "disabled" else engine.vllm_config.additional_config,
+        parallel_config=SimpleNamespace(
+            data_parallel_size=2 if fault == "dp" else 1,
+            data_parallel_backend="ray" if fault == "ray" else "mp",
         ),
-        _send_input=Mock(),
-        _ensure_stats_update_task=Mock(),
-        _ensure_output_queue_task=Mock(),
     )
-    with pytest.raises(GRAdmissionError, match="gr.beam_width"):
-        sync_mp_submit_gr_session(client, make_batch_request())
-    with pytest.raises(GRAdmissionError, match="gr.beam_width"):
-        asyncio.run(submit_gr_session_to_core_async(client, make_batch_request()))
-    client._send_input.assert_not_called()
-    client._ensure_stats_update_task.assert_not_called()
-    client._ensure_output_queue_task.assert_not_called()
+    engine.output_processor.add_request = Mock()
+    engine._run_output_handler = Mock()
+    with pytest.raises(GRAdmissionError):
+        if online:
+            asyncio.run(submit_gr_session_async(engine, make_batch_request()))
+        else:
+            submit_gr_session_sync(engine, make_batch_request())
+    engine.output_processor.add_request.assert_not_called()
+    engine._run_output_handler.assert_not_called()
+    core._send_input.assert_not_called()
+    if fault == "unsupported":
+        core.submit_gr_session.assert_not_called()
+        core.submit_gr_session_async.assert_not_called()
+    assert not states
 
 
-def test_sync_mp_submit_defaults_the_missing_client_index() -> None:
-    request = make_batch_request()
-    sent = []
-    client = SimpleNamespace(
-        vllm_config=worker_config(GRConfig(beam_max_width=4)),
-        is_dp=False,
-        _send_input=lambda request_type, payload: sent.append((request_type, payload)),
-    )
+@pytest.mark.l1
+@pytest.mark.parametrize("online", [True, False])
+def test_native_mp_sends_one_batch_to_the_only_core(online):
+    from tests.helpers.beam_requests import make_mp_client
+    from tests.v1.engine.test_inproc_engine_client import _frontend_engine
 
-    sync_mp_submit_gr_session(client, request)
+    core = make_mp_client(online=online, client_index=2)
+    engine, states = _frontend_engine(core)
+    request = make_multi_batch_request()
+    request.items[0].request.client_index = 7
+    request.items[1].request.client_index = 8
 
-    assert request.items[0].request.client_index == 0
-    assert len(sent) == 1
-    assert sent[0][1] is request
+    def check_send(kind: GRRequestType, batch: BeamBatchRequest) -> None:
+        assert kind is GRRequestType.SUBMIT_GR_SESSION
+        assert kind.value == b"\x0a"
+        assert batch is request
+        indices = tuple(item.request.client_index for item in batch.items)
+        assert indices == ((2, 2) if online else (0, 0))
+
+    core._send_input.side_effect = check_send
+    if online:
+        asyncio.run(submit_gr_session_async(engine, request))
+        core._send_input.assert_awaited_once()
+        core._ensure_output_queue_task.assert_called_once_with()
+    else:
+        submit_gr_session_sync(engine, request)
+    core._send_input.assert_called_once()
+    assert list(states) == [request.items[0].request.request_id]
 
 
 def _ranked_batch(first: int | None, second: int) -> BeamBatchRequest:
@@ -1138,70 +1165,23 @@ def _ranked_batch(first: int | None, second: int) -> BeamBatchRequest:
 @pytest.mark.parametrize("first", [None, 1])
 def test_dp_submit_rejects_mixed_ranks_before_routing(first: int | None) -> None:
     from vllm_gr.v1.engine.beam_admission import validate_gr_request
-    from vllm_gr.v1.engine.beam_session_client import submit_gr_session_sync
 
     batch = _ranked_batch(first, 0)
-    for submit in (submit_gr_session_sync, sync_mp_submit_gr_session):
-        with pytest.raises(ValueError, match="data_parallel_rank"):
-            submit(SimpleNamespace(), batch)
+    with pytest.raises(ValueError, match="data_parallel_rank"):
+        submit_gr_session_sync(SimpleNamespace(), batch)
     with pytest.raises(ValueError, match="data_parallel_rank"):
         validate_gr_request(batch)
     with pytest.raises(ValueError, match="data_parallel_rank"):
-        asyncio.run(submit_gr_session_to_core_async(SimpleNamespace(), batch))
+        asyncio.run(submit_gr_session_async(SimpleNamespace(), batch))
 
 
 @pytest.mark.l1
 def test_empty_batch_rejected_before_registration() -> None:
-    from vllm_gr.v1.engine.beam_session_client import (
-        submit_gr_session_async,
-        submit_gr_session_sync,
-    )
-
     batch = msgspec.structs.replace(make_batch_request(), items=())
-    for submit in (submit_gr_session_sync, sync_mp_submit_gr_session):
-        with pytest.raises(ValueError, match="must not be empty"):
-            submit(SimpleNamespace(), batch)
+    with pytest.raises(ValueError, match="must not be empty"):
+        submit_gr_session_sync(SimpleNamespace(), batch)
     with pytest.raises(ValueError, match="must not be empty"):
         asyncio.run(submit_gr_session_async(SimpleNamespace(), batch))
-
-
-def test_async_dp_submit_starts_stats_task_before_first_request() -> None:
-    request = _ranked_batch(0, 0)
-    events: list[tuple[Any, ...]] = []
-
-    async def send_input(request_type: Any, payload: Any, engine: Any) -> None:
-        events.append(("send", request_type, payload, engine))
-
-    async def send_first_request(payload: Any) -> None:
-        events.append(("first", payload))
-
-    def route(native_request: Any) -> bytes:
-        assert native_request is request.items[0].request
-        assert native_request.data_parallel_rank == 0
-        return b"engine-0"
-
-    client = SimpleNamespace(
-        vllm_config=worker_config(GRConfig(beam_max_width=4)),
-        client_index=2,
-        current_wave=7,
-        engines_running=False,
-        first_req_send_socket=SimpleNamespace(send=send_first_request),
-        _ensure_stats_update_task=lambda: events.append(("stats",)),
-        _ensure_output_queue_task=lambda: events.append(("output",)),
-        get_core_engine_for_request=route,
-        _send_input=send_input,
-    )
-
-    asyncio.run(submit_gr_session_to_core_async(client, request))
-
-    assert events[0] == ("stats",)
-    assert events[1][0] == "first"
-    assert events[2][0] == "send"
-    assert events[2][2] is request
-    assert events[2][3] == b"engine-0"
-    assert events[3:] == [("output",)]
-    assert request.items[0].request.client_index == 2
-    assert request.items[0].request.current_wave == 7
 
 
 def test_active_prefill_validates_worker_receipt_identity() -> None:
