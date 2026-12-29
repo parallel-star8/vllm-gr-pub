@@ -708,6 +708,8 @@ def test_async_beam_queue_admission_counts_all_members(monkeypatch: pytest.Monke
             assert not processor.request_states
             assert processor.get_num_unfinished_requests() == processor.get_num_queued_tokens() == 0
 
+        parallel.data_parallel_size = 1
+        parallel.local_engines_only = False
         leader.data_parallel_rank = batch.items[1].request.data_parallel_rank = 0
         # Native admission permits a whole batch when the queue is empty.
         await submit_gr_session_async(engine, batch)

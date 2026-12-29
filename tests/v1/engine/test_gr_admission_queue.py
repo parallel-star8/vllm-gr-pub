@@ -1257,6 +1257,56 @@ class TestAsyncBeamHandoff:
 
         asyncio.run(run())
 
+    @pytest.mark.parametrize("multi", [False, True], ids=["single", "batch"])
+    @pytest.mark.parametrize("token_limit", [False, True], ids=["requests", "tokens"])
+    def test_delayed_refusal_preserves_retry(
+        self, monkeypatch: pytest.MonkeyPatch, multi: bool, token_limit: bool
+    ) -> None:
+        import asyncio
+
+        from vllm.exceptions import MaxQueuedTokensError, QueueOverflowError
+        from vllm.v1.engine.async_llm import AsyncLLM
+
+        from tests.v1.engine.test_inproc_engine_client import _beam_queue_engine
+        from vllm_gr.entrypoints.beam_search.client import AsyncBeamSearchClient
+
+        async def run() -> None:
+            engine = _beam_queue_engine(monkeypatch)
+            engine.log_requests = False
+            processor, core = engine.output_processor, engine.engine_core
+            core.call_utility_async.return_value = True
+            client = AsyncBeamSearchClient(engine_client=engine)
+            batch = make_multi_batch_request() if multi else make_batch_request()
+            batch.items[0].request.external_req_id = "external"
+            started, release = asyncio.Event(), asyncio.Event()
+            refusal = MaxQueuedTokensError if token_limit else QueueOverflowError
+
+            async def send(request: Any) -> None:
+                if not started.is_set():
+                    started.set()
+                    await release.wait()
+                    raise refusal()
+
+            core.submit_gr_session_async.side_effect = send
+            pending = asyncio.create_task(client.submit_once(batch))
+            await asyncio.wait_for(started.wait(), timeout=2)
+            await AsyncLLM.abort(engine, "external")
+            retry = await client.submit_once(batch)
+            owner = processor.request_states[batch.batch_id]
+            release.set()
+            with pytest.raises(refusal):
+                await pending
+            assert processor.request_states.get(batch.batch_id) is owner
+            assert owner.queue.get_nowait() is None
+            assert processor.get_num_unfinished_requests() == len(batch.items)
+            assert processor.get_num_queued_tokens() == (5 if multi else 3)
+            core.abort_requests_async.assert_awaited_once_with([batch.batch_id])
+            core.call_utility_async.assert_not_called()
+            await client.close(retry)
+            assert not processor.request_states and not processor._gr_beam_members
+
+        asyncio.run(run())
+
     @pytest.mark.parametrize("failure", ["close", "cancel", "uncertain"])
     @pytest.mark.parametrize("reuse", ["single", "leader", "member"])
     def test_late_cleanup_preserves_new_owner(self, monkeypatch, failure, reuse):

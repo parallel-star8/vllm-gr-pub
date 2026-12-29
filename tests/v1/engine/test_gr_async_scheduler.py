@@ -1105,33 +1105,45 @@ def test_mp_submit_without_beam_never_sends_or_starts_tasks() -> None:
 @pytest.mark.l2
 @pytest.mark.parametrize("online", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("multi", [False, True], ids=["single", "batch"])
-@pytest.mark.parametrize("ray", [False, True], ids=["no-beam", "ray"])
+@pytest.mark.parametrize(
+    ("fault", "reason"),
+    [
+        ("no-beam", "gr.beam_width"),
+        ("ray", "data_parallel_backend='ray'"),
+        ("core-dp", "data_parallel_size=1"),
+        ("frontend-dp", "data_parallel_size=1"),
+    ],
+)
 def test_beam_frontend_rejects_native_mp_client(
-    monkeypatch: pytest.MonkeyPatch, online: bool, multi: bool, ray: bool
+    monkeypatch: pytest.MonkeyPatch, online: bool, multi: bool, fault: str, reason: str
 ) -> None:
-    from vllm.v1.engine.core_client import AsyncMPClient, SyncMPClient
+    from vllm.v1.engine.core_client import (
+        AsyncMPClient,
+        DPLBAsyncMPClient,
+        SyncMPClient,
+    )
 
     from tests.v1.engine.test_inproc_engine_client import _frontend_engine
     from vllm_gr.v1.beam.batch_contracts import GRLocalAdmissionError
 
-    core = Mock(spec=AsyncMPClient if online else SyncMPClient, client_index=0)
+    async_client = DPLBAsyncMPClient if fault == "core-dp" else AsyncMPClient
+    core = Mock(spec=async_client if online else SyncMPClient, client_index=0)
     core._send_input = AsyncMock() if online else Mock()
     engine, routes = _frontend_engine(core, monkeypatch)
     engine.vllm_config.parallel_config = SimpleNamespace(
-        data_parallel_backend="mp", data_parallel_size=1
+        data_parallel_backend="mp", data_parallel_size=2 if fault == "frontend-dp" else 1
     )
     core.vllm_config = SimpleNamespace(
-        additional_config=engine.vllm_config.additional_config if ray else {},
+        additional_config={} if fault == "no-beam" else engine.vllm_config.additional_config,
         parallel_config=SimpleNamespace(
-            data_parallel_backend="ray" if ray else "mp", data_parallel_size=1
+            data_parallel_backend="ray" if fault == "ray" else "mp",
+            data_parallel_size=2 if fault == "core-dp" else 1,
         ),
     )
     engine._run_output_handler = Mock()
     engine.output_processor.add_request = Mock(wraps=engine.output_processor.add_request)
     batch = make_multi_batch_request() if multi else make_batch_request()
-    with pytest.raises(
-        GRLocalAdmissionError, match="data_parallel_backend='ray'" if ray else "gr.beam_width"
-    ):
+    with pytest.raises(GRLocalAdmissionError, match=reason):
         if online:
             asyncio.run(submit_gr_session_async(engine, batch))
         else:

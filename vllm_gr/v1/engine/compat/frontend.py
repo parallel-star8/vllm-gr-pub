@@ -80,8 +80,8 @@ def track_beam_members(processor, request, collector=None) -> None:
         members[request_id] = reservation
 
 
-def abort_beam_route(processor, leader_id: str, collector=None) -> bool:
-    """Detach only the submitting collector's route and fence ID reuse during retries."""
+def abort_beam_route(processor, leader_id: str, collector=None, *, reserve_ids: bool) -> bool:
+    """Detach only the submitting collector's route, reserving IDs if Core may own them."""
     members = ensure_beam_members(processor)
     reservation = members.get(leader_id)
     if reservation is None:
@@ -97,8 +97,9 @@ def abort_beam_route(processor, leader_id: str, collector=None) -> bool:
     finally:
         # The native abort hook untracks members. Preserve ownership across
         # retries even after the route and its queue usage have been removed.
-        for request_id in ids:
-            members[request_id] = reservation
+        if reserve_ids:
+            for request_id in ids:
+                members[request_id] = reservation
     return True
 
 

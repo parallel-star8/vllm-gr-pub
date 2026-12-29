@@ -283,9 +283,13 @@ def validate_gr_submission_route(request: BeamBatchRequest, config: Any) -> None
     )
 
     try:
-        validate_gr_batch_routing(request, parallel_config=getattr(config, "parallel_config", None))
+        parallel = getattr(config, "parallel_config", None)
+        validate_gr_batch_routing(request, parallel_config=parallel)
         require_beam_config(config)
         validate_gr_core_backend(config)
+        # Beam frames bypass native DP load balancing and its per-request abort map.
+        if getattr(parallel, "data_parallel_size", 1) != 1:
+            raise ValueError("GR Beam requires data_parallel_size=1")
     except ValueError as exc:
         raise GRLocalAdmissionError(str(exc)) from exc
 

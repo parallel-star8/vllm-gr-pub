@@ -353,9 +353,11 @@ async def submit_gr_session_async(engine: Any, request: BeamBatchRequest) -> Asy
         else:
             await core.submit_gr_session_async(request)
     except (EngineDeadError, *_CORE_REFUSALS):
-        # A dead Core or a definite refusal cannot produce a terminal output.
-        # Uncertain sends still require the caller's Core rollback.
-        engine.output_processor.abort_requests([native_request.request_id], internal=True)
+        # The ID may have changed hands during the send. A definite refusal
+        # needs only local cleanup and has no Core retirement to wait for.
+        abort_beam_route(
+            engine.output_processor, request.batch_id, handle.route_owner, reserve_ids=False
+        )
         raise
     except (Exception, asyncio.CancelledError) as exc:
         raise _UncertainCoreSend(exc, handle) from exc
@@ -375,7 +377,7 @@ async def abort_gr_session_async(engine: Any, session_id: str, collector: Any = 
     processor = engine.output_processor
     core = engine.engine_core
     try:
-        if not abort_beam_route(processor, session_id, collector):
+        if not abort_beam_route(processor, session_id, collector, reserve_ids=True):
             return
         await core.abort_requests_async([session_id])
         while not await core.call_utility_async("is_gr_session_retired", session_id):
