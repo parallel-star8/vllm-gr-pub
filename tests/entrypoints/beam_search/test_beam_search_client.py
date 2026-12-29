@@ -37,10 +37,16 @@ from vllm_gr.v1.beam.batch_contracts import (
     BeamBatchResult,
     GRAdmissionError,
 )
+from vllm_gr.v1.engine import beam_session_client as sessions
 
 
 class _Backend:
-    def __init__(self) -> None:
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.engine_core = object()
+        self.output_processor = object()
+        monkeypatch.setattr(sessions, "submit_gr_session_async", type(self).submit_gr_session)
+        monkeypatch.setattr(sessions, "wait_gr_session_async", type(self).wait_gr_session)
+        monkeypatch.setattr(sessions, "abort_gr_session_async", type(self).abort_gr_session)
         self.active: set[str] = set()
         self.submit_started = asyncio.Event()
         self.allow_submit = asyncio.Event()
@@ -60,6 +66,9 @@ class _Backend:
             raise RuntimeError("submission failed after acceptance")
         return object()
 
+    async def wait_gr_session(self, session_id: str, handle: object) -> BeamBatchResult:
+        raise AssertionError("unexpected wait")
+
     async def _cleanup(self, method: str, session_id: str) -> None:
         self.cleanup_calls.append((method, session_id))
         self.cleanup_started.set()
@@ -76,9 +85,6 @@ class _Backend:
     async def abort_gr_session(self, session_id: str) -> None:
         await self._cleanup("abort", session_id)
 
-    async def release_gr_session(self, session_id: str) -> None:
-        await self._cleanup("release", session_id)
-
 
 async def _cancel(task: asyncio.Task[object]) -> None:
     task.cancel()
@@ -86,14 +92,15 @@ async def _cancel(task: asyncio.Task[object]) -> None:
         await task
 
 
-@pytest.mark.parametrize("terminal", [False, True])  # type: ignore[misc]
-def test_close_survives_cancellation_and_joins_existing_cleanup(terminal: bool) -> None:
+def test_close_survives_cancellation_and_joins_existing_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     async def run() -> None:
-        backend = _Backend()
+        backend = _Backend(monkeypatch)
         backend.active.add("session-1")
         client = AsyncBeamSearchClient(SimpleNamespace(engine_client=backend))
         session = BeamSearchSession(
-            batch_id="session-1", session_id="session-1", handle=object(), terminal=terminal
+            batch_id="session-1", session_id="session-1", handle=object(), terminal=False
         )
 
         closing = asyncio.create_task(client.close(session))
@@ -127,15 +134,17 @@ def test_close_survives_cancellation_and_joins_existing_cleanup(terminal: bool) 
         await client.close(session)
         assert session.closed
         assert not backend.active
-        assert backend.cleanup_calls == [("release" if terminal else "abort", "session-1")]
+        assert backend.cleanup_calls == [("abort", "session-1")]
 
     asyncio.run(run())
 
 
 @pytest.mark.parametrize("submit_error", [False, True])  # type: ignore[misc]
-def test_submission_rollback_survives_repeated_cancellation(submit_error: bool) -> None:
+def test_submission_rollback_survives_repeated_cancellation(
+    submit_error: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
     async def run() -> None:
-        backend = _Backend()
+        backend = _Backend(monkeypatch)
         backend.submit_error = submit_error
         client = AsyncBeamSearchClient(SimpleNamespace(engine_client=backend))
         # Only the transport boundary is exercised; request preparation is independent.
@@ -160,13 +169,13 @@ def test_submission_rollback_survives_repeated_cancellation(submit_error: bool) 
 
 @pytest.mark.parametrize("cancel_request", [False, True])  # type: ignore[misc]
 def test_failed_submission_rollback_retries_after_request_disappears(
-    cancel_request: bool, caplog: pytest.LogCaptureFixture
+    cancel_request: bool, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     class Backend(_Backend):
         cleanup_waiter: weakref.ReferenceType[asyncio.Future[None]]
 
-        def __init__(self) -> None:
-            super().__init__()
+        def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+            super().__init__(monkeypatch)
             self.retry_started = asyncio.Event()
 
         async def abort_gr_session(self, session_id: str) -> None:
@@ -185,7 +194,7 @@ def test_failed_submission_rollback_retries_after_request_disappears(
             self.cleanup_finished.set()
 
     async def run() -> None:
-        backend = Backend()
+        backend = Backend(monkeypatch)
         backend.submit_error = True
         backend.allow_submit.set()
         client = AsyncBeamSearchClient(SimpleNamespace(engine_client=backend))
@@ -217,33 +226,147 @@ def test_failed_submission_rollback_retries_after_request_disappears(
     asyncio.run(run())
 
 
-def test_submission_requires_abort_support_before_sending() -> None:
-    submit = AsyncMock(side_effect=AssertionError("must not submit without abort support"))
-    client = AsyncBeamSearchClient(
-        SimpleNamespace(engine_client=SimpleNamespace(submit_gr_session=submit))
-    )
-    request = cast(BeamBatchRequest, SimpleNamespace(batch_id="session-1"))
-    with pytest.raises(NotImplementedError, match="abort_gr_session"):
-        asyncio.run(client.submit_once(request))
-    submit.assert_not_called()
+def test_missing_native_route_never_starts_rollback(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tests.helpers.beam_requests import make_batch_request
+    from vllm_gr.entrypoints.beam_search import client
+
+    unexpected = Mock(side_effect=AssertionError("no transport to abort"))
+    monkeypatch.setattr(client, "_run_sync_cleanup", unexpected)
+    monkeypatch.setattr(client, "_start_async_cleanup", unexpected)
+    monkeypatch.setattr(sessions, "submit_gr_session_sync", unexpected)
+    monkeypatch.setattr(sessions, "submit_gr_session_async", unexpected)
+    request = make_batch_request()
+    for missing in ("engine_core", "output_processor"):
+        engine = SimpleNamespace(engine_core=Mock(), output_processor=Mock())
+        delattr(engine, missing)
+        with pytest.raises(BeamSearchEngineError, match="EngineCore client") as sync_error:
+            BeamSearchClient(SimpleNamespace(llm_engine=engine)).submit_once(request)
+        with pytest.raises(BeamSearchEngineError, match="EngineCore client") as async_error:
+            asyncio.run(AsyncBeamSearchClient(engine_client=engine).submit_once(request))
+        assert sync_error.value.failure.code == async_error.value.failure.code == "submit_failed"
+    unexpected.assert_not_called()
 
 
-@pytest.mark.parametrize("terminal", [False, True])  # type: ignore[misc]
+def test_close_skips_abort_when_wait_wins_before_cleanup(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def run() -> None:
+        client = AsyncBeamSearchClient(engine_client=object())
+        session = BeamSearchSession("id", "id", object())
+        result = BeamBatchResult(BEAM_BATCH_PROTOCOL_VERSION, "id", None, None)
+        abort = AsyncMock()
+        monkeypatch.setattr(sessions, "abort_gr_session_async", abort)
+        monkeypatch.setattr(sessions, "wait_gr_session_async", AsyncMock(return_value=result))
+
+        closing = asyncio.create_task(client.close(session))
+        # close queues its cleanup behind this task on the ready queue.
+        await asyncio.sleep(0)
+        assert "id" in client._close_tasks
+        abort.assert_not_called()
+        assert await client.wait_final(session, materialize=False) is result
+        await closing
+
+        abort.assert_not_called()
+        assert session.closed and session.terminal and not session.failed
+
+    asyncio.run(run())
+
+
+def test_close_joins_abort_after_local_terminal_output() -> None:
+    from tests.helpers.beam_requests import make_batch_request
+
+    async def run() -> None:
+        request = make_batch_request()
+        outputs: asyncio.Queue[Any] = asyncio.Queue()
+        handle = sessions.AsyncGRSessionHandle(request, outputs)
+        session = BeamSearchSession(request.batch_id, request.batch_id, handle)
+        acknowledged = asyncio.Event()
+
+        def abort_local(ids: list[str], *, internal: bool) -> None:
+            assert internal and ids == [session.session_id]
+            outputs.put_nowait(SimpleNamespace(finished=True))
+
+        async def retired(method: str, sid: str) -> bool:
+            assert method == "is_gr_session_retired" and sid == session.session_id
+            await acknowledged.wait()
+            return True
+
+        core = SimpleNamespace(abort_requests_async=AsyncMock(), call_utility_async=retired)
+        engine = SimpleNamespace(
+            engine_core=core, output_processor=SimpleNamespace(abort_requests=abort_local)
+        )
+        client = AsyncBeamSearchClient(engine_client=engine)
+        first = asyncio.create_task(client.close(session))
+        await asyncio.wait_for(client.wait_final(session), timeout=2)
+        assert session.terminal and not session.closed
+        second = asyncio.create_task(client.close(session))
+        await asyncio.sleep(0)
+        try:
+            assert not first.done() and not second.done()
+            assert not session.closed
+        finally:
+            acknowledged.set()
+            await asyncio.wait_for(asyncio.gather(first, second), timeout=2)
+        assert session.closed and session.failed
+        core.abort_requests_async.assert_awaited_once_with([session.session_id])
+
+    asyncio.run(run())
+
+
+def test_close_retries_started_abort_despite_terminal_output(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def run() -> None:
+        client = AsyncBeamSearchClient(engine_client=object())
+        session = BeamSearchSession("id", "id", object())
+
+        async def abort(engine: Any, session_id: str) -> None:
+            if not session.terminal:
+                session.terminal = True
+                raise RuntimeError("lost acknowledgement")
+
+        attempts = AsyncMock(side_effect=abort)
+        monkeypatch.setattr(sessions, "abort_gr_session_async", attempts)
+        with pytest.raises(RuntimeError, match="lost acknowledgement"):
+            await client.close(session)
+        await asyncio.wait_for(drain_async_cleanup(), timeout=2)
+        assert attempts.await_count == 2
+        assert session.closed and session.failed
+
+    asyncio.run(run())
+
+
+def test_native_terminal_close_needs_no_cleanup(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vllm_gr.entrypoints.beam_search import client
+
+    unexpected = Mock(side_effect=AssertionError("a terminal native session is already retired"))
+    monkeypatch.setattr(client, "_run_sync_cleanup", unexpected)
+    monkeypatch.setattr(client, "_start_async_cleanup", unexpected)
+    engine = SimpleNamespace(engine_core=object())
+    offline = BeamSearchClient(SimpleNamespace(llm_engine=engine))
+    sync_session = BeamSearchSession("sync", "sync", object(), terminal=True)
+    offline.close(sync_session)
+    offline.close(sync_session)
+    assert sync_session.closed
+
+    async def run() -> None:
+        online = AsyncBeamSearchClient(engine_client=engine)
+        session = BeamSearchSession("async", "async", object(), terminal=True)
+        await online.close(session)
+        await online.close(session)
+        assert session.closed
+        assert not online._close_tasks
+
+    asyncio.run(run())
+    unexpected.assert_not_called()
+
+
 def test_close_retries_after_entrypoint_and_client_exit(
-    terminal: bool, caplog: pytest.LogCaptureFixture
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     class Backend(_Backend):
         cleanup_waiter: weakref.ReferenceType[asyncio.Future[None]]
 
         async def wait_gr_session(self, session_id: str, handle: object) -> BeamBatchResult:
-            if not terminal:
-                raise RuntimeError("execution failed")
-            return BeamBatchResult(
-                BEAM_BATCH_PROTOCOL_VERSION,
-                session_id,
-                None,
-                BeamBatchFailure("execution_failed", "execution failed", None),
-            )
+            raise RuntimeError("execution failed")
 
         async def _cleanup(self, method: str, session_id: str) -> None:
             self.cleanup_calls.append((method, session_id))
@@ -261,7 +384,7 @@ def test_close_retries_after_entrypoint_and_client_exit(
             return _request()
 
     async def run() -> None:
-        backend = Backend()
+        backend = Backend(monkeypatch)
         backend.allow_submit.set()
         client = Client(SimpleNamespace(engine_client=backend))
         with pytest.raises(RuntimeError):
@@ -277,7 +400,7 @@ def test_close_retries_after_entrypoint_and_client_exit(
         waiter = backend.cleanup_waiter()
         assert waiter is not None and not waiter.done()
         assert backend.active == {"session-1"}
-        assert backend.cleanup_calls == [("release" if terminal else "abort", "session-1")] * 2
+        assert backend.cleanup_calls == [("abort", "session-1")] * 2
         waiter.set_result(None)
         await asyncio.wait_for(backend.cleanup_finished.wait(), timeout=2)
         assert not backend.active
@@ -295,27 +418,22 @@ def _request() -> BeamBatchRequest:
     )
 
 
-@pytest.mark.parametrize("operation", ["rollback", "abort", "release"])  # type: ignore[misc]
-def test_sync_entrypoint_retries_cleanup_before_exiting(operation: str) -> None:
+@pytest.mark.parametrize("operation", ["rollback", "abort"])  # type: ignore[misc]
+def test_sync_entrypoint_retries_cleanup_before_exiting(
+    operation: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     active: set[str] = set()
     cleanup_calls = []
     thread_id = threading.get_ident()
 
-    def submit(request: BeamBatchRequest) -> object:
+    def submit(engine: Any, request: BeamBatchRequest) -> object:
         active.add(request.batch_id)
         if operation == "rollback":
             raise RuntimeError("submission failed after acceptance")
         return object()
 
-    def wait(session_id: str, handle: object) -> BeamBatchResult:
-        if operation == "abort":
-            raise RuntimeError("execution failed")
-        return BeamBatchResult(
-            BEAM_BATCH_PROTOCOL_VERSION,
-            session_id,
-            None,
-            BeamBatchFailure("execution_failed", "execution failed", None),
-        )
+    def wait(engine: Any, session_id: str, handle: object) -> BeamBatchResult:
+        raise RuntimeError("execution failed")
 
     def cleanup(method: str, session_id: str) -> None:
         assert threading.get_ident() == thread_id
@@ -333,22 +451,24 @@ def test_sync_entrypoint_retries_cleanup_before_exiting(operation: str) -> None:
             assert session.closed
             super().close(session)
 
-    engine = SimpleNamespace(
-        submit_gr_session=submit,
-        wait_gr_session=wait,
-        abort_gr_session=lambda session_id: cleanup("abort", session_id),
-        release_gr_session=lambda session_id: cleanup("release", session_id),
+    engine = SimpleNamespace(engine_core=object(), output_processor=object())
+    monkeypatch.setattr(sessions, "submit_gr_session_sync", submit)
+    monkeypatch.setattr(sessions, "wait_gr_session_sync", wait)
+    monkeypatch.setattr(
+        sessions, "abort_gr_session_sync", lambda engine, sid: cleanup("abort", sid)
     )
     with pytest.raises(RuntimeError):
         run_beam_search(
             Client(SimpleNamespace(llm_engine=engine)), OfflineBeamSearchRequest([[1, 2]], object())
         )
     assert not active
-    assert cleanup_calls == [("release" if operation == "release" else "abort", "session-1")] * 2
+    assert cleanup_calls == [("abort", "session-1")] * 2
 
 
-@pytest.mark.parametrize("operation", ["release", "rollback"])  # type: ignore[misc]
-def test_cleanup_outlives_request_and_client(operation: str) -> None:
+@pytest.mark.parametrize("operation", ["abort", "rollback"])  # type: ignore[misc]
+def test_cleanup_outlives_request_and_client(
+    operation: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     class Backend(_Backend):
         cleanup_waiter: weakref.ReferenceType[asyncio.Future[None]]
 
@@ -363,7 +483,7 @@ def test_cleanup_outlives_request_and_client(operation: str) -> None:
             self.cleanup_finished.set()
 
     async def run() -> None:
-        backend = Backend()
+        backend = Backend(monkeypatch)
         backend.submit_error = True
         backend.allow_submit.set()
 
@@ -378,7 +498,7 @@ def test_cleanup_outlives_request_and_client(operation: str) -> None:
                     batch_id="session-1",
                     session_id="session-1",
                     handle=object(),
-                    terminal=True,
+                    terminal=False,
                 )
                 await client.close(session)
 
@@ -397,7 +517,7 @@ def test_cleanup_outlives_request_and_client(operation: str) -> None:
     asyncio.run(run())
 
 
-def test_submission_rollback_fences_delayed_acceptance() -> None:
+def test_submission_rollback_fences_delayed_acceptance(monkeypatch: pytest.MonkeyPatch) -> None:
     class Backend(_Backend):
         acceptance: asyncio.Task[object]
 
@@ -413,7 +533,7 @@ def test_submission_rollback_fences_delayed_acceptance() -> None:
             return await asyncio.shield(self.acceptance)
 
     async def run() -> None:
-        backend = Backend()
+        backend = Backend(monkeypatch)
         client = AsyncBeamSearchClient(SimpleNamespace(engine_client=backend))
         request = cast(BeamBatchRequest, SimpleNamespace(batch_id="session-1"))
         submitting = asyncio.create_task(client.submit_once(request))
@@ -450,18 +570,20 @@ def test_terminal_failure_precedes_tokenizer_access(online: bool) -> None:
     assert caught.value.failure is failure
 
 
-@pytest.mark.l1  # type: ignore[misc]
 @pytest.mark.parametrize("online", [False, True])  # type: ignore[misc]
 @pytest.mark.parametrize("admission", [False, True])  # type: ignore[misc]
-def test_submission_failure_classification(online: bool, admission: bool) -> None:
+def test_submission_failure_classification(
+    online: bool, admission: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from tests.helpers.beam_requests import make_batch_request
 
     error = GRAdmissionError("capacity exceeded") if admission else RuntimeError("transport failed")
-    engine = SimpleNamespace(
-        submit_gr_session=AsyncMock(side_effect=error) if online else Mock(side_effect=error),
-        abort_gr_session=AsyncMock() if online else Mock(),
-        release_gr_session=AsyncMock() if online else Mock(),
-    )
+    engine = SimpleNamespace(engine_core=object(), output_processor=object())
+    suffix = "async" if online else "sync"
+    mock = AsyncMock if online else Mock
+    abort = mock()
+    monkeypatch.setattr(sessions, f"submit_gr_session_{suffix}", mock(side_effect=error))
+    monkeypatch.setattr(sessions, f"abort_gr_session_{suffix}", abort)
     request = make_batch_request()
     with pytest.raises(VLLMValidationError if admission else BeamSearchEngineError) as caught:
         if online:
@@ -475,7 +597,7 @@ def test_submission_failure_classification(online: bool, admission: bool) -> Non
     assert str(caught.value) == str(error)
     if isinstance(caught.value, BeamSearchEngineError):
         assert caught.value.failure.code == "submit_failed"
-    engine.abort_gr_session.assert_called_once_with(request.batch_id)
+    abort.assert_called_once_with(engine, request.batch_id)
 
 
 @pytest.mark.parametrize("online", [False, True])  # type: ignore[misc]
@@ -502,7 +624,9 @@ def test_admission_rejection_is_a_client_error_after_a_terminal_result(online: b
 
 
 @pytest.mark.parametrize("operation", ["submit", "wait", "close"])  # type: ignore[misc]
-def test_engine_dead_propagates_without_sync_cleanup_retries(operation: str) -> None:
+def test_engine_dead_propagates_without_sync_cleanup_retries(
+    operation: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from vllm.v1.engine.exceptions import EngineDeadError
 
     from tests.helpers.beam_requests import make_batch_request
@@ -513,12 +637,9 @@ def test_engine_dead_propagates_without_sync_cleanup_retries(operation: str) -> 
         calls.append(args)
         raise EngineDeadError()
 
-    engine = SimpleNamespace(
-        submit_gr_session=dead,
-        wait_gr_session=dead,
-        abort_gr_session=dead,
-        release_gr_session=dead,
-    )
+    engine = SimpleNamespace(engine_core=object(), output_processor=object())
+    for method in ("submit", "wait", "abort"):
+        monkeypatch.setattr(sessions, f"{method}_gr_session_sync", dead)
     client = BeamSearchClient(SimpleNamespace(llm_engine=engine))
     session = BeamSearchSession(batch_id="A", session_id="A", handle=object())
     with pytest.raises(EngineDeadError):
@@ -542,12 +663,6 @@ def test_inproc_step_failure_reaches_the_caller_with_its_cause() -> None:
     from vllm.v1.engine.exceptions import EngineDeadError
 
     from tests.helpers.beam_requests import make_batch_request
-    from vllm_gr.v1.engine.beam_session_client import (
-        abort_gr_session_sync,
-        release_gr_session_sync,
-        submit_gr_session_sync,
-        wait_gr_session_sync,
-    )
     from vllm_gr.v1.engine.core_client import GRInprocClient
 
     oom = RuntimeError("CUDA out of memory (test)")
@@ -584,11 +699,6 @@ def test_inproc_step_failure_reaches_the_caller_with_its_cause() -> None:
         ),
     )
     engine.step = lambda: core_client.get_output().outputs
-    engine.submit_gr_session = lambda request: submit_gr_session_sync(engine, request)
-    engine.wait_gr_session = lambda sid, handle: wait_gr_session_sync(engine, sid, handle)
-    engine.abort_gr_session = lambda sid: abort_gr_session_sync(engine, sid)
-    engine.release_gr_session = lambda sid: release_gr_session_sync(engine, sid)
-
     frontend = BeamSearchClient(SimpleNamespace(llm_engine=engine))
     frontend.prepare_request = lambda call: make_batch_request()
     with pytest.raises(EngineDeadError) as raised:
@@ -599,7 +709,9 @@ def test_inproc_step_failure_reaches_the_caller_with_its_cause() -> None:
 
 
 @pytest.mark.parametrize("operation", ["submit", "wait", "close"])  # type: ignore[misc]
-def test_engine_dead_propagates_and_ends_async_cleanup(operation: str) -> None:
+def test_engine_dead_propagates_and_ends_async_cleanup(
+    operation: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from vllm.v1.engine.exceptions import EngineDeadError
 
     from tests.helpers.beam_requests import make_batch_request
@@ -612,12 +724,9 @@ def test_engine_dead_propagates_and_ends_async_cleanup(operation: str) -> None:
             calls.append(args)
             raise EngineDeadError()
 
-        engine = SimpleNamespace(
-            submit_gr_session=dead,
-            wait_gr_session=dead,
-            abort_gr_session=dead,
-            release_gr_session=dead,
-        )
+        engine = SimpleNamespace(engine_core=object(), output_processor=object())
+        for method in ("submit", "wait", "abort"):
+            monkeypatch.setattr(sessions, f"{method}_gr_session_async", dead)
         client = AsyncBeamSearchClient(SimpleNamespace(engine_client=engine))
         session = BeamSearchSession(batch_id="A", session_id="A", handle=object())
         before = set(_ASYNC_CLEANUP_TASKS)
@@ -635,7 +744,7 @@ def test_engine_dead_propagates_and_ends_async_cleanup(operation: str) -> None:
     asyncio.run(run())
 
 
-def test_engine_only_client_reuses_session_methods() -> None:
+def test_engine_only_client_ignores_legacy_session_methods(monkeypatch: pytest.MonkeyPatch) -> None:
     from vllm_gr.entrypoints.beam_search.client import AsyncBeamSearchClient
     from vllm_gr.v1.beam.batch_contracts import BeamBatchResult
 
@@ -643,12 +752,13 @@ def test_engine_only_client_reuses_session_methods() -> None:
         result = BeamBatchResult(
             protocol_version=BEAM_BATCH_PROTOCOL_VERSION, batch_id="id", output=None, failure=None
         )
-        engine = SimpleNamespace(
-            submit_gr_session=AsyncMock(return_value="handle"),
-            wait_gr_session=AsyncMock(return_value=result),
-            release_gr_session=AsyncMock(),
-            abort_gr_session=AsyncMock(),
-        )
+        engine = Mock()
+        submit = AsyncMock(return_value="handle")
+        wait = AsyncMock(return_value=result)
+        abort = AsyncMock()
+        monkeypatch.setattr(sessions, "submit_gr_session_async", submit)
+        monkeypatch.setattr(sessions, "wait_gr_session_async", wait)
+        monkeypatch.setattr(sessions, "abort_gr_session_async", abort)
         client = AsyncBeamSearchClient(engine_client=engine)
         request = SimpleNamespace(
             batch_id="id",
@@ -661,12 +771,15 @@ def test_engine_only_client_reuses_session_methods() -> None:
         session = await client.submit_once(request)
         assert await client.wait_final(session) is result
         await client.close(session)
-        engine.release_gr_session.assert_awaited_once_with("id")
-        engine.abort_gr_session.assert_not_called()
+        assert session.closed
+        submit.assert_awaited_once_with(engine, request)
+        wait.assert_awaited_once_with(engine, "id", "handle")
+        abort.assert_not_called()
+        assert not engine.method_calls
         with pytest.raises(ValueError, match="prepared"):
             await client.prepare_request(None)
 
     asyncio.run(run())
 
 
-pytestmark = pytest.mark.cpu_test
+pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]

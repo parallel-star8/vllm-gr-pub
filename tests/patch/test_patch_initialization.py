@@ -466,7 +466,6 @@ def test_client_validator_rejects_missing_client_patch(monkeypatch: pytest.Monke
 @pytest.mark.parametrize(
     ("class_name", "method_name"),
     [
-        ("AsyncLLM", "submit_gr_session"),
         ("AsyncLLM", "_add_request"),
         ("LLMEngine", "add_request"),
     ],
@@ -484,6 +483,9 @@ def test_async_llm_validator_rejects_missing_merged_submission(
 
     apply_async_llm_patches()
     assert validate_async_llm_patch() is None
+    for cls in (AsyncLLM, LLMEngine):
+        for operation in ("submit", "wait", "abort", "release"):
+            assert not hasattr(cls, f"{operation}_gr_session")
     owner = {"AsyncLLM": AsyncLLM, "LLMEngine": LLMEngine}[class_name]
     monkeypatch.delattr(owner, method_name)
     assert validate_async_llm_patch() == "GR frontend lifecycle methods are not fully installed"

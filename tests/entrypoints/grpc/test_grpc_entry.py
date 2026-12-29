@@ -458,7 +458,7 @@ def test_grpc_rejects_beam_disabled_ray_without_submission() -> None:
             assert "gr.beam_width" in caught.value.details()
             assert not submitted and not servicer._beam_tasks
             backend.abort_gr_session.assert_not_awaited()
-            backend.release_gr_session.assert_not_awaited()
+            backend.terminal_closed.assert_not_called()
 
     asyncio.run(run())
 
@@ -711,20 +711,46 @@ async def connection() -> AsyncIterator[tuple[Any, SimpleNamespace, list[Any], A
 
     backend.submit_gr_session = submit
     backend.wait_gr_session = wait
-    backend.release_gr_session = AsyncMock()
+    backend.engine_core = Mock()
+    backend.output_processor = Mock()
+    backend.terminal_closed = Mock()
     backend.abort_gr_session = AsyncMock()
     server = grpc.aio.server()
     servicer = BeamVllmEngineServicer(backend, 0.0)
+    close = servicer.client.close
+
+    async def record_close(session: Any) -> None:
+        await close(session)
+        if session.terminal and session.closed:
+            backend.terminal_closed(session.session_id)
+
+    servicer.client.close = record_close
     rpc.add_VllmEngineServicer_to_server(servicer, server)
     port = server.add_insecure_port("127.0.0.1:0")
     await server.start()
-    try:
-        async with grpc.aio.insecure_channel(
-            f"127.0.0.1:{port}", options=(("grpc.enable_http_proxy", 0),)
-        ) as channel:
-            yield rpc.VllmEngineStub(channel), backend, submitted, servicer
-    finally:
-        await server.stop(0)
+    from vllm_gr.v1.engine import beam_session_client as sessions
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(
+            sessions,
+            "submit_gr_session_async",
+            lambda engine, request: engine.submit_gr_session(request),
+        )
+        patch.setattr(
+            sessions,
+            "wait_gr_session_async",
+            lambda engine, sid, handle: engine.wait_gr_session(sid, handle),
+        )
+        patch.setattr(
+            sessions, "abort_gr_session_async", lambda engine, sid: engine.abort_gr_session(sid)
+        )
+        try:
+            async with grpc.aio.insecure_channel(
+                f"127.0.0.1:{port}", options=(("grpc.enable_http_proxy", 0),)
+            ) as channel:
+                yield rpc.VllmEngineStub(channel), backend, submitted, servicer
+        finally:
+            await server.stop(0)
 
 
 @pytest.mark.parametrize("binary", [False, True])  # type: ignore[misc]
@@ -750,7 +776,7 @@ def test_trie_selection_over_grpc(binary: bool, method: str, device: str) -> Non
                 )
                 assert [item.request_id for item in reply.items] == [f"id-{i}" for i in range(4)]
                 assert [item.trie_id for item in submitted[0].items] == [0, 1, 0, 1]
-            backend.release_gr_session.assert_awaited_once()
+            backend.terminal_closed.assert_called_once()
             assert not servicer._beam_tasks
 
     asyncio.run(run())
@@ -940,7 +966,7 @@ def test_mixed_batch_queue_rejection_is_atomic_and_service_recovers(
             assert delivered[0].finished_requests == {owner}
             assert [output.request_id for output in delivered[0].outputs] == [owner]
             await assert_clean()
-            backend.release_gr_session.assert_awaited_once_with(owner)
+            backend.terminal_closed.assert_called_once_with(owner)
 
             # Reuse external IDs, so leaked frontend registrations cannot hide.
             requests[invalid_index].trie_id = invalid_index % 2
@@ -949,7 +975,7 @@ def test_mixed_batch_queue_rejection_is_atomic_and_service_recovers(
             assert all(len(item.beams.output_offsets) == 5 for item in reply.items)
             assert core.add_request.call_count == 4
             await assert_clean()
-            assert backend.release_gr_session.await_count == 2
+            assert backend.terminal_closed.call_count == 2
             backend.abort_gr_session.assert_not_awaited()
 
     asyncio.run(run())
@@ -988,7 +1014,7 @@ def test_batch_response_preserves_variable_beams_and_releases_session(encoding: 
             assert beams.prompt_tokens == 3
             assert list(beams.finish_reasons) == ["length", "stop"]
             assert list(beams.stop_token_ids) == [-1, 4]
-            backend.release_gr_session.assert_awaited_once()
+            backend.terminal_closed.assert_called_once()
             assert not servicer._beam_tasks
 
     asyncio.run(run())
@@ -1031,7 +1057,7 @@ def test_invalid_token_input_returns_invalid_argument_without_submission(
             assert caught.value.code() == grpc.StatusCode.INVALID_ARGUMENT
             assert error in caught.value.details()
             assert not submitted
-            backend.release_gr_session.assert_not_called()
+            backend.terminal_closed.assert_not_called()
             assert not servicer._beam_tasks
 
     asyncio.run(run())
@@ -1059,7 +1085,7 @@ def test_single_generate_keeps_original_response_shape() -> None:
             assert singles[1].complete.index == 1
             assert singles[1].complete.matched_token_id == 4
             assert not singles[1].complete.HasField("cumulative_logprob")
-            backend.release_gr_session.assert_awaited_once()
+            backend.terminal_closed.assert_called_once()
             assert not servicer._beam_tasks
 
     asyncio.run(run())
@@ -1103,22 +1129,24 @@ def test_terminal_failure_status_and_subsequent_valid_request(width: int, code: 
                 timeout=5,
             )
             assert not servicer._beam_tasks
-            backend.release_gr_session.assert_awaited_once()
+            backend.terminal_closed.assert_called_once()
             backend.abort_gr_session.assert_not_called()
-            backend.release_gr_session.reset_mock()
+            backend.terminal_closed.reset_mock()
             backend.wait_gr_session = original_wait
             GRConfig(beam_max_width=2).write_to_vllm_config(backend.vllm_config)
             response = await stub.GenerateBatch(
                 pb.BatchGenerateRequest(requests=[message()]), timeout=5
             )
             assert len(response.items[0].beams.output_offsets) == 3
-            backend.release_gr_session.assert_awaited_once()
+            backend.terminal_closed.assert_called_once()
 
     asyncio.run(run())
 
 
 @pytest.mark.parametrize("method", ["Generate", "GenerateBatch"])  # type: ignore[misc]
-@pytest.mark.parametrize("fault", ["admission", "transport", "engine_dead"])  # type: ignore[misc]
+@pytest.mark.parametrize(
+    "fault", ["admission", "transport", "engine_dead", "missing_core", "missing_processor"]
+)  # type: ignore[misc]
 def test_submission_failure_status_cleanup_and_recovery(method: str, fault: str) -> None:
     from vllm.v1.engine.exceptions import EngineDeadError
 
@@ -1127,11 +1155,16 @@ def test_submission_failure_status_cleanup_and_recovery(method: str, fault: str)
     async def run() -> None:
         async with connection() as (stub, backend, submitted, servicer):
             original_submit = backend.submit_gr_session
+            missing = {"missing_core": "engine_core", "missing_processor": "output_processor"}.get(
+                fault
+            )
+            if missing:
+                delattr(backend, missing)
             failure = {
                 "admission": GRAdmissionError("invalid admission"),
                 "transport": RuntimeError("transport unavailable"),
                 "engine_dead": EngineDeadError(),
-            }[fault]
+            }.get(fault)
             backend.submit_gr_session = AsyncMock(side_effect=failure)
 
             async def invoke() -> Any:
@@ -1148,21 +1181,26 @@ def test_submission_failure_status_cleanup_and_recovery(method: str, fault: str)
                 if fault == "admission"
                 else grpc.StatusCode.INTERNAL
             )
-            assert caught.value.details() == str(failure)
+            if missing:
+                assert "EngineCore client" in caught.value.details()
+                backend.submit_gr_session.assert_not_called()
+                setattr(backend, missing, Mock())
+            else:
+                assert caught.value.details() == str(failure)
             await asyncio.wait_for(
                 asyncio.gather(*set(servicer._beam_tasks.values()), return_exceptions=True),
                 timeout=5,
             )
             assert not servicer._beam_tasks
-            backend.release_gr_session.assert_not_called()
-            if fault == "engine_dead":
+            backend.terminal_closed.assert_not_called()
+            if missing or fault == "engine_dead":
                 backend.abort_gr_session.assert_not_called()
             else:
                 backend.abort_gr_session.assert_awaited_once()
             backend.submit_gr_session = original_submit
             response = await invoke()
             assert len(response if method == "Generate" else response.items) > 0
-            backend.release_gr_session.assert_awaited_once()
+            backend.terminal_closed.assert_called_once()
 
     asyncio.run(run())
 
@@ -1179,7 +1217,7 @@ def test_backend_failure_returns_internal_and_aborts_session() -> None:
                 timeout=5,
             )
             backend.abort_gr_session.assert_awaited_once()
-            backend.release_gr_session.assert_not_called()
+            backend.terminal_closed.assert_not_called()
             assert not servicer._beam_tasks
 
     asyncio.run(run())
@@ -1220,7 +1258,7 @@ def test_cancelled_batch_aborts_session_and_clears_member_ids(cancel_from: str) 
                 await asyncio.wait_for(asyncio.gather(handler, return_exceptions=True), timeout=5)
                 assert not servicer._beam_tasks
                 backend.abort_gr_session.assert_awaited_once()
-                backend.release_gr_session.assert_not_called()
+                backend.terminal_closed.assert_not_called()
             finally:
                 call.cancel()
 

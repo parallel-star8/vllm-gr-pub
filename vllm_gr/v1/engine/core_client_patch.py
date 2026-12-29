@@ -52,9 +52,9 @@ def apply_async_llm_patches() -> None:
     from vllm.v1.engine.async_llm import AsyncLLM
     from vllm.v1.engine.llm_engine import LLMEngine
 
-    from vllm_gr.v1.engine.beam_session_client import install_gr_frontend_methods
+    from vllm_gr.v1.engine.output_processor import install_beam_queue_accounting
 
-    install_gr_frontend_methods(LLMEngine, AsyncLLM)
+    install_beam_queue_accounting()
     for owner, name, key, patched in (
         (LLMEngine, "add_request", "llm_engine_add_request", llm_engine_add_request),
         (AsyncLLM, "_add_request", "async_llm_add_request", async_llm_add_request),
@@ -84,16 +84,8 @@ def validate_async_llm_patch() -> str | None:
     from vllm.v1.engine.async_llm import AsyncLLM
     from vllm.v1.engine.llm_engine import LLMEngine
 
-    from vllm_gr.v1.engine import beam_session_client
-
     valid = (
         getattr(LLMEngine, "add_request", None) is llm_engine_add_request
         and getattr(AsyncLLM, "_add_request", None) is async_llm_add_request
     )
-    for cls, suffix in ((LLMEngine, "sync"), (AsyncLLM, "async")):
-        for operation in ("submit", "wait", "abort", "release"):
-            name = f"{operation}_gr_session"
-            valid = valid and getattr(cls, name, None) is getattr(
-                beam_session_client, f"{name}_{suffix}"
-            )
     return None if valid else "GR frontend lifecycle methods are not fully installed"

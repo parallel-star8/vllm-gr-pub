@@ -902,7 +902,6 @@ def test_plain_inproc_client_rejects_beam_before_registration():
     from vllm.v1.engine.core_client import InprocClient
 
     from vllm_gr.entrypoints.beam_search.client import BeamSearchClient
-    from vllm_gr.v1.engine.beam_session_client import submit_gr_session_sync
 
     engine = SimpleNamespace(
         vllm_config=SimpleNamespace(additional_config={}),
@@ -910,44 +909,33 @@ def test_plain_inproc_client_rejects_beam_before_registration():
         output_processor=SimpleNamespace(
             request_states={}, add_request=Mock(), abort_requests=Mock()
         ),
-        abort_gr_session=Mock(),
-        release_gr_session=Mock(),
     )
-    engine.submit_gr_session = lambda request: submit_gr_session_sync(engine, request)
     client = BeamSearchClient(SimpleNamespace(llm_engine=engine))
     with pytest.raises(VLLMValidationError, match="gr.beam_width"):
         client.submit_once(make_batch_request())
     engine.output_processor.add_request.assert_not_called()
     engine.output_processor.abort_requests.assert_not_called()
-    engine.abort_gr_session.assert_not_called()
-    engine.release_gr_session.assert_not_called()
 
 
 @pytest.mark.l2
 def test_async_client_rejects_beam_before_registration():
     import asyncio
     from types import SimpleNamespace
-    from unittest.mock import AsyncMock
 
     from vllm.exceptions import VLLMValidationError
 
     from tests.helpers.beam_requests import make_mp_client
     from tests.v1.engine.test_inproc_engine_client import _frontend_engine
     from vllm_gr.entrypoints.beam_search.client import AsyncBeamSearchClient
-    from vllm_gr.v1.engine.beam_session_client import submit_gr_session_async
 
     engine, routes = _frontend_engine(make_mp_client(online=True))
     engine.vllm_config = SimpleNamespace(additional_config={})
-    engine.submit_gr_session = lambda request: submit_gr_session_async(engine, request)
-    engine.abort_gr_session = AsyncMock()
-    engine.release_gr_session = AsyncMock()
     client = AsyncBeamSearchClient(engine_client=engine)
     with pytest.raises(VLLMValidationError, match="gr.beam_width"):
         asyncio.run(client.submit_once(make_batch_request()))
     assert not routes
     engine.engine_core._send_input.assert_not_called()
-    engine.abort_gr_session.assert_not_called()
-    engine.release_gr_session.assert_not_called()
+    engine.engine_core.abort_requests_async.assert_not_called()
 
 
 @pytest.mark.l2
@@ -960,12 +948,8 @@ def test_sync_mp_duplicate_preserves_original_route(collision):
     from tests.helpers.beam_requests import make_mp_client
     from tests.v1.engine.test_inproc_engine_client import _frontend_engine
     from vllm_gr.entrypoints.beam_search.client import BeamSearchClient
-    from vllm_gr.v1.engine.beam_session_client import submit_gr_session_sync
 
     engine, routes = _frontend_engine(make_mp_client(online=False))
-    engine.submit_gr_session = lambda request: submit_gr_session_sync(engine, request)
-    engine.abort_gr_session = Mock()
-    engine.release_gr_session = Mock()
     frontend = BeamSearchClient(SimpleNamespace(llm_engine=engine))
     request = make_multi_batch_request()
     frontend.submit_once(request)
@@ -982,15 +966,14 @@ def test_sync_mp_duplicate_preserves_original_route(collision):
     assert routes[request.batch_id] is owner
     engine.engine_core._send_input.assert_called_once()
     assert engine.engine_core._send_input.call_args.args[1] is request
-    engine.abort_gr_session.assert_not_called()
+    engine.engine_core.abort_requests.assert_not_called()
 
 
 @pytest.mark.l2
 @pytest.mark.parametrize("cancel", [False, True])
 @pytest.mark.parametrize("member", [0, 1])
-def test_async_mp_duplicate_preserves_original_route(core, cancel, member):
+def test_async_mp_duplicate_preserves_original_route(core, cancel, member, monkeypatch):
     import asyncio
-    from unittest.mock import AsyncMock
 
     from vllm.exceptions import VLLMValidationError
 
@@ -1005,9 +988,6 @@ def test_async_mp_duplicate_preserves_original_route(core, cancel, member):
         engine.engine_core._send_input.side_effect = lambda kind, batch: core.submit_gr_session(
             batch
         )
-        engine.submit_gr_session = lambda request: submit_gr_session_async(engine, request)
-        engine.abort_gr_session = AsyncMock(side_effect=lambda sid: core.abort_requests([sid]))
-        engine.release_gr_session = AsyncMock()
         frontend = AsyncBeamSearchClient(engine_client=engine)
         request = make_multi_batch_request()
         await frontend.submit_once(request)
@@ -1016,12 +996,14 @@ def test_async_mp_duplicate_preserves_original_route(core, cancel, member):
         if cancel:
             started, release = asyncio.Event(), asyncio.Event()
 
-            async def submit(duplicate):
+            async def submit(engine, duplicate):
                 started.set()
                 await release.wait()
                 return await submit_gr_session_async(engine, duplicate)
 
-            engine.submit_gr_session = submit
+            monkeypatch.setattr(
+                "vllm_gr.v1.engine.beam_session_client.submit_gr_session_async", submit
+            )
             task = asyncio.create_task(frontend.submit_once(duplicate))
             await started.wait()
             task.cancel()
@@ -1034,7 +1016,7 @@ def test_async_mp_duplicate_preserves_original_route(core, cancel, member):
         assert routes[request.batch_id] is owner
         engine.engine_core._send_input.assert_awaited_once()
         assert engine.engine_core._send_input.await_args.args[1] is request
-        engine.abort_gr_session.assert_not_called()
+        engine.engine_core.abort_requests_async.assert_not_called()
         assert set(core.scheduler.requests) == {item.request.request_id for item in request.items}
         complete(core, request.batch_id)
 
@@ -1050,16 +1032,13 @@ def test_sync_client_failure_leaves_no_route_and_does_not_abort_reused_id(schedu
     from tests.v1.engine.test_inproc_engine_client import _frontend_engine
     from vllm_gr.entrypoints.beam_search.client import BeamSearchClient
     from vllm_gr.entrypoints.beam_search.exceptions import BeamSearchEngineError
-    from vllm_gr.v1.engine.beam_session_client import submit_gr_session_sync
     from vllm_gr.v1.engine.core_client import GRInprocClient
 
     core = bare_core(scheduler, GREngineCore)
     client = object.__new__(GRInprocClient)
     client.engine_core = core
+    monkeypatch.setattr(client, "abort_requests", Mock())
     engine, routes = _frontend_engine(client)
-    engine.submit_gr_session = lambda request: submit_gr_session_sync(engine, request)
-    engine.abort_gr_session = Mock()
-    engine.release_gr_session = Mock()
     frontend = BeamSearchClient(SimpleNamespace(llm_engine=engine))
     request = make_multi_batch_request()
     add = core.add_request
@@ -1083,7 +1062,7 @@ def test_sync_client_failure_leaves_no_route_and_does_not_abort_reused_id(schedu
         frontend.submit_once(make_multi_batch_request())
     assert routes[request.batch_id] is route
     assert scheduler.requests == previous
-    engine.abort_gr_session.assert_not_called()
+    client.abort_requests.assert_not_called()
 
 
 @pytest.mark.l2

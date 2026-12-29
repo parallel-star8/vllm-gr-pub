@@ -162,9 +162,9 @@ Only Beam sessions carry
 
 Risk: `critical`; process roles: `main`, `api_server`
 
-Client extensions submit a whole Beam session and route its wait, abort and
-release operations. A rejected submission must preserve the identity that the
-frontend uses to complete the request.
+The GR Beam clients call `beam_session_client.py` directly for native
+submission, waiting and cancellation. The Core retires terminal sessions.
+The remaining frontend add-request hooks roll back failed handoffs.
 
 ### GR-PATCH-009 — EngineCore Lifecycle and Socket Processing
 

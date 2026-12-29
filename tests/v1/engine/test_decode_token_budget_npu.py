@@ -197,7 +197,7 @@ def test_npu_budget_reaches_native_offline_and_online_frontends(
     else:
         with pytest.raises(BeamSearchRequestError, match="max_num_batched_tokens"):
             prepare()
-    engine.submit_gr_session.assert_not_called()
+    engine.output_processor.add_request.assert_not_called()
 
 
 @pytest.mark.parametrize("size,steps,widths,budget,accepted", CASES)

@@ -175,11 +175,6 @@ def abort_gr_session_sync(engine: Any, session_id: str) -> None:
             time.sleep(0.001)
 
 
-def release_gr_session_sync(engine: Any, session_id: str) -> None:
-    # EngineCore releases the scheduler state after all queued stages drain.
-    return None
-
-
 async def submit_gr_session_async(engine: Any, request: BeamBatchRequest) -> AsyncGRSessionHandle:
     from vllm.v1.engine.exceptions import EngineDeadError
     from vllm.v1.engine.output_processor import RequestOutputCollector
@@ -248,25 +243,6 @@ async def abort_gr_session_async(engine: Any, session_id: str) -> None:
     await core.abort_requests_async([session_id])
     while not await core.call_utility_async("is_gr_session_retired", session_id):
         await asyncio.sleep(0.001)
-
-
-async def release_gr_session_async(engine: Any, session_id: str) -> None:
-    # EngineCore releases the scheduler state after all queued stages drain.
-    return None
-
-
-def install_gr_frontend_methods(llm_engine_cls: type[Any], async_llm_cls: type[Any]) -> None:
-    from vllm_gr.v1.engine.output_processor import install_beam_queue_accounting
-
-    install_beam_queue_accounting()
-    llm_engine_cls.submit_gr_session = submit_gr_session_sync
-    llm_engine_cls.wait_gr_session = wait_gr_session_sync
-    llm_engine_cls.abort_gr_session = abort_gr_session_sync
-    llm_engine_cls.release_gr_session = release_gr_session_sync
-    async_llm_cls.submit_gr_session = submit_gr_session_async
-    async_llm_cls.wait_gr_session = wait_gr_session_async
-    async_llm_cls.abort_gr_session = abort_gr_session_async
-    async_llm_cls.release_gr_session = release_gr_session_async
 
 
 # Native frontend submission methods wrapped by the dead-engine rollback.

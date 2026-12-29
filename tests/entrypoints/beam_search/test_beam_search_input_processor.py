@@ -117,9 +117,8 @@ def _make_engine(
         input_processor=native,
         get_supported_tasks=AsyncMock(return_value=("generate",)),
         vllm_config=config,
-        submit_gr_session=AsyncMock(return_value=object()),
-        abort_gr_session=AsyncMock(),
-        release_gr_session=AsyncMock(),
+        engine_core=Mock(),
+        output_processor=Mock(),
     )
 
 
@@ -774,7 +773,7 @@ def test_request_rejects_width_below_fixed_runtime_before_submission(device: str
             BeamSearchParams(beam_width=4, max_tokens=3, ignore_eos=True),
             online=True,
         )
-    engine.submit_gr_session.assert_not_called()
+    engine.output_processor.add_request.assert_not_called()
 
 
 def test_npu_request_accepts_matching_width_and_canonical_backend() -> None:
@@ -855,7 +854,7 @@ def test_cpu_per_parent_beam_widths_is_rejected_before_submission(online: bool) 
             ),
             online=online,
         )
-    engine.submit_gr_session.assert_not_called()
+    engine.output_processor.add_request.assert_not_called()
 
 
 @pytest.mark.l1  # type: ignore[misc]
@@ -943,7 +942,7 @@ def test_constrained_length_is_checked_before_native_input_processing(
         ):
             prepare(length)
         process_inputs.assert_not_called()
-        engine.submit_gr_session.assert_not_called()
+        engine.output_processor.add_request.assert_not_called()
     # Rejections must not alter the startup config or poison subsequent requests.
     request = prepare(3)
     assert request.beam_params.max_tokens == 3
@@ -1044,7 +1043,7 @@ def test_npu_unconstrained_request_enforces_supported_generation_length(
             prepare()
         process_inputs.assert_not_called()
 
-    engine.submit_gr_session.assert_not_called()
+    engine.output_processor.add_request.assert_not_called()
 
 
 @pytest.mark.l1  # type: ignore[misc]
@@ -1063,7 +1062,7 @@ def test_npu_per_parent_capacity_is_checked_before_submission(online: bool, capa
     if capacity == 4:
         with pytest.raises(BeamSearchRequestError, match="candidate_width=8.*max_top_k=4"):
             _prepare_request(engine, [1, 2], params, online=online)
-        engine.submit_gr_session.assert_not_called()
+        engine.output_processor.add_request.assert_not_called()
     else:
         # The explicit schedule overrides scalar K=4 and fits capacity 8.
         request = _prepare_request(engine, [1, 2], params, online=online)
@@ -1225,7 +1224,7 @@ def test_online_entrypoint_rejects_dp_before_submission(local_only: bool, local_
             BeamSearchParams(beam_width=2, max_tokens=3, ignore_eos=True),
             online=True,
         )
-    engine.submit_gr_session.assert_not_called()
+    engine.output_processor.add_request.assert_not_called()
 
 
 @pytest.mark.l1  # type: ignore[misc]
