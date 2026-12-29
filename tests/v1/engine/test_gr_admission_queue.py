@@ -139,24 +139,6 @@ def test_int32_overflow_in_second_member_rejects_whole_batch(core):
 
 
 @pytest.mark.l1
-def test_public_pause_rejects_new_batch_without_registering_members(core):
-    request = make_multi_batch_request()
-    core.reject_new_requests = True
-    enqueue_gr_batch(core, request)
-    core._process_input_queue()
-
-    client_index, outputs = core.output_queue.get_nowait()
-    assert client_index == 0
-    assert len(outputs.outputs) == 1
-    output = outputs.outputs[0]
-    assert output.request_id == request.batch_id
-    assert output.error.code == "engine_paused" and output.error.retryable
-    assert output.kv_transfer_params["gr_batch_result"].failure.code == "engine_paused"
-    assert not core.scheduler.requests
-    assert not getattr(core.scheduler, "_gr_v1_sessions", {})
-
-
-@pytest.mark.l1
 def test_batch_rejects_active_limit_before_allocating(core):
     scheduler = core.scheduler
     scheduler.max_num_active_reqs = 1
@@ -802,8 +784,7 @@ def test_batch_scope_rejects_reentry_or_wrong_member(core, monkeypatch, fault):
 
 
 @pytest.mark.l2
-@pytest.mark.parametrize("inproc", [True, False])
-@pytest.mark.parametrize("paused", [True, False])
+@pytest.mark.parametrize("inproc,paused", [(True, False), (False, False), (False, True)])
 def test_disabled_beam_rejects_session_and_preserves_ordinary_add(core, tmp_path, inproc, paused):
     import asyncio
     from types import SimpleNamespace
@@ -825,7 +806,7 @@ def test_disabled_beam_rejects_session_and_preserves_ordinary_add(core, tmp_path
     else:
         core.scheduler = scheduler
         core.vllm_config = scheduler.vllm_config
-    core.reject_new_requests = paused
+        core.reject_new_requests = paused
     request = batch("disabled")
     if inproc:
         with pytest.raises(GRAdmissionError, match="beam_width"):
@@ -855,12 +836,12 @@ def test_disabled_beam_rejects_session_and_preserves_ordinary_add(core, tmp_path
         utility.assert_awaited_once_with("is_gr_session_retired", request.batch_id)
         assert core.output_queue.empty()
 
-    core.reject_new_requests = False
     ordinary = packed_request(batch("ordinary", n=1).items[0].request)
     prepared = core.preprocess_add_request(ordinary)
     if inproc:
         core.add_request(*prepared)
     else:
+        core.reject_new_requests = False
         core._handle_client_request(EngineCoreRequestType.ADD, prepared)
     assert scheduler.schedule().num_scheduled_tokens == {"ordinary": 7}
 
@@ -899,16 +880,17 @@ def test_missing_trie_capacity_is_an_engine_failure(core):
 
 
 @pytest.mark.l2
-def test_invalid_paused_submission_preserves_transport_error_priority(core):
+def test_invalid_batch_raises_inproc_and_returns_retryable_error_during_mp_pause(core):
     request = make_multi_batch_request()
     request.items[1].request.prompt_token_ids = np.array([-1], dtype=np.int64)
     local = bare_core(core.scheduler, GREngineCore, core.scheduler.gr_trie_count)
-    local.reject_new_requests = core.reject_new_requests = True
+    core.reject_new_requests = True
     with pytest.raises(GRAdmissionError, match="negative|non-negative|nonnegative"):
         local.submit_gr_session(request)
     core._handle_client_request(GRRequestType.SUBMIT_GR_SESSION, request)
     _, outputs = core.output_queue.get_nowait()
     assert len(outputs.outputs) == 1 and outputs.outputs[0].error.code == "engine_paused"
+    assert outputs.outputs[0].error.retryable
     assert core.output_queue.empty() and not core.scheduler.requests
 
 
@@ -1128,6 +1110,29 @@ def test_rollback_failure_stops_inproc_client_and_preserves_cause(scheduler, mon
 
 
 @pytest.mark.l2
+def test_mp_rollback_failure_escapes_without_preprocessing_reply(core, monkeypatch):
+    from vllm_gr.v1.core.sched.gr_scheduler import GRBatchRollbackError
+
+    failure = GRAdmissionError("second member refused")
+    add = core.add_request
+
+    def fail_second(member, wave):
+        if member.gr_batch_member_index == 1:
+            raise failure
+        add(member, wave)
+
+    monkeypatch.setattr(core, "add_request", fail_second)
+    monkeypatch.setattr(
+        core.scheduler, "_free_request", Mock(side_effect=RuntimeError("free failed"))
+    )
+    enqueue_gr_batch(core, make_multi_batch_request())
+    with pytest.raises(GRBatchRollbackError, match="free failed") as raised:
+        core._process_input_queue()
+    assert raised.value.__cause__ is failure
+    assert core.output_queue.empty()
+
+
+@pytest.mark.l2
 def test_rejected_late_member_returns_one_error_and_leaves_inflight_owner(core, monkeypatch):
     scheduler = core.scheduler
     enqueue_gr_batch(core, batch("active"))
@@ -1161,3 +1166,42 @@ def test_rejected_late_member_returns_one_error_and_leaves_inflight_owner(core, 
 
 
 pytestmark = pytest.mark.cpu_test
+
+
+@pytest.mark.l2
+@pytest.mark.parametrize("inproc", [True, False])
+def test_second_member_preprocessing_fault_precedes_all_adds(core, monkeypatch, inproc):
+    request = make_multi_batch_request()
+    if inproc:
+        core = bare_core(core.scheduler, GREngineCore, trie_count=None)
+    native = core.preprocess_add_request
+    failure = RuntimeError("second member failed")
+
+    def preprocess(member):
+        if member.request_id == request.items[1].request.request_id:
+            raise failure
+        return native(member)
+
+    monkeypatch.setattr(core, "preprocess_add_request", preprocess)
+    add = Mock(wraps=core.add_request)
+    monkeypatch.setattr(core, "add_request", add)
+    if inproc:
+        with pytest.raises(RuntimeError) as caught:
+            core.submit_gr_session(request)
+        assert caught.value is failure
+    else:
+        enqueue_gr_batch(core, request)
+        core._process_input_queue()
+        client, response = core.output_queue.get_nowait()
+        assert client == request.items[0].request.client_index
+        (output,) = response.outputs
+        assert output.request_id == request.batch_id
+        assert output.finish_reason is FinishReason.ERROR
+        assert output.kv_transfer_params is None and output.error is None
+        assert core.output_queue.empty()
+    add.assert_not_called()
+    assert not core.scheduler.requests
+    assert not core.scheduler._gr_v1_sessions
+    monkeypatch.setattr(core, "preprocess_add_request", native)
+    core.submit_gr_session(request)
+    assert len(core.scheduler.requests) == 2

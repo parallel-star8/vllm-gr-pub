@@ -229,7 +229,12 @@ def test_failed_child_preparation_restores_outer_entry() -> None:
         original.assert_not_called()
 
 
-def test_missing_inherited_utility_invalidates_child_plan() -> None:
+def test_missing_mp_submission_cannot_fall_back_to_inproc(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delattr(core_proc.GREngineCoreProc, "submit_gr_session")
+    assert entry.validate_engine_core_request_patch() is not None
+
+
+def test_missing_core_method_invalidates_child_plan() -> None:
     for method in ("reload_trie", "is_gr_session_retired", "submit_gr_session"):
         with patch.object(core_proc.GREngineCoreProc, method, None):
             assert entry.validate_engine_core_request_patch() is not None

@@ -14,13 +14,15 @@ from vllm.v1.engine.core import CheckpointState, EngineCoreProc
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import RequestStatus
 
-from tests.v1.engine.test_gr_admission_queue import batch
+from tests.helpers.beam_requests import make_multi_batch_request
+from tests.v1.engine.test_gr_admission_queue import bare_core, batch, complete
 from tests.v1.engine.test_gr_admission_queue import core as _core_fixture
 from tests.v1.engine.test_gr_admission_queue import enqueue_gr_batch
 from tests.v1.engine.test_gr_admission_queue import scheduler as _scheduler_fixture
 from tests.v1.engine.test_gr_admission_queue import worker_receipt
 from vllm_gr.v1.beam.dispatch import GR_RETIRE_OUTPUT_ATTR, GR_STAGE_OUTPUT_ATTR
 from vllm_gr.v1.core.sched.beam_session import GRResourceStatus, GRSessionStatus
+from vllm_gr.v1.engine.core import GREngineCore
 
 admission_core = _core_fixture
 scheduler = _scheduler_fixture
@@ -152,6 +154,53 @@ def test_pause_with_only_queued_gr_sessions_completes_and_resumes(core, mode):
     core.resume_scheduler()
     drain(core)
     assert_finished(core, ["A", "B"])
+
+
+@pytest.mark.l1
+@pytest.mark.parametrize("mode", ["abort", "wait"])
+def test_public_pause_rejects_new_batch_without_registering_members(core, mode):
+    request = make_multi_batch_request()
+    assert core.pause_generation(mode=mode, clear_cache=False) is None
+    enqueue_gr_batch(core, request)
+    core._process_input_queue()
+
+    client_index, outputs = core.output_queue.get_nowait()
+    assert client_index == request.items[0].request.client_index
+    (output,) = outputs.outputs
+    assert output.request_id == request.batch_id
+    assert output.error.code == "engine_paused" and output.error.retryable
+    assert output.kv_transfer_params["gr_batch_result"].failure.code == "engine_paused"
+    assert core.output_queue.empty()
+    assert not core.scheduler.requests and not core.scheduler._gr_v1_sessions
+
+    core.resume_scheduler()
+    enqueue_gr_batch(core, request)
+    core._process_input_queue()
+    assert len(core.scheduler.requests) == len(request.items)
+
+
+@pytest.mark.l1
+def test_inproc_scheduler_pause_queues_batch_until_resume(scheduler):
+    local = bare_core(scheduler, GREngineCore)
+    local._checkpoint_state = CheckpointState.RUNNING
+    local._kv_cache_reclaimable = False
+    local.model_executor = Mock()
+    local.pause_scheduler(mode="keep", clear_cache=False)
+    local.submit_gr_session(batch("queued"))
+    assert scheduler.requests["queued"].status is RequestStatus.WAITING
+    assert not scheduler.has_requests()
+    local.resume_scheduler()
+    complete(local, "queued")
+
+
+@pytest.mark.l1
+def test_public_keep_queues_batch_until_resume(core):
+    core.pause_generation(mode="keep", clear_cache=False)
+    submit(core, "A")
+    assert not core.has_work()
+    core.resume_scheduler()
+    drain(core)
+    assert_finished(core, ["A"])
 
 
 @pytest.mark.parametrize("mode", ["keep", "wait"])

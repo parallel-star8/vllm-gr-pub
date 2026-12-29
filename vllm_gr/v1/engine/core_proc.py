@@ -25,6 +25,7 @@ from vllm.v1.engine import core as native
 from vllm_gr.v1.beam.batch_contracts import (
     BEAM_BATCH_PROTOCOL_VERSION,
     BeamBatchFailure,
+    BeamBatchRequest,
     BeamBatchResult,
     GRAdmissionError,
     admission_rejected,
@@ -32,7 +33,6 @@ from vllm_gr.v1.beam.batch_contracts import (
 from vllm_gr.v1.engine.core import (
     GREngineCore,
     check_gr_pause,
-    gr_pause_error,
 )
 from vllm_gr.v1.engine.core_socket import process_input_sockets
 from vllm_gr.v1.engine.wire import GRRequestType
@@ -134,17 +134,36 @@ class GREngineCoreProc(native.EngineCoreProc, GREngineCore):
         check_gr_pause(self.scheduler, mode, clear_cache)
         return super().pause_scheduler(mode, clear_cache, *args, **kwargs)
 
+    def submit_gr_session(self, batch_request: BeamBatchRequest) -> None:
+        if not batch_request.items:
+            return super().submit_gr_session(batch_request)
+        leader = batch_request.items[0].request
+        if self.reject_new_requests:
+            error = RequestError(
+                code="engine_paused",
+                message="Generation is paused. Please retry after it resumes.",
+                retryable=True,
+            )
+            send_gr_rejection(self, leader, error.message, error=error)
+            return
+
+        try:
+            entries = self._prepare_gr_batch(batch_request)
+        except (GRAdmissionError, VLLMValidationError):
+            raise  # The dispatch handler reports these for both phases.
+        except Exception:
+            self._handle_request_preproc_error(leader)
+            return
+
+        # Admission and rollback failures must escape the preprocessing handler.
+        self._admit_gr_batch(batch_request, entries)
+
     def _handle_client_request(self, request_type, request):
         if request_type == GRRequestType.SUBMIT_GR_SESSION:
             if not request.items:
                 return self.submit_gr_session(request)
             leader = request.items[0].request
             if self._reject_add_in_shutdown(leader):
-                return
-            # The MP busy loop rejects paused work before inspecting its payload.
-            if getattr(self, "reject_new_requests", False):
-                error = gr_pause_error()
-                send_gr_rejection(self, leader, error.message, error=error)
                 return
             try:
                 self.submit_gr_session(request)

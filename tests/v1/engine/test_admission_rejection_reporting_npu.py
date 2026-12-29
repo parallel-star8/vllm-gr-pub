@@ -132,6 +132,7 @@ def _core(config: Any, *, inproc: bool = False) -> Any:
     core.shutdown_state = EngineShutdownState.RUNNING
     core.input_queue = Queue()
     if not inproc:
+        core.reject_new_requests = False
         core.output_queue = Queue()
     if config.device_config.device == "npu":
         core._gr_validate_platform_request = engine_request_validator(config)
@@ -150,6 +151,7 @@ def _core(config: Any, *, inproc: bool = False) -> Any:
                 sampling_params=request.sampling_params,
                 abort_immediately=False,
             ),
+            0,
         )
     )
     core.add_request = Mock()

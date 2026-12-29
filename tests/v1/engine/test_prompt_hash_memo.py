@@ -33,6 +33,8 @@ _SEED = b"a" * 32
 class _Core:
     """Preprocessing and hashing remain native."""
 
+    _prepare_gr_batch = GREngineCore._prepare_gr_batch
+    _admit_gr_batch = GREngineCore._admit_gr_batch
     scheduler = SimpleNamespace(gr_trie_count=1, gr_batch_admission=lambda *_: nullcontext())
 
     def __init__(self) -> None:
