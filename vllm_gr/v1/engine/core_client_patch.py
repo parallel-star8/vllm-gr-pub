@@ -75,9 +75,9 @@ def apply_async_llm_patches() -> None:
 
 def apply_gr_session_patches() -> None:
     """Install GR transport in the frontend, including in-process engines."""
-    from vllm_gr.v1.engine.wire import register_engine_core_request_types
+    from vllm_gr.v1.engine.wire import check_gr_wire_values
 
-    register_engine_core_request_types()
+    check_gr_wire_values()
     apply_engine_client_patches()
     apply_async_llm_patches()
 

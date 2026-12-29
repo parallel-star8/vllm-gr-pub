@@ -119,22 +119,6 @@ patches:
   risk: critical
   contract: Ordinary ADD refusals use native RequestError routing. Only Beam sessions carry gr_batch_result.
   removal_condition: vLLM exposes stable grouped request, control-message, and routing hooks
-- id: GR-PATCH-008
-  scope: core
-  backend_id: null
-  owner: vllm_gr/v1/engine/wire.py
-  installer: vllm_gr.v1.engine.wire.register_engine_core_request_types
-  activation: frontend and EngineCore installers require the GR wire values
-  validator_or_test:
-  - vllm_gr.v1.engine.wire.validate_request_types_patch
-  - tests/contract/test_engine_core_protocol_contracts.py
-  process_roles:
-  - api_server
-  - engine_core
-  target: vllm.v1.engine.EngineCoreRequestType
-  risk: critical
-  contract: engine-wire-values
-  removal_condition: stable upstream messages carry grouped Beam operations without Enum mutation
 - id: GR-PATCH-009
   scope: core
   backend_id: null
@@ -311,6 +295,11 @@ retired_patches:
   reason: vLLM 0.36 writes packed prompt and sample logprobs through append_rows.
   replacement_coverage:
   - tests/patch/test_patch_initialization.py::test_native_packed_logprobs_bypass_append_fast
+- id: GR-PATCH-008
+  historical_target: EngineCoreRequestType extension
+  reason: GR decodes its own submission byte without modifying the native enum
+  replacement_coverage:
+  - tests/contract/test_engine_core_protocol_contracts.py
 - id: GR-PATCH-019
   historical_target: Ascend configuration sanitizer
   reason: Native Ascend reads GR settings directly from additional_config

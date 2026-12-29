@@ -11,6 +11,8 @@ from typing import Any
 
 from vllm.v1.engine import EngineCoreRequestType
 
+from vllm_gr.v1.engine.wire import decode_request_type
+
 
 def process_input_sockets(
     self,
@@ -92,7 +94,7 @@ def process_input_sockets(
                 if type_frame.buffer == b"READY":
                     assert input_socket == coord_socket
                     continue
-                request_type = EngineCoreRequestType(bytes(type_frame.buffer))
+                request_type = decode_request_type(bytes(type_frame.buffer))
                 decoded_payload = decode_engine_core_payload(
                     decoders,
                     request_type,

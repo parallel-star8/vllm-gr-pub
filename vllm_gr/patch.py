@@ -29,7 +29,6 @@ CORE_PATCH_IDS = (
     "GR-PATCH-004",
     "GR-PATCH-005",
     "GR-PATCH-007",
-    "GR-PATCH-008",
     "GR-PATCH-009",
     "GR-PATCH-010",
     "GR-PATCH-015",
@@ -119,12 +118,12 @@ def _validate_engine_session_hooks() -> str | None:
         validate_engine_core_entrypoint_patch,
         validate_engine_core_request_patch,
     )
-    from vllm_gr.v1.engine.wire import validate_request_types_patch
+    from vllm_gr.v1.engine.wire import validate_gr_wire_values
 
     failures = tuple(
         detail
         for detail in (
-            validate_request_types_patch(),
+            validate_gr_wire_values(),
             validate_engine_clients_patch(),
             validate_async_llm_patch(),
             validate_engine_core_entrypoint_patch(),
@@ -172,7 +171,7 @@ def _engine_core_beam_patches() -> tuple[BeamPatch, ...]:
         _module_patch(
             "engine_core_requests",
             "vllm_gr.v1.engine.engine_core_patch",
-            "register_engine_core_request_types",
+            "check_gr_wire_values",
             "validate_engine_core_request_group",
         ),
     )

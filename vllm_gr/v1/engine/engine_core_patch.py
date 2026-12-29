@@ -12,9 +12,7 @@ from inspect import unwrap
 
 from vllm.logger import init_logger
 
-from vllm_gr.v1.engine.wire import (
-    register_engine_core_request_types as register_engine_core_request_types,
-)
+from vllm_gr.v1.engine.wire import check_gr_wire_values as check_gr_wire_values
 
 logger = init_logger(__name__)
 _run_engine_core_active = False
@@ -278,6 +276,6 @@ def validate_engine_core_request_patch() -> str | None:
 
 
 def validate_engine_core_request_group() -> str | None:
-    from vllm_gr.v1.engine.wire import validate_request_types_patch
+    from vllm_gr.v1.engine.wire import validate_gr_wire_values
 
-    return validate_request_types_patch() or validate_engine_core_request_patch()
+    return validate_gr_wire_values() or validate_engine_core_request_patch()

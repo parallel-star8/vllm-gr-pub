@@ -19,7 +19,11 @@ from vllm.sampling_params import SamplingParams
 from vllm.v1.engine import EngineCoreRequest, EngineCoreRequestType
 from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
 
-from vllm_gr.v1.engine.wire import register_engine_core_request_types
+from vllm_gr.v1.engine.wire import (
+    GRRequestType,
+    decode_request_type,
+    validate_gr_wire_values,
+)
 
 UPSTREAM_REQUEST_WIRE_VALUES = {
     "ADD": b"\x00",
@@ -203,9 +207,7 @@ def _socket_loop(
     from vllm.v1.engine.core import EngineCoreProc
 
     from vllm_gr.v1.engine.core_proc import GREngineCoreProc
-    from vllm_gr.v1.engine.wire import register_engine_core_request_types
 
-    register_engine_core_request_types()
     loop = (
         EngineCoreProc if implementation == "native" else GREngineCoreProc
     ).process_input_sockets
@@ -461,9 +463,9 @@ def test_gr_socket_queues_whole_batch_with_tensor_frames(monkeypatch, batch_size
     )
     source = msgspec.structs.replace(source, items=items)
     with _socket_loop(monkeypatch) as transport:
-        transport.send(EngineCoreRequestType.SUBMIT_GR_SESSION, source)
+        transport.send(GRRequestType.SUBMIT_GR_SESSION, source)
         kind, decoded = transport.engine.input_queue.get(timeout=5)
-        assert kind == EngineCoreRequestType.SUBMIT_GR_SESSION
+        assert kind == GRRequestType.SUBMIT_GR_SESSION
         assert isinstance(decoded, BeamBatchRequest)
         assert decoded.batch_id == source.batch_id
         assert decoded.beam_params == source.beam_params
@@ -479,21 +481,33 @@ def test_gr_socket_queues_whole_batch_with_tensor_frames(monkeypatch, batch_size
         assert transport.engine.input_queue.empty()
 
 
-def test_only_v1_extends_native_wire_types() -> None:
-    register_engine_core_request_types()
-    register_engine_core_request_types()
+@pytest.mark.l1
+@pytest.mark.parametrize("value", [b"\x07", b"\x08", b"\x09", b"\x0a"])
+def test_gr_wire_collision_fails_during_startup(monkeypatch, value):
+    from enum import Enum
+
+    from vllm_gr.v1.engine import wire
+
+    monkeypatch.setattr(wire, "EngineCoreRequestType", Enum("Native", {"FUTURE": value}))
+    with pytest.raises(RuntimeError, match="FUTURE conflicts"):
+        wire.check_gr_wire_values()
+
+
+def test_gr_wire_type_preserves_native_enum() -> None:
     actual = {name: member.value for name, member in EngineCoreRequestType.__members__.items()}
-    expected = UPSTREAM_REQUEST_WIRE_VALUES | {"SUBMIT_GR_SESSION": b"\x0a"}
-    assert actual == expected
-    for name, value in expected.items():
-        assert EngineCoreRequestType(value) is getattr(EngineCoreRequestType, name)
+    assert actual == UPSTREAM_REQUEST_WIRE_VALUES
+    assert validate_gr_wire_values() is None
+    assert decode_request_type(b"\x0a") is GRRequestType.SUBMIT_GR_SESSION
+    with pytest.raises(ValueError):
+        EngineCoreRequestType(b"\x0a")
+    for name, value in actual.items():
+        assert decode_request_type(value) is getattr(EngineCoreRequestType, name)
 
 
 @pytest.mark.parametrize("value", [b"\x07", b"\x08", b"\x09"])
 def test_retired_wire_bytes_rejected(value: bytes) -> None:
-    register_engine_core_request_types()
     with pytest.raises(ValueError):
-        EngineCoreRequestType(value)
+        decode_request_type(value)
 
 
 @pytest.mark.l1
@@ -502,7 +516,6 @@ def test_gr_handler_preserves_native_ft_pause():
 
     from vllm_gr.v1.engine.core_proc import GREngineCoreProc
 
-    register_engine_core_request_types()
     sentinel = SimpleNamespace(pause_requested=False, engine_recovery_timeout_sec=17)
     engine = object.__new__(GREngineCoreProc)
     engine.ft_sentinel = sentinel
@@ -525,7 +538,6 @@ def test_gr_dispatch_only_admits_v1(monkeypatch) -> None:
 
     from vllm_gr.v1.engine.core_proc import GREngineCoreProc
 
-    register_engine_core_request_types()
     engine = object.__new__(GREngineCoreProc)
     engine.submit_gr_session = Mock()
     engine._reject_add_in_shutdown = Mock(return_value=False)
@@ -537,7 +549,7 @@ def test_gr_dispatch_only_admits_v1(monkeypatch) -> None:
         engine._handle_client_request(kind, batch)
         native.assert_called_with(kind, batch)
     engine.submit_gr_session.assert_not_called()
-    engine._handle_client_request(EngineCoreRequestType.SUBMIT_GR_SESSION, batch)
+    engine._handle_client_request(GRRequestType.SUBMIT_GR_SESSION, batch)
     engine.submit_gr_session.assert_called_once_with(batch)
     assert native.call_count == len(UPSTREAM_REQUEST_WIRE_VALUES)
 

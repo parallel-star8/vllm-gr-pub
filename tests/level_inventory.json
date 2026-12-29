@@ -307,7 +307,7 @@
     "tests/contract/test_engine_core_protocol_contracts.py::test_gr_socket_queues_whole_batch_with_tensor_frames": "l1",
     "tests/contract/test_engine_core_protocol_contracts.py::test_input_socket_control_and_error_routes": "l1",
     "tests/contract/test_engine_core_protocol_contracts.py::test_native_request_payload_schema": "l1",
-    "tests/contract/test_engine_core_protocol_contracts.py::test_only_v1_extends_native_wire_types": "l1",
+    "tests/contract/test_engine_core_protocol_contracts.py::test_gr_wire_type_preserves_native_enum": "l1",
     "tests/contract/test_engine_core_protocol_contracts.py::test_process_input_sockets_adapter_preserves_upstream_handshake": "l1",
     "tests/contract/test_engine_core_protocol_contracts.py::test_retired_wire_bytes_rejected": "l1",
     "tests/contract/test_upstream_api_contract.py::test_sampling_patch_covers_both_openai_prompt_shapes": "l1",

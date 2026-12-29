@@ -163,7 +163,7 @@ def _first_direct_engine_core(tmp_path, case):
     from vllm_gr.platforms import get_current_gr_platform
     from vllm_gr.v1.core.sched.gr_scheduler import GRAsyncScheduler
     from vllm_gr.v1.engine.core import GREngineCore
-    from vllm_gr.v1.engine.wire import register_engine_core_request_types
+    from vllm_gr.v1.engine.wire import check_gr_wire_values
 
     config, kv, structured = _scheduler_inputs(tmp_path)
     original = config.scheduler_config
@@ -192,7 +192,7 @@ def _first_direct_engine_core(tmp_path, case):
 
     factory = Mock(return_value=executor)
     platform = get_current_gr_platform(required=False)
-    # Discover the wire registration only inside the native constructor.
+    # Run the wire check only inside the native constructor.
     with (
         patch.object(plugins, "plugins_loaded", False),
         patch.object(platform, "validate_user_kv_startup") as validate_user_kv,
@@ -204,7 +204,7 @@ def _first_direct_engine_core(tmp_path, case):
         patch.object(
             plugins,
             "load_plugins_by_group",
-            return_value={"gr": register_engine_core_request_types},
+            return_value={"gr": check_gr_wire_values},
         ),
         patch.object(core.EngineCore, "_initialize_kv_caches", lambda self, vllm_config: kv),
         patch.object(core.EngineCore, "_initialize_effective_attention_block_size"),

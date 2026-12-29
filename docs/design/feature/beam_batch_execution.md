@@ -88,7 +88,9 @@ prompt, Trie 0 and three generated tokens. Beam width, candidate width and
 and `per_parent_beam_widths` in this profile.
 
 Requests and results use wire protocol version 2. Multiprocess clients send
-`SUBMIT_GR_SESSION`; in-process clients invoke the core handler directly. Both
+`GRRequestType.SUBMIT_GR_SESSION` (byte `0x0a`). GR checks for collisions with
+native request bytes at startup and leaves the vLLM enum unchanged.
+In-process clients invoke the core handler directly. Both
 ends must use the same positional schema. A batch uses the `default` constraint
 resource. Platforms that support multiple Tries can select one per item. See
 [catalog routing](../module/constraint_tables.md#request-routing).

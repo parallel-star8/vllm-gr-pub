@@ -35,6 +35,7 @@ from vllm_gr.v1.engine.core import (
     gr_pause_error,
 )
 from vllm_gr.v1.engine.core_socket import process_input_sockets
+from vllm_gr.v1.engine.wire import GRRequestType
 
 logger = init_logger(__name__)
 
@@ -134,7 +135,7 @@ class GREngineCoreProc(native.EngineCoreProc, GREngineCore):
         return super().pause_scheduler(mode, clear_cache, *args, **kwargs)
 
     def _handle_client_request(self, request_type, request):
-        if request_type == EngineCoreRequestType.SUBMIT_GR_SESSION:
+        if request_type == GRRequestType.SUBMIT_GR_SESSION:
             if not request.items:
                 return self.submit_gr_session(request)
             leader = request.items[0].request

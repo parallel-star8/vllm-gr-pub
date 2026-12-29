@@ -27,14 +27,12 @@ from vllm.v1.engine.output_processor import OutputProcessor, RequestOutputCollec
 from tests.helpers.beam_requests import make_batch_request
 from vllm_gr.v1.beam.batch_contracts import GRAdmissionError
 from vllm_gr.v1.engine.core_proc import GREngineCoreProc
-from vllm_gr.v1.engine.wire import register_engine_core_request_types
 
 pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
 REASON = "gr.beam_only accepts only GR Beam requests"
 
 
 def _reject(request_id: str, message: str) -> EngineCoreOutput:
-    register_engine_core_request_types()
     proc: Any = object.__new__(GREngineCoreProc)
     proc.output_queue = Queue()
     proc._reject_add_in_shutdown = Mock(return_value=False)

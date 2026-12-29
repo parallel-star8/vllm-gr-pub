@@ -165,20 +165,6 @@ Client extensions submit a whole Beam session and route its wait, abort and
 release operations. A rejected submission must preserve the identity that the
 frontend uses to complete the request.
 
-### GR-PATCH-008 — EngineCoreRequestType Extension
-
-Scope: `core`; backend ID: `null`
-
-Owner: `vllm_gr/v1/engine/wire.py`
-
-Installer: `vllm_gr.v1.engine.wire.register_engine_core_request_types`
-
-Risk: `critical`; process roles: `api_server`, `engine_core`
-
-GR adds a wire discriminator for grouped session submission to the native
-request type. An upstream enum value collision could send a valid message to
-the wrong handler.
-
 ### GR-PATCH-009 — EngineCore Lifecycle and Socket Processing
 
 Scope: `core`; backend ID: `null`
@@ -362,6 +348,7 @@ Retired IDs stay in the YAML inventory for traceability. Their historical target
 | ID | Historical target | Why it was removed |
 | --- | --- | --- |
 | `GR-PATCH-003` | `FlatLogprobs.append_fast` | vLLM 0.36 writes packed prompt and sample logprobs through `append_rows`. |
+| `GR-PATCH-008` | `EngineCoreRequestType` extension | GR decodes its own submission byte without modifying the native enum. |
 | `GR-PATCH-006` | `OpenAIServingModels.__init__` | Legacy Catalog serving patch and its tests were removed; canonical V1 constraints load in the worker |
 | `GR-PATCH-014` | `LMCache RequestTracker, ReqMeta, and LMCacheConnectorV1Impl` | Experimental LMCache integration removed; no supported version pin or vLLM 0.30 validation |
 | `GR-PATCH-017` | Ascend worker memory profiling | Allocator counters are available directly from the runtime. |
